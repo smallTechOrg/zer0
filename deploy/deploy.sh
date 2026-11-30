@@ -26,7 +26,7 @@ WIF_BRANCHES="${WIF_BRANCHES:-'refs/heads/main','refs/heads/feature/zer0-slack-f
 SERVICE="${SERVICE:-zer0}"
 DB_NAME="${DB_NAME:-zer0}"
 DB_USER="${DB_USER:-zer0_app}"
-DOMAIN="${DOMAIN:-zer0.smalltech.in}"
+DOMAIN="${DOMAIN:-}"   # zer0.smalltech.in is the zer0 website (GitHub Pages); set DOMAIN to map another name
 SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
 # docs0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
 MCP_SERVERS="${ZER0_MCP_SERVERS:-docs0=https://docs0-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
@@ -117,11 +117,11 @@ step_deploy() {
 step_verify() {
   note "step: verify (read-only)"
   run "curl -fsS -m 60 $SERVICE_URL/health"
-  note "Slack app (renamed Zer0): Request URLs https://$DOMAIN/slack/events and https://$DOMAIN/slack/interactions"
-  note "(or $SERVICE_URL/... until the domain's certificate is issued); see slack/manifest.yml"
+  note "Slack app (renamed Zer0): Request URLs $SERVICE_URL/slack/events and $SERVICE_URL/slack/interactions (slack/manifest.yml)"
 }
 
 step_domain() {
+  : "${DOMAIN:?set DOMAIN=<name>.smalltech.in (zer0.smalltech.in is taken by the zer0 website)}"
   note "step: domain: map $DOMAIN to the service, then add CNAME ${DOMAIN%%.*} -> ghs.googlehosted.com. at the DNS provider"
   run "gcloud beta run domain-mappings describe --domain $DOMAIN --region $REGION --project $PROJECT >/dev/null 2>&1 || gcloud beta run domain-mappings create --service $SERVICE --domain $DOMAIN --region $REGION --project $PROJECT"
 }
