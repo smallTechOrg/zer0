@@ -29,7 +29,23 @@ DB_USER="${DB_USER:-zer0_app}"
 DOMAIN="${DOMAIN:-}"   # zer0.smalltech.in is the zer0 website (GitHub Pages); set DOMAIN to map another name
 SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
 # tools0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
-MCP_SERVERS="${ZER0_MCP_SERVERS:-tools0=https://tools0-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
+# The other production agents are added only when their token is set: each agent's MCP endpoint is disabled
+# without its own token, so listing one here without a token would only show it as down. "name|Cloud Run service".
+# "name|Cloud Run service[|url]": sales0 only accepts its own host (SALES0_ALLOWED_HOSTS), so it needs its domain URL.
+MCP_AGENTS=("sales0|sales0|https://sales0.smalltech.in/mcp" "cloud0|cloud0" "router0|router0-gateway" "chatbot0|zero-sales-agent")
+MCP_TOKEN_ENV=()
+for a in "${MCP_AGENTS[@]}"; do MCP_TOKEN_ENV+=("ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"); done
+default_mcp_servers() {
+  local list="tools0=https://tools0-${PROJECT_NUMBER}.${REGION}.run.app/mcp" a tok
+  for a in "${MCP_AGENTS[@]}"; do
+    tok="ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
+    if [ -n "${!tok:-}" ]; then
+      IFS="|" read -r an svc url <<<"$a"; list="$list,$an=${url:-https://$svc-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
+    fi
+  done
+  echo "$list"
+}
+MCP_SERVERS="${ZER0_MCP_SERVERS:-$(default_mcp_servers)}"
 
 cd "$(dirname "$0")/.."
 
@@ -54,7 +70,8 @@ note() { echo "# $*"; }
 
 REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0)
 OPTIONAL_ENV=(ZER0_ANTHROPIC_API_KEY ZER0_ANTHROPIC_MODEL ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
-  ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX)
+  ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX
+  "${MCP_TOKEN_ENV[@]}")
 FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"
   "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_MCP_SERVERS=$MCP_SERVERS")
 DEFAULT_ENV=("ZER0_ANTHROPIC_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
