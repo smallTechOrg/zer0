@@ -29,8 +29,13 @@ class McpClientTest {
     void initializesOnceListsToolsAndCallsThemWithTheToken() {
         McpClient client = new McpClient("tools0", server.url(), "d0-mcp-x");
 
-        assertThat(client.listTools()).extracting(McpClient.Tool::name)
-                .containsExactly("ask_docs", "search_docs", "read_document", "record_feedback");
+        var listed = client.listTools();
+        assertThat(listed).filteredOn(McpClient.Tool::readOnly).extracting(McpClient.Tool::name)
+                .containsExactly("ask_docs", "search_docs", "read_document");
+        assertThat(listed).extracting(McpClient.Tool::name)
+                .containsExactly("ask_docs", "search_docs", "read_document", "linear_create_issue", "mystery_tool",
+                        "submit_correction", "record_feedback");
+
         JsonObject args = new JsonObject();
         args.addProperty("question", "q");
         McpClient.Result result = client.callTool("ask_docs", args);
@@ -47,7 +52,7 @@ class McpClientTest {
         server.sessionId = "sess-1";
         McpClient client = new McpClient("other", server.url(), null);
 
-        assertThat(client.listTools()).hasSize(4);
+        assertThat(client.listTools()).hasSize(7);
         assertThat(client.callTool("search_docs", new JsonObject()).structured().get("ok").getAsBoolean()).isTrue();
         assertThat(server.calls.get(0).authorization()).isNull();
     }
@@ -61,7 +66,8 @@ class McpClientTest {
         AgentRegistry registry = new AgentRegistry(List.of(dead, new McpClient("tools0", server.url(), "t")),
                 Clock.systemUTC());
         assertThat(registry.modelTools()).extracting(AgentRegistry.ModelTool::qualifiedName)
-                .containsExactly("tools0__ask_docs", "tools0__search_docs", "tools0__read_document");
+                .containsExactly("tools0__ask_docs", "tools0__search_docs", "tools0__read_document",
+                        "tools0__linear_create_issue", "tools0__mystery_tool");
         assertThat(registry.status()).anySatisfy(s -> {
             assertThat(s.name()).isEqualTo("dead");
             assertThat(s.up()).isFalse();

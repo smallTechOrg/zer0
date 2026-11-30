@@ -25,6 +25,11 @@ final class SystemPrompt {
                 that it does not know, say so plainly and, if tools0 suggested people to ask, name them.
                 - Do not invent links. The sources tools0 cited are shown under your reply automatically, so do not \
                 list them again.
+                - Some tools change something in another system (for example creating an issue or a card). You \
+                cannot do that on your own: when you call one, nothing happens until the person presses a Confirm \
+                button shown under your reply, so say briefly what will happen once they confirm. To create an \
+                issue or card, first look up the team or board with the list tools when you are unsure which one is \
+                meant; do not guess names.
                 - For greetings, thanks, or questions about what you can do, reply directly without tools.
                 - If a tool fails, say briefly that the agent could not be reached and suggest trying again.
 

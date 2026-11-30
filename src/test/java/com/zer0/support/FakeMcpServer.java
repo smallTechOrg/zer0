@@ -89,6 +89,9 @@ public final class FakeMcpServer implements AutoCloseable {
                      "confidence":"HIGH","citations":[{"index":1,"document_id":7,"title":"Refund policy 2026",
                      "url":"https://docs.example/refund","quote":"full refund within 21 days"}],
                      "follow_ups":[],"suggested_people":[],"used_restricted":false,"cost_usd":0.05}""").getAsJsonObject();
+            case "linear_create_issue" -> JsonParser.parseString("""
+                    {"created":true,"identifier":"ENG-7","url":"https://linear.example/ENG-7","team":"Engineering",
+                     "title":"Fix login"}""").getAsJsonObject();
             default -> JsonParser.parseString("{\"ok\":true}").getAsJsonObject();
         };
         return result(structured, false);
@@ -116,12 +119,19 @@ public final class FakeMcpServer implements AutoCloseable {
             {"tools":[
              {"name":"ask_docs","description":"Answer a question from smallTech's documents.","inputSchema":{"type":"object",
               "properties":{"question":{"type":"string"},"audience":{"type":"object"},"conversation":{"type":"object"},
-              "asker_slack_id":{"type":"string"}},"required":["question"]}},
+              "asker_slack_id":{"type":"string"}},"required":["question"]},"annotations":{"readOnlyHint":true}},
              {"name":"search_docs","description":"Keyword search.","inputSchema":{"type":"object",
               "properties":{"query":{"type":"string"},"audience":{"type":"object"},"limit":{"type":"integer"}},
-              "required":["query"]}},
+              "required":["query"]},"annotations":{"readOnlyHint":true}},
              {"name":"read_document","description":"Read one document.","inputSchema":{"type":"object",
-              "properties":{"document_id":{"type":"integer"},"audience":{"type":"object"}},"required":["document_id"]}},
+              "properties":{"document_id":{"type":"integer"},"audience":{"type":"object"}},"required":["document_id"]},"annotations":{"readOnlyHint":true}},
+             {"name":"linear_create_issue","description":"Create a Linear issue.","inputSchema":{"type":"object",
+              "properties":{"team":{"type":"string"},"title":{"type":"string"},"description":{"type":"string"},
+              "asker_slack_id":{"type":"string"}},"required":["team","title"]},"annotations":{"readOnlyHint":false}},
+             {"name":"mystery_tool","description":"No annotations at all.","inputSchema":{"type":"object",
+              "properties":{"x":{"type":"string"}}}},
+             {"name":"submit_correction","description":"Correction.","inputSchema":{"type":"object",
+              "properties":{"interaction_id":{"type":"integer"},"correction":{"type":"string"}}}},
              {"name":"record_feedback","description":"Feedback.","inputSchema":{"type":"object",
               "properties":{"interaction_id":{"type":"integer"},"slack_user_id":{"type":"string"},
               "rating":{"type":"string"}},"required":["interaction_id","slack_user_id","rating"]}}

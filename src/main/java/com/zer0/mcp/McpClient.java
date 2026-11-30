@@ -28,8 +28,11 @@ public class McpClient {
     static final Duration CALL_TIMEOUT = Duration.ofSeconds(240);
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
 
-    /** One tool as the server describes it. {@code inputSchema} is the JSON Schema object. */
-    public record Tool(String name, String description, JsonObject inputSchema) {}
+    /**
+     * One tool as the server describes it. {@code inputSchema} is the JSON Schema object. {@code readOnly} is the
+     * MCP annotation {@code readOnlyHint}: true only when the server says so (the MCP default is "not read-only").
+     */
+    public record Tool(String name, String description, JsonObject inputSchema, boolean readOnly) {}
 
     /**
      * A tool's result. {@code structured} is {@code structuredContent} when the server sent it, otherwise the text
@@ -84,7 +87,11 @@ public class McpClient {
                         tools.add(new Tool(t.get("name").getAsString(),
                                 t.get("description") != null && t.get("description").isJsonPrimitive()
                                         ? t.get("description").getAsString() : "",
-                                t.get("inputSchema") instanceof JsonObject s ? s : new JsonObject()));
+                                t.get("inputSchema") instanceof JsonObject s ? s : new JsonObject(),
+                                t.get("annotations") instanceof JsonObject a && a.get("readOnlyHint") != null
+                                        && a.get("readOnlyHint").isJsonPrimitive()
+                                        && a.get("readOnlyHint").getAsJsonPrimitive().isBoolean()
+                                        && a.get("readOnlyHint").getAsBoolean()));
                     }
                 }
             }
