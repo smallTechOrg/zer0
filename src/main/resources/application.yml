@@ -1,0 +1,60 @@
+spring:
+  application:
+    name: zer0
+  config:
+    # Local secrets. Optional: the app boots without it.
+    import: "optional:file:.env[.properties]"
+  datasource:
+    url: ${ZER0_DATABASE_URL:jdbc:postgresql://localhost:5432/zer0}
+    username: ${ZER0_DATABASE_USER:${user.name}}
+    password: ${ZER0_DATABASE_PASSWORD:}
+    hikari:
+      # The Cloud SQL instance is shared by many apps: keep the pool small and hand idle connections back.
+      maximum-pool-size: ${ZER0_DB_POOL_MAX:5}
+      minimum-idle: 1
+      connection-timeout: 10000
+      idle-timeout: 300000
+      max-lifetime: 1500000
+  flyway:
+    enabled: true
+  threads:
+    virtual:
+      enabled: true
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+
+server:
+  # Cloud Run injects PORT.
+  port: ${PORT:${ZER0_PORT:8090}}
+  shutdown: graceful
+
+zer0:
+  database:
+    # true: on start, create the database named in ZER0_DATABASE_URL if it is missing (the role needs CREATEDB).
+    auto-create: ${ZER0_AUTO_CREATE_DATABASE:false}
+  model:
+    # Anthropic (default): set ZER0_ANTHROPIC_API_KEY. OpenAI-compatible (e.g. router0): set ZER0_LLM_BASE_URL,
+    # ZER0_LLM_MODEL and ZER0_LLM_API_KEY; the base URL wins when both are set.
+    anthropic-api-key: ${ZER0_ANTHROPIC_API_KEY:}
+    anthropic-model: ${ZER0_ANTHROPIC_MODEL:claude-sonnet-5-5}
+    base-url: ${ZER0_LLM_BASE_URL:}
+    model: ${ZER0_LLM_MODEL:}
+    api-key: ${ZER0_LLM_API_KEY:}
+    # USD per million tokens, for the cost of each turn and the monthly cap.
+    input-price-per-mtok: ${ZER0_INPUT_PRICE:2.00}
+    output-price-per-mtok: ${ZER0_OUTPUT_PRICE:10.00}
+    max-steps: ${ZER0_AGENT_MAX_STEPS:8}
+  # Hard monthly spend cap in USD (Zer0's own model calls). 0 disables the cap.
+  monthly-budget-usd: ${ZER0_MONTHLY_BUDGET_USD:50}
+  slack:
+    bot-token: ${ZER0_SLACK_BOT_TOKEN:}
+    signing-secret: ${ZER0_SLACK_SIGNING_SECRET:}
+    # A Slack request is held open until its work is finished, at most this many seconds (under Cloud Run's 300 s).
+    hold-open-seconds: ${ZER0_SLACK_HOLD_OPEN_SECONDS:280}
+    # Slack Web API base, overridable for tests.
+    api-base: ${ZER0_SLACK_API_BASE:https://slack.com/api/}
+  # The agents Zer0 can call over MCP: a comma-separated list of name=url. Each agent's token is in
+  # ZER0_MCP_TOKEN_<NAME> (upper case), e.g. ZER0_MCP_SERVERS=docs0=https://docs0.smalltech.in/mcp and
+  # ZER0_MCP_TOKEN_DOCS0=d0-mcp-...
+  mcp:
+    servers: ${ZER0_MCP_SERVERS:}

@@ -1,0 +1,233 @@
+package com.zer0.slack;
+
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.zer0.config.Zer0Properties;
+import java.io.IOException;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.util.LinkedHashSet;
+import java.util.Set;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Component;
+
+/** The Slack Web API methods Zer0 uses, over plain HTTP with the bot token. Retries rate limits a few times. */
+@Component
+public class SlackApi {
+
+    static final int MAX_RETRIES = 3;
+    static final long MAX_RETRY_AFTER_SECONDS = 20;
+    private static final Gson GSON = new Gson();
+
+    /** Who can read a channel: everyone in the workspace, or only its members (private channel, DM, group DM). */
+    public enum Privacy { PUBLIC, PRIVATE }
+
+    /** A Slack user as Zer0 needs them. {@code email} is null when the app may not read emails. */
+    public record User(String id, String email, String name, boolean bot, boolean deleted) {}
+
+    /** A Slack call that did not succeed. {@code code} is Slack's error code or a short reason; never a secret. */
+    public static class SlackException extends RuntimeException {
+        private final String code;
+
+        public SlackException(String method, String code) {
+            super(method + " failed: " + code);
+            this.code = code;
+        }
+
+        public String code() {
+            return code;
+        }
+    }
+
+    private final String base;
+    private final String token;
+    private final HttpClient http;
+    private final java.util.function.LongConsumer sleeper;
+    private volatile String botUserId;
+
+    @Autowired
+    public SlackApi(Zer0Properties props) {
+        this(props.slack().apiBase(), props.slack().botToken(),
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build(), SlackApi::sleep);
+    }
+
+    SlackApi(String base, String token, HttpClient http, java.util.function.LongConsumer sleeper) {
+        this.base = base == null || base.isBlank() ? "https://slack.com/api/" : base.endsWith("/") ? base : base + "/";
+        this.token = token;
+        this.http = http;
+        this.sleeper = sleeper;
+    }
+
+    public String postMessage(String channel, String threadTs, String text, JsonArray blocks) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        body.addProperty("text", text);
+        body.addProperty("unfurl_links", false);
+        body.addProperty("unfurl_media", false);
+        if (threadTs != null) {
+            body.addProperty("thread_ts", threadTs);
+        }
+        if (blocks != null && !blocks.isEmpty()) {
+            body.add("blocks", blocks);
+        }
+        return string(call("chat.postMessage", body), "ts");
+    }
+
+    public void updateMessage(String channel, String ts, String text, JsonArray blocks) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        body.addProperty("ts", ts);
+        body.addProperty("text", text);
+        body.add("blocks", blocks == null ? new JsonArray() : blocks);
+        call("chat.update", body);
+    }
+
+    public void postEphemeral(String channel, String threadTs, String user, String text) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        body.addProperty("user", user);
+        body.addProperty("text", text);
+        if (threadTs != null) {
+            body.addProperty("thread_ts", threadTs);
+        }
+        call("chat.postEphemeral", body);
+    }
+
+    public Privacy privacy(String channel) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        JsonObject info = call("conversations.info", body).getAsJsonObject("channel");
+        if (info == null) {
+            throw new SlackException("conversations.info", "no_channel");
+        }
+        return bool(info, "is_private") || bool(info, "is_im") || bool(info, "is_mpim") ? Privacy.PRIVATE : Privacy.PUBLIC;
+    }
+
+    public Set<String> channelMembers(String channel) {
+        Set<String> members = new LinkedHashSet<>();
+        String cursor = null;
+        for (int page = 0; page < 50; page++) {
+            JsonObject body = new JsonObject();
+            body.addProperty("channel", channel);
+            body.addProperty("limit", 200);
+            if (cursor != null) {
+                body.addProperty("cursor", cursor);
+            }
+            JsonObject response = call("conversations.members", body);
+            if (response.get("members") instanceof JsonArray array) {
+                array.forEach(e -> members.add(e.getAsString()));
+            }
+            cursor = response.get("response_metadata") instanceof JsonObject meta ? string(meta, "next_cursor") : null;
+            if (cursor == null || cursor.isEmpty()) {
+                break;
+            }
+        }
+        return members;
+    }
+
+    public User user(String userId) {
+        JsonObject body = new JsonObject();
+        body.addProperty("user", userId);
+        JsonObject u = call("users.info", body).getAsJsonObject("user");
+        if (u == null) {
+            throw new SlackException("users.info", "user_not_found");
+        }
+        JsonObject profile = u.get("profile") instanceof JsonObject p ? p : new JsonObject();
+        String name = firstText(string(profile, "display_name"), string(u, "real_name"), string(profile, "real_name"),
+                string(u, "name"), userId);
+        return new User(userId, string(profile, "email"), name, bool(u, "is_bot") || "USLACKBOT".equals(userId),
+                bool(u, "deleted"));
+    }
+
+    public String botUserId() {
+        String id = botUserId;
+        if (id == null) {
+            id = string(call("auth.test", new JsonObject()), "user_id");
+            botUserId = id;
+        }
+        return id;
+    }
+
+    /** One Web API call with a JSON body. Returns the parsed response when {@code ok} is true, else throws. */
+    JsonObject call(String method, JsonObject body) {
+        if (token == null || token.isBlank()) {
+            throw new SlackException(method, "no_bot_token");
+        }
+        for (int attempt = 0; ; attempt++) {
+            HttpResponse<String> response;
+            try {
+                response = http.send(HttpRequest.newBuilder(URI.create(base + method))
+                                .timeout(Duration.ofSeconds(20))
+                                .header("Authorization", "Bearer " + token)
+                                .header("Content-Type", "application/json; charset=utf-8")
+                                .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body), StandardCharsets.UTF_8))
+                                .build(),
+                        HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+            } catch (IOException e) {
+                throw new SlackException(method, "network (" + e.getClass().getSimpleName() + ")");
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new SlackException(method, "interrupted");
+            }
+            if (response.statusCode() == 429 && attempt < MAX_RETRIES) {
+                long wait = response.headers().firstValue("Retry-After").map(SlackApi::seconds).orElse(2L);
+                sleeper.accept(Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(1, wait)));
+                continue;
+            }
+            JsonObject parsed;
+            try {
+                JsonElement e = JsonParser.parseString(response.body());
+                parsed = e.isJsonObject() ? e.getAsJsonObject() : new JsonObject();
+            } catch (RuntimeException e) {
+                parsed = new JsonObject();
+            }
+            if (!bool(parsed, "ok")) {
+                String code = string(parsed, "error");
+                throw new SlackException(method, code != null ? code : "HTTP " + response.statusCode());
+            }
+            return parsed;
+        }
+    }
+
+    private static long seconds(String value) {
+        try {
+            return Long.parseLong(value.strip());
+        } catch (NumberFormatException e) {
+            return 2;
+        }
+    }
+
+    private static void sleep(long seconds) {
+        try {
+            Thread.sleep(Duration.ofSeconds(seconds));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    private static String firstText(String... values) {
+        for (String v : values) {
+            if (v != null && !v.isBlank()) {
+                return v.strip();
+            }
+        }
+        return null;
+    }
+
+    static String string(JsonObject o, String field) {
+        JsonElement e = o == null ? null : o.get(field);
+        return e != null && e.isJsonPrimitive() ? e.getAsString() : null;
+    }
+
+    static boolean bool(JsonObject o, String field) {
+        JsonElement e = o == null ? null : o.get(field);
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isBoolean() && e.getAsBoolean();
+    }
+}

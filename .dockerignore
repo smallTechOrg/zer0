@@ -1,0 +1,18 @@
+# Build context exclusions for docker build (same as .gcloudignore).
+# Directory rules are anchored to the repo root (a bare name would also drop src/main/java/com/zer0/slack).
+.env
+.env.*
+!.env.example
+.git
+.claude
+.idea
+.vscode
+*.iml
+/target/
+/spec/
+/deploy/
+/slack/
+README.md
+src/test
+*.log
+.DS_Store

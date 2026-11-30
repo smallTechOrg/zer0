@@ -1,0 +1,89 @@
+name: Deploy
+
+# Deploys the Cloud Run service `zer0` (project ai-agent-boilerplate0) with deploy/deploy.sh.
+#   GitHub -> Actions -> Deploy -> "Run workflow" (pick the branch), or
+#   gh workflow run deploy.yml --ref <branch> [-f dry_run=true] [-f steps="db-user deploy verify"]
+# Auth is keyless (Workload Identity Federation, provider `zer0-github` in pool `github`, restricted to this
+# repository). Configuration comes from the GitHub environment `production` and ends up as plain Cloud Run
+# environment variables (no Secret Manager).
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run: print the gcloud commands, change nothing"
+        type: boolean
+        default: false
+      steps:
+        description: "deploy.sh steps, space separated (wif and domain are one-time and run by hand)"
+        type: string
+        default: "deploy verify"
+
+concurrency:
+  group: deploy-zer0
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  WORKLOAD_IDENTITY_PROVIDER: projects/870371939888/locations/global/workloadIdentityPools/github/providers/zer0-github
+  DEPLOY_SERVICE_ACCOUNT: github-actions-deployer@ai-agent-boilerplate0.iam.gserviceaccount.com
+  STEPS: ${{ inputs.steps || 'deploy verify' }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: production
+    env:
+      ZER0_SLACK_BOT_TOKEN: ${{ secrets.ZER0_SLACK_BOT_TOKEN }}
+      ZER0_SLACK_SIGNING_SECRET: ${{ secrets.ZER0_SLACK_SIGNING_SECRET }}
+      ZER0_DATABASE_PASSWORD: ${{ secrets.ZER0_DATABASE_PASSWORD }}
+      ZER0_MCP_TOKEN_DOCS0: ${{ secrets.ZER0_MCP_TOKEN_DOCS0 }}
+      ZER0_ANTHROPIC_API_KEY: ${{ secrets.ZER0_ANTHROPIC_API_KEY }}
+      ZER0_LLM_API_KEY: ${{ secrets.ZER0_LLM_API_KEY }}
+      ZER0_LLM_BASE_URL: ${{ vars.ZER0_LLM_BASE_URL }}
+      ZER0_LLM_MODEL: ${{ vars.ZER0_LLM_MODEL }}
+      ZER0_ANTHROPIC_MODEL: ${{ vars.ZER0_ANTHROPIC_MODEL }}
+      ZER0_INPUT_PRICE: ${{ vars.ZER0_INPUT_PRICE }}
+      ZER0_OUTPUT_PRICE: ${{ vars.ZER0_OUTPUT_PRICE }}
+      ZER0_MONTHLY_BUDGET_USD: ${{ vars.ZER0_MONTHLY_BUDGET_USD }}
+      ZER0_AGENT_MAX_STEPS: ${{ vars.ZER0_AGENT_MAX_STEPS }}
+      ZER0_MCP_SERVERS: ${{ vars.ZER0_MCP_SERVERS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ env.WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ env.DEPLOY_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: What is being deployed
+        run: |
+          echo "commit: $(git rev-parse --short HEAD) - $(git log -1 --format=%s)"
+          echo "steps: $STEPS"
+
+      - name: Deploy (dry run)
+        if: ${{ inputs.dry_run }}
+        run: |
+          args=(); for s in $STEPS; do args+=(--step "$s"); done
+          bash deploy/deploy.sh "${args[@]}"
+
+      - name: Deploy to Cloud Run
+        if: ${{ !inputs.dry_run }}
+        run: |
+          args=(); for s in $STEPS; do args+=(--step "$s"); done
+          bash deploy/deploy.sh --apply "${args[@]}"
+
+      - name: Health check
+        if: ${{ !inputs.dry_run }}
+        run: |
+          for i in 1 2 3 4 5 6; do
+            if curl -fsS -m 60 "https://zer0-870371939888.us-central1.run.app/health"; then echo; break; fi
+            echo "not healthy yet (attempt $i)"; sleep 10
+            if [ "$i" = 6 ]; then echo "health check failed"; exit 1; fi
+          done

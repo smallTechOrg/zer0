@@ -1,0 +1,19 @@
+# Files `gcloud run deploy --source .` must not upload to Cloud Build (the Dockerfile itself must be uploaded).
+# Directory rules are anchored to the repo root (a bare name would also drop src/main/java/com/zer0/slack).
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.claude
+.idea
+.vscode
+*.iml
+/target/
+/spec/
+/deploy/
+/slack/
+README.md
+src/test
+*.log
+.DS_Store

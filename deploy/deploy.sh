@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Zer0 hosted deploy: Cloud Run service `zer0` (scale to zero, Slack events over HTTP) and a database role on the
+# EXISTING Cloud SQL instance (the app creates its database `zer0` at first boot).
+#
+#   deploy/deploy.sh                 DRY RUN (default): prints every command, executes nothing
+#   deploy/deploy.sh --apply         runs them
+#   deploy/deploy.sh --step deploy   only one step (repeatable): wif | db-user | deploy | verify | domain
+#
+# Default steps: db-user deploy verify. `wif` (one-time GitHub Actions trust) and `domain` only run when asked.
+# No Secret Manager: every setting is a plain Cloud Run environment variable taken from THIS process's environment
+# (GitHub Actions fills it from the `production` environment). Values go into a private temporary file for
+# --env-vars-file and are never printed.
+# Required (apply only): ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_DOCS0,
+#   and ZER0_ANTHROPIC_API_KEY unless ZER0_LLM_BASE_URL + ZER0_LLM_MODEL are set.
+set -euo pipefail
+
+PROJECT="${PROJECT:-ai-agent-boilerplate0}"
+PROJECT_NUMBER="${PROJECT_NUMBER:-870371939888}"
+REGION="${REGION:-us-central1}"
+INSTANCE="${INSTANCE:-ai-agent-db}"
+DB_HOST="${DB_HOST:-10.110.112.7}"
+SA="${SA:-870371939888-compute@developer.gserviceaccount.com}"
+DEPLOYER_SA="${DEPLOYER_SA:-github-actions-deployer@ai-agent-boilerplate0.iam.gserviceaccount.com}"
+GITHUB_REPO="${GITHUB_REPO:-smallTechOrg/zer0}"
+WIF_BRANCHES="${WIF_BRANCHES:-'refs/heads/main','refs/heads/feature/zer0-slack-front-door-20261201-0031-v0.1'}"
+SERVICE="${SERVICE:-zer0}"
+DB_NAME="${DB_NAME:-zer0}"
+DB_USER="${DB_USER:-zer0_app}"
+DOMAIN="${DOMAIN:-zer0.smalltech.in}"
+SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
+# docs0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
+MCP_SERVERS="${ZER0_MCP_SERVERS:-docs0=https://docs0-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
+
+cd "$(dirname "$0")/.."
+
+APPLY=0
+STEPS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --apply) APPLY=1 ;;
+    --step) shift; STEPS+=("${1:?--step needs a name}") ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ ${#STEPS[@]} -eq 0 ] && STEPS=(db-user deploy verify)
+
+if [ "$APPLY" -eq 1 ]; then echo "# MODE: APPLY (executing)"; else echo "# MODE: DRY RUN (nothing is executed; pass --apply to run)"; fi
+echo "# project=$PROJECT region=$REGION instance=$INSTANCE service=$SERVICE db=$DB_NAME role=$DB_USER"
+
+run() { echo "\$ $*"; if [ "$APPLY" -eq 1 ]; then eval "$*"; fi; }
+note() { echo "# $*"; }
+
+REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_DOCS0)
+OPTIONAL_ENV=(ZER0_ANTHROPIC_API_KEY ZER0_ANTHROPIC_MODEL ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
+  ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX)
+FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"
+  "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_MCP_SERVERS=$MCP_SERVERS")
+DEFAULT_ENV=("ZER0_ANTHROPIC_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
+  "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3")
+
+ENVFILE="<env-file>"
+make_env_file() {
+  local missing=() v
+  for v in "${REQUIRED_ENV[@]}"; do [ -n "${!v:-}" ] || missing+=("$v"); done
+  if [ -z "${ZER0_ANTHROPIC_API_KEY:-}" ] && { [ -z "${ZER0_LLM_BASE_URL:-}" ] || [ -z "${ZER0_LLM_MODEL:-}" ]; }; then
+    missing+=("ZER0_ANTHROPIC_API_KEY (or ZER0_LLM_BASE_URL + ZER0_LLM_MODEL)")
+  fi
+  if [ ${#missing[@]} -gt 0 ]; then echo "ERROR: set these environment variables first: ${missing[*]}" >&2; exit 1; fi
+  ENVFILE="$(mktemp)"; chmod 600 "$ENVFILE"; trap 'rm -f "$ENVFILE"' EXIT
+  python3 -I - "$ENVFILE" "${#DEFAULT_ENV[@]}" "${DEFAULT_ENV[@]}" "${FIXED_ENV[@]}" <<'PY'
+import json, os, sys
+out, ndefaults, pairs = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
+env = {}
+for pair in pairs[:ndefaults]:
+    k, v = pair.split("=", 1); env[k] = v
+names = os.environ.get("REQUIRED_NAMES", "").split() + os.environ.get("OPTIONAL_NAMES", "").split()
+for k in names:
+    if os.environ.get(k, ""):
+        env[k] = os.environ[k]
+for pair in pairs[ndefaults:]:
+    k, v = pair.split("=", 1); env[k] = v
+json.dump(env, open(out, "w"))
+PY
+}
+
+step_wif() {
+  note "step: wif (one-time, by an IAM admin): lets GitHub Actions of $GITHUB_REPO deploy without a key"
+  run "gcloud iam workload-identity-pools providers describe zer0-github --workload-identity-pool github --location global --project $PROJECT >/dev/null 2>&1 || gcloud iam workload-identity-pools providers create-oidc zer0-github --workload-identity-pool github --location global --project $PROJECT --display-name 'zer0 GitHub Actions' --issuer-uri https://token.actions.githubusercontent.com --attribute-mapping 'google.subject=assertion.sub,attribute.repository=assertion.repository,attribute.ref=assertion.ref' --attribute-condition \"assertion.repository=='$GITHUB_REPO' && assertion.ref in [$WIF_BRANCHES]\""
+  run "gcloud iam service-accounts add-iam-policy-binding $DEPLOYER_SA --project $PROJECT --role roles/iam.workloadIdentityUser --member 'principalSet://iam.googleapis.com/projects/$PROJECT_NUMBER/locations/global/workloadIdentityPools/github/attribute.repository/$GITHUB_REPO' >/dev/null"
+}
+
+step_db_user() {
+  note "step: db-user (role only; the app creates database '$DB_NAME' on first boot and owns it); password never printed"
+  if [ "$APPLY" -eq 1 ]; then : "${ZER0_DATABASE_PASSWORD:?set ZER0_DATABASE_PASSWORD}"; fi
+  run "if gcloud sql users list --instance $INSTANCE --project $PROJECT --format='value(name)' | grep -qx $DB_USER; then gcloud sql users set-password $DB_USER --instance $INSTANCE --project $PROJECT --password \"\$ZER0_DATABASE_PASSWORD\"; else gcloud sql users create $DB_USER --instance $INSTANCE --project $PROJECT --password \"\$ZER0_DATABASE_PASSWORD\"; fi"
+}
+
+step_deploy() {
+  note "step: deploy (Cloud Build from ./Dockerfile, then Cloud Run; scale to zero, request-based CPU, Slack requests held open)"
+  for f in .gcloudignore .dockerignore; do
+    if grep -qxF '.env' "$f" && grep -qxF '.env.*' "$f"; then note "ok: $f excludes .env and .env.*"; else
+      echo "ERROR: $f does not exclude .env / .env.*; refusing to continue" >&2; exit 1; fi
+  done
+  note "env vars (names only): required ${REQUIRED_ENV[*]}; optional ${OPTIONAL_ENV[*]}; fixed ${FIXED_ENV[*]%%=*}"
+  if [ "$APPLY" -eq 1 ]; then make_env_file; fi
+  run "gcloud run deploy $SERVICE --project $PROJECT --region $REGION --source . \\
+    --service-account $SA \\
+    --allow-unauthenticated --port 8080 \\
+    --min-instances 0 --max-instances 1 --timeout 300 --concurrency 20 --cpu 1 --memory 1Gi --cpu-boost \\
+    --network default --subnet default --vpc-egress private-ranges-only \\
+    --startup-probe 'httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=10,periodSeconds=10,timeoutSeconds=5,failureThreshold=18' \\
+    --env-vars-file \"\$ENVFILE\""
+}
+
+step_verify() {
+  note "step: verify (read-only)"
+  run "curl -fsS -m 60 $SERVICE_URL/health"
+  note "Slack app (renamed Zer0): Request URLs https://$DOMAIN/slack/events and https://$DOMAIN/slack/interactions"
+  note "(or $SERVICE_URL/... until the domain's certificate is issued); see slack/manifest.yml"
+}
+
+step_domain() {
+  note "step: domain: map $DOMAIN to the service, then add CNAME ${DOMAIN%%.*} -> ghs.googlehosted.com. at the DNS provider"
+  run "gcloud beta run domain-mappings describe --domain $DOMAIN --region $REGION --project $PROJECT >/dev/null 2>&1 || gcloud beta run domain-mappings create --service $SERVICE --domain $DOMAIN --region $REGION --project $PROJECT"
+}
+
+export REQUIRED_NAMES="${REQUIRED_ENV[*]}" OPTIONAL_NAMES="${OPTIONAL_ENV[*]}"
+for s in "${STEPS[@]}"; do
+  case "$s" in
+    wif) step_wif ;; db-user) step_db_user ;; deploy) step_deploy ;; verify) step_verify ;; domain) step_domain ;;
+    *) echo "unknown step: $s" >&2; exit 2 ;;
+  esac
+done
+note "done"
