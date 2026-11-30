@@ -13,7 +13,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 
-/** An MCP server on localhost shaped like docs0's: ask_docs, search_docs, read_document, record_feedback. */
+/** An MCP server on localhost shaped like tools0's: ask_docs, search_docs, read_document, record_feedback. */
 public final class FakeMcpServer implements AutoCloseable {
 
     public record Call(String tool, JsonObject arguments, String authorization) {}
@@ -49,7 +49,7 @@ public final class FakeMcpServer implements AutoCloseable {
         }
         Object result = switch (method) {
             case "initialize" -> JsonParser.parseString("""
-                    {"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"docs0"}}""");
+                    {"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"tools0"}}""");
             case "tools/list" -> JsonParser.parseString(TOOLS);
             case "tools/call" -> {
                 JsonObject params = message.getAsJsonObject("params");
@@ -81,7 +81,7 @@ public final class FakeMcpServer implements AutoCloseable {
         exchange.close();
     }
 
-    /** docs0's ask_docs answer citing the refund policy; other tools answer with a small JSON object. */
+    /** tools0's ask_docs answer citing the refund policy; other tools answer with a small JSON object. */
     public static JsonObject docsAnswer(Call call) {
         JsonObject structured = switch (call.tool()) {
             case "ask_docs" -> JsonParser.parseString("""

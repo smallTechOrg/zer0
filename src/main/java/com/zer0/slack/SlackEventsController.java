@@ -27,7 +27,7 @@ import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 /**
- * Slack's Events API and interactivity over HTTP, as in docs0. Every request is verified against the signing secret
+ * Slack's Events API and interactivity over HTTP, as in tools0. Every request is verified against the signing secret
  * on its raw bytes before anything is parsed (401 otherwise). Because Cloud Run freezes CPU after a response, a
  * request is held open until its work is done (at most ZER0_SLACK_HOLD_OPEN_SECONDS) and then answered 200. Slack
  * retries after three seconds; a retry of an event this instance already accepted is answered at once and not run

@@ -39,7 +39,7 @@ public class Zer0Agent {
     /** A source to show under the reply. */
     public record Source(String title, String url) {}
 
-    /** An interaction logged by another agent (docs0's interaction id), for feedback buttons. */
+    /** An interaction logged by another agent (tools0's interaction id), for feedback buttons. */
     public record AgentInteraction(String server, long interactionId) {}
 
     /** One tool call, for the log. */
@@ -51,7 +51,7 @@ public class Zer0Agent {
             List<ToolUse> tools, long inputTokens, long outputTokens, BigDecimal costUsd, BigDecimal agentCostUsd,
             int steps, String error) {}
 
-    /** Status lines for the person waiting, e.g. "Asking docs0…". */
+    /** Status lines for the person waiting, e.g. "Asking tools0…". */
     public interface Progress {
         void onStatus(String text);
 

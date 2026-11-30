@@ -4,7 +4,7 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * The network edge to the language model: Anthropic or an OpenAI-compatible endpoint (copied from docs0);
+ * The network edge to the language model: Anthropic or an OpenAI-compatible endpoint (copied from tools0);
  * tests substitute a scripted fake. Nothing outside the implementation sees SDK types.
  */
 public interface LlmClient {

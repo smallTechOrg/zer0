@@ -12,7 +12,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * Who will see a reply, built exactly as docs0 built it for Slack: the asker in a DM; every human member of a
+ * Who will see a reply, built exactly as tools0 built it for Slack: the asker in a DM; every human member of a
  * private channel when there are at least two; nobody (shared knowledge only) in a public channel, a one-person
  * channel, or whenever Slack cannot say. Failures always narrow the audience, never widen access.
  */

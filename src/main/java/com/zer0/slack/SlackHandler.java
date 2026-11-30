@@ -21,7 +21,7 @@ public class SlackHandler {
 
     private static final Logger log = LoggerFactory.getLogger(SlackHandler.class);
     static final String THINKING = "Thinking…";
-    static final String HINT = "Hi! Ask me anything about smallTech — I'll check with docs0 and the rest of the Zer0 agents.";
+    static final String HINT = "Hi! Ask me anything about smallTech — I'll check with tools0 and the rest of the Zer0 agents.";
     static final String NO_MODEL = "Zer0 has no AI model configured yet, so it cannot answer.";
     static final String OVER_BUDGET = "Zer0 has reached this month's spending limit, so it cannot answer until next month.";
     static final String APOLOGY = "Sorry, I couldn't finish that answer. Please try again in a moment.";

@@ -15,17 +15,17 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 /**
- * Real model, real docs0 over MCP. Skipped unless ZER0_LIVE=1 with ZER0_ANTHROPIC_API_KEY, ZER0_DOCS0_URL (default
- * http://localhost:8080/mcp) and ZER0_MCP_TOKEN_DOCS0 in the environment, so the normal gate never spends money.
+ * Real model, real tools0 over MCP. Skipped unless ZER0_LIVE=1 with ZER0_ANTHROPIC_API_KEY, ZER0_TOOLS0_URL (default
+ * http://localhost:8080/mcp) and ZER0_MCP_TOKEN_TOOLS0 in the environment, so the normal gate never spends money.
  */
 @EnabledIfEnvironmentVariable(named = "ZER0_LIVE", matches = "1")
 class LiveZer0Check {
 
     @Test
-    void answersACompanyQuestionThroughDocs0WithSources() {
+    void answersACompanyQuestionThroughTools0WithSources() {
         var env = System.getenv();
-        AgentRegistry registry = new AgentRegistry(List.of(new McpClient("docs0",
-                env.getOrDefault("ZER0_DOCS0_URL", "http://localhost:8080/mcp"), env.get("ZER0_MCP_TOKEN_DOCS0"))),
+        AgentRegistry registry = new AgentRegistry(List.of(new McpClient("tools0",
+                env.getOrDefault("ZER0_TOOLS0_URL", "http://localhost:8080/mcp"), env.get("ZER0_MCP_TOKEN_TOOLS0"))),
                 Clock.systemUTC());
         var settings = new Zer0Properties.Model(env.get("ZER0_ANTHROPIC_API_KEY"), "claude-sonnet-5-5", null, null,
                 null, new BigDecimal("3"), new BigDecimal("15"), 8);
@@ -39,7 +39,7 @@ class LiveZer0Check {
 
         System.out.println("LIVE outcome=" + reply.outcome() + " steps=" + reply.steps() + " tools=" + reply.tools()
                 + " in=" + reply.inputTokens() + " out=" + reply.outputTokens() + " cost=" + reply.costUsd()
-                + " docs0Cost=" + reply.agentCostUsd() + " error=" + reply.error());
+                + " tools0Cost=" + reply.agentCostUsd() + " error=" + reply.error());
         System.out.println("LIVE progress=" + progress);
         System.out.println("LIVE reply:\n" + reply.text());
         reply.sources().forEach(s -> System.out.println("LIVE source: " + s.title() + " " + s.url()));
