@@ -2,10 +2,10 @@
 
 ## Stack
 
-Java 25, Spring Boot 4.1 (web MVC, JDBC, Flyway), PostgreSQL. Same stack as docs0 (binding choice by the user,
+Java 25, Spring Boot 4.1 (web MVC, JDBC, Flyway), PostgreSQL. Same stack as tools0 (binding choice by the user,
 2026-12-01), so code and operations are shared. No Slack SDK: Zer0 calls the few Slack Web API methods it needs
 with the JDK HTTP client and Gson. LLM: Anthropic Java SDK (default) or any OpenAI-compatible endpoint
-(e.g. router0), both behind one `LlmClient` interface copied from docs0.
+(e.g. router0), both behind one `LlmClient` interface copied from tools0.
 
 ## Layout
 

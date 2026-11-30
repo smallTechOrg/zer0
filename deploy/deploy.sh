@@ -10,7 +10,7 @@
 # No Secret Manager: every setting is a plain Cloud Run environment variable taken from THIS process's environment
 # (GitHub Actions fills it from the `production` environment). Values go into a private temporary file for
 # --env-vars-file and are never printed.
-# Required (apply only): ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_DOCS0,
+# Required (apply only): ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0,
 #   and ZER0_ANTHROPIC_API_KEY unless ZER0_LLM_BASE_URL + ZER0_LLM_MODEL are set.
 set -euo pipefail
 
@@ -28,8 +28,8 @@ DB_NAME="${DB_NAME:-zer0}"
 DB_USER="${DB_USER:-zer0_app}"
 DOMAIN="${DOMAIN:-}"   # zer0.smalltech.in is the zer0 website (GitHub Pages); set DOMAIN to map another name
 SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
-# docs0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
-MCP_SERVERS="${ZER0_MCP_SERVERS:-docs0=https://docs0-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
+# tools0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
+MCP_SERVERS="${ZER0_MCP_SERVERS:-tools0=https://tools0-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
 
 cd "$(dirname "$0")/.."
 
@@ -52,7 +52,7 @@ echo "# project=$PROJECT region=$REGION instance=$INSTANCE service=$SERVICE db=$
 run() { echo "\$ $*"; if [ "$APPLY" -eq 1 ]; then eval "$*"; fi; }
 note() { echo "# $*"; }
 
-REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_DOCS0)
+REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0)
 OPTIONAL_ENV=(ZER0_ANTHROPIC_API_KEY ZER0_ANTHROPIC_MODEL ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
   ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX)
 FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"

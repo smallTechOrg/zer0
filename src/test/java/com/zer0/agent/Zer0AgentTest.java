@@ -25,7 +25,7 @@ class Zer0AgentTest {
     @BeforeEach
     void start() throws Exception {
         server = new FakeMcpServer();
-        registry = new AgentRegistry(List.of(new McpClient("docs0", server.url(), "t")), Clock.systemUTC());
+        registry = new AgentRegistry(List.of(new McpClient("tools0", server.url(), "t")), Clock.systemUTC());
     }
 
     @AfterEach
@@ -51,7 +51,7 @@ class Zer0AgentTest {
 
                     private LlmTurn next() {
                         int n = calls.incrementAndGet();
-                        return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c" + n, "docs0__ask_docs",
+                        return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c" + n, "tools0__ask_docs",
                                 Map.of("question", "again"))), 1_000_000, 0, "tool_use");
                     }
                 };

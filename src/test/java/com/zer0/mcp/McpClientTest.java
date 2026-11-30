@@ -27,7 +27,7 @@ class McpClientTest {
 
     @Test
     void initializesOnceListsToolsAndCallsThemWithTheToken() {
-        McpClient client = new McpClient("docs0", server.url(), "d0-mcp-x");
+        McpClient client = new McpClient("tools0", server.url(), "d0-mcp-x");
 
         assertThat(client.listTools()).extracting(McpClient.Tool::name)
                 .containsExactly("ask_docs", "search_docs", "read_document", "record_feedback");
@@ -58,10 +58,10 @@ class McpClientTest {
         assertThatThrownBy(dead::listTools).isInstanceOf(McpClient.McpException.class).hasMessageContaining("dead")
                 .hasMessageNotContaining("Bearer");
 
-        AgentRegistry registry = new AgentRegistry(List.of(dead, new McpClient("docs0", server.url(), "t")),
+        AgentRegistry registry = new AgentRegistry(List.of(dead, new McpClient("tools0", server.url(), "t")),
                 Clock.systemUTC());
         assertThat(registry.modelTools()).extracting(AgentRegistry.ModelTool::qualifiedName)
-                .containsExactly("docs0__ask_docs", "docs0__search_docs", "docs0__read_document");
+                .containsExactly("tools0__ask_docs", "tools0__search_docs", "tools0__read_document");
         assertThat(registry.status()).anySatisfy(s -> {
             assertThat(s.name()).isEqualTo("dead");
             assertThat(s.up()).isFalse();
@@ -70,8 +70,8 @@ class McpClientTest {
 
     @Test
     void injectedArgumentsAreHiddenFromTheModelAndAlwaysFilledByCode() {
-        AgentRegistry registry = new AgentRegistry(List.of(new McpClient("docs0", server.url(), "t")), Clock.systemUTC());
-        AgentRegistry.ModelTool ask = registry.find("docs0__ask_docs").orElseThrow();
+        AgentRegistry registry = new AgentRegistry(List.of(new McpClient("tools0", server.url(), "t")), Clock.systemUTC());
+        AgentRegistry.ModelTool ask = registry.find("tools0__ask_docs").orElseThrow();
 
         assertThat(ask.spec().properties()).containsOnlyKeys("question");
         assertThat(ask.injected()).containsExactlyInAnyOrder("audience", "conversation", "asker_slack_id");

@@ -54,7 +54,7 @@ zer0:
     # Slack Web API base, overridable for tests.
     api-base: ${ZER0_SLACK_API_BASE:https://slack.com/api/}
   # The agents Zer0 can call over MCP: a comma-separated list of name=url. Each agent's token is in
-  # ZER0_MCP_TOKEN_<NAME> (upper case), e.g. ZER0_MCP_SERVERS=docs0=https://docs0.smalltech.in/mcp and
-  # ZER0_MCP_TOKEN_DOCS0=d0-mcp-...
+  # ZER0_MCP_TOKEN_<NAME> (upper case), e.g. ZER0_MCP_SERVERS=tools0=https://tools0.smalltech.in/mcp and
+  # ZER0_MCP_TOKEN_TOOLS0=d0-mcp-...
   mcp:
     servers: ${ZER0_MCP_SERVERS:}

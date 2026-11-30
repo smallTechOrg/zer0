@@ -1,9 +1,9 @@
-# Slack app manifest for Zer0 on Cloud Run (events over HTTP). This is the SAME Slack app that docs0 used (renamed
+# Slack app manifest for Zer0 on Cloud Run (events over HTTP). This is the SAME Slack app that tools0 used (renamed
 # Zer0): https://api.slack.com/apps -> the app -> App Manifest -> paste -> Save, then Reinstall to Workspace.
 # zer0.smalltech.in is the zer0 website (GitHub Pages), so Slack uses the service's Cloud Run address.
 display_information:
   name: Zer0
-  description: smallTech's assistant. Asks docs0 and the rest of the Zer0 agents for you.
+  description: smallTech's assistant. Asks tools0 and the rest of the Zer0 agents for you.
   background_color: "#111827"
 features:
   app_home:

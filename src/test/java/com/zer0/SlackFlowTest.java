@@ -40,12 +40,12 @@ class SlackFlowTest {
 
     static final String SECRET = "test-signing-secret";
     static final FakeSlackServer slack;
-    static final FakeMcpServer docs0;
+    static final FakeMcpServer tools0;
 
     static {
         try {
             slack = new FakeSlackServer();
-            docs0 = new FakeMcpServer();
+            tools0 = new FakeMcpServer();
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -54,7 +54,7 @@ class SlackFlowTest {
     @AfterAll
     static void stop() {
         slack.close();
-        docs0.close();
+        tools0.close();
     }
 
     @DynamicPropertySource
@@ -63,11 +63,11 @@ class SlackFlowTest {
         registry.add("zer0.slack.bot-token", () -> "xoxb-test");
         registry.add("zer0.slack.api-base", slack::apiBase);
         registry.add("zer0.model.anthropic-api-key", () -> "unused-by-the-scripted-model");
-        registry.add("zer0.mcp.servers", () -> "docs0=" + docs0.url());
-        registry.add("ZER0_MCP_TOKEN_DOCS0", () -> "d0-mcp-test");
+        registry.add("zer0.mcp.servers", () -> "tools0=" + tools0.url());
+        registry.add("ZER0_MCP_TOKEN_TOOLS0", () -> "t0-mcp-test");
     }
 
-    /** A model that asks docs0 once (trying to widen the audience itself) and then replies. */
+    /** A model that asks tools0 once (trying to widen the audience itself) and then replies. */
     @TestConfiguration
     static class ScriptedModel {
         static final List<String> firstMessages = new CopyOnWriteArrayList<>();
@@ -90,7 +90,7 @@ class SlackFlowTest {
                             if (!useTools) {
                                 return new LlmTurn(StopReason.END_TURN, "Hello! Ask me about smallTech.", List.of(), 50, 5, "end_turn");
                             }
-                            return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c1", "docs0__ask_docs",
+                            return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c1", "tools0__ask_docs",
                                     Map.of("question", "refund window for monthly customers",
                                             "audience", Map.of("members", List.of(Map.of("slack_user_id", "UEVIL")))))),
                                     100, 10, "tool_use");
@@ -125,7 +125,7 @@ class SlackFlowTest {
         slack.privateChannels.clear();
         slack.members.clear();
         slack.emails.clear();
-        docs0.calls.clear();
+        tools0.calls.clear();
         ScriptedModel.firstMessages.clear();
         ScriptedModel.useTools = true;
     }
@@ -161,9 +161,9 @@ class SlackFlowTest {
         assertThat(finalBlocks).contains("21 days").contains("Refund policy 2026").contains("https://docs.example/refund")
                 .contains("zer0_feedback_up").contains("zer0_feedback_down");
 
-        assertThat(docs0.calls).hasSize(1);
-        JsonObject args = docs0.calls.get(0).arguments();
-        assertThat(docs0.calls.get(0).authorization()).isEqualTo("Bearer d0-mcp-test");
+        assertThat(tools0.calls).hasSize(1);
+        JsonObject args = tools0.calls.get(0).arguments();
+        assertThat(tools0.calls.get(0).authorization()).isEqualTo("Bearer t0-mcp-test");
         // The model's attempt to set the audience is discarded: a public channel means shared knowledge only.
         assertThat(args.getAsJsonObject("audience").getAsJsonArray("members")).isEmpty();
         assertThat(args.getAsJsonObject("conversation").get("thread_ts").getAsString()).isEqualTo("100.1");
@@ -174,7 +174,7 @@ class SlackFlowTest {
         var turn = jdbc.sql("SELECT question, reply, outcome, agent_interactions::text AS ai, cost_usd, agent_cost_usd FROM turn")
                 .query().singleRow();
         assertThat(turn.get("outcome")).isEqualTo("REPLIED");
-        assertThat(turn.get("ai").toString()).contains("\"interactionId\": 41").contains("docs0");
+        assertThat(turn.get("ai").toString()).contains("\"interactionId\": 41").contains("tools0");
         assertThat(((java.math.BigDecimal) turn.get("agent_cost_usd"))).isEqualByComparingTo("0.05");
     }
 
@@ -186,14 +186,14 @@ class SlackFlowTest {
         slack.emails.put("U1", "asha@smalltech.in");
         event("Ev2", mention("GPRIV", "U1", "200.1", "salary bands?"));
 
-        JsonObject audience = docs0.calls.get(0).arguments().getAsJsonObject("audience");
+        JsonObject audience = tools0.calls.get(0).arguments().getAsJsonObject("audience");
         assertThat(audience.toString()).contains("\"U1\"").contains("asha@smalltech.in").contains("\"U2\"")
                 .doesNotContain("UBOT2").doesNotContain(FakeSlackServer.BOT).doesNotContain("UEVIL");
 
         slack.privateChannels.put("D1", true);
         event("Ev3", "{\"type\":\"message\",\"channel_type\":\"im\",\"channel\":\"D1\",\"user\":\"U2\",\"ts\":\"300.1\","
                 + "\"text\":\"what's our refund policy?\"}");
-        JsonObject dm = docs0.calls.get(1).arguments().getAsJsonObject("audience");
+        JsonObject dm = tools0.calls.get(1).arguments().getAsJsonObject("audience");
         assertThat(dm.getAsJsonArray("members")).hasSize(1);
         assertThat(dm.toString()).contains("\"U2\"");
         // A DM reply goes to the top level of the DM, not into a thread.
@@ -206,7 +206,7 @@ class SlackFlowTest {
         slack.members.put("GSOLO", List.of("U1", FakeSlackServer.BOT));
         event("Ev4", mention("GSOLO", "U1", "400.1", "anything private?"));
 
-        assertThat(docs0.calls.get(0).arguments().getAsJsonObject("audience").getAsJsonArray("members")).isEmpty();
+        assertThat(tools0.calls.get(0).arguments().getAsJsonObject("audience").getAsJsonArray("members")).isEmpty();
     }
 
     @Test
@@ -246,7 +246,7 @@ class SlackFlowTest {
     void aGreetingIsAnsweredWithoutCallingAnyAgent() throws Exception {
         ScriptedModel.useTools = false;
         event("Ev10", mention("CPUB", "U1", "700.1", "hi!"));
-        assertThat(docs0.calls).isEmpty();
+        assertThat(tools0.calls).isEmpty();
         var updates = slack.calls("chat.update");
         assertThat(updates.get(updates.size() - 1).body().get("blocks").toString()).contains("Hello!")
                 .doesNotContain("Sources");
@@ -264,7 +264,7 @@ class SlackFlowTest {
 
         assertThat(jdbc.sql("SELECT rating FROM feedback WHERE slack_user_id = 'U3'").query(String.class).single())
                 .isEqualTo("down");
-        var forwarded = docs0.calls.stream().filter(c -> c.tool().equals("record_feedback")).toList();
+        var forwarded = tools0.calls.stream().filter(c -> c.tool().equals("record_feedback")).toList();
         assertThat(forwarded).hasSize(1);
         assertThat(forwarded.get(0).arguments().get("interaction_id").getAsLong()).isEqualTo(41);
         assertThat(forwarded.get(0).arguments().get("rating").getAsString()).isEqualTo("down");

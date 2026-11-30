@@ -66,7 +66,7 @@ public class AgentRegistry {
         this.clock = clock;
     }
 
-    /** Parses "docs0=https://x/mcp,sales0=https://y/mcp"; each token comes from ZER0_MCP_TOKEN_<NAME>. */
+    /** Parses "tools0=https://x/mcp,sales0=https://y/mcp"; each token comes from ZER0_MCP_TOKEN_<NAME>. */
     static List<McpClient> parse(String servers, Environment env) {
         List<McpClient> out = new ArrayList<>();
         if (servers == null || servers.isBlank()) {

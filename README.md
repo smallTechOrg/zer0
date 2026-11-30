@@ -3,7 +3,7 @@
 The master agent, able to interface with all the Zer0 ensemble of agents.
 
 Zer0 is smallTech's assistant in Slack. People @mention it or DM it; it answers by calling the other agents of
-the ensemble over **MCP**. Phase 1 talks to **docs0** (company documentation: Google Drive, Gmail, Grain, Slack
+the ensemble over **MCP**. Phase 1 talks to **tools0** (company documentation: Google Drive, Gmail, Grain, Slack
 history, Linear, Trello). See `spec/` for the design and the roadmap.
 
 ## How it works
@@ -12,17 +12,17 @@ history, Linear, Trello). See `spec/` for the design and the roadmap.
 2. Zer0 posts "Thinking…" in the thread, works out **who will see the reply** (DM: the asker; private channel:
    every human member; public channel: nobody, so shared knowledge only), and runs its agent.
 3. The agent (Claude, or any OpenAI-compatible model such as router0) calls agent tools such as
-   `docs0__ask_docs`. The audience, the thread and the asker are filled in by Zer0's code, never by the model,
+   `tools0__ask_docs`. The audience, the thread and the asker are filled in by Zer0's code, never by the model,
    so private documents follow the same rules as before.
-4. The reply replaces "Thinking…", with docs0's sources and 👍/👎 buttons (forwarded to docs0 as feedback).
+4. The reply replaces "Thinking…", with tools0's sources and 👍/👎 buttons (forwarded to tools0 as feedback).
    Every question, reply, tool call and cost is logged in Postgres.
 
 ## Run locally
 
-Requirements: Java 25, PostgreSQL (`createdb zer0 && createdb zer0_test`), a running docs0.
+Requirements: Java 25, PostgreSQL (`createdb zer0 && createdb zer0_test`), a running tools0.
 
 ```bash
-cp .env.example .env        # fill in the model key and docs0's MCP token (docs0 -> Admin -> Agents -> Create token)
+cp .env.example .env        # fill in the model key and tools0's MCP token (tools0 -> Admin -> Agents -> Create token)
 ./mvnw spring-boot:run      # http://localhost:8090/health?detail=1
 ```
 
@@ -32,12 +32,12 @@ Slack can only reach a public URL, so for Slack itself use the hosted service (b
 
 ```bash
 ./mvnw -B verify                                  # unit + integration (fake Slack, fake MCP server, scripted model)
-set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # real model + real docs0
+set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # real model + real tools0
 ```
 
 ## Deploy (Cloud Run, via GitHub Actions)
 
-Same pattern as docs0: Cloud Run service `zer0` in `ai-agent-boilerplate0`, scale to zero, database `zer0` on the
+Same pattern as tools0: Cloud Run service `zer0` in `ai-agent-boilerplate0`, scale to zero, database `zer0` on the
 shared Cloud SQL instance `ai-agent-db` (created by the app on first boot as role `zer0_app`), configuration in the
 GitHub environment `production`:
 
@@ -46,15 +46,15 @@ GitHub environment `production`:
 | `ZER0_SLACK_BOT_TOKEN` | secret | the Zer0 Slack app's bot token (`xoxb-`) |
 | `ZER0_SLACK_SIGNING_SECRET` | secret | Slack app → Basic Information → Signing Secret |
 | `ZER0_ANTHROPIC_API_KEY` | secret | or `ZER0_LLM_BASE_URL` + `ZER0_LLM_MODEL` (variables) + `ZER0_LLM_API_KEY` (secret) |
-| `ZER0_MCP_TOKEN_DOCS0` | secret | created on hosted docs0's Admin → Agents page |
+| `ZER0_MCP_TOKEN_TOOLS0` | secret | created on hosted tools0's Admin → Agents page |
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
-| `ZER0_MCP_SERVERS` | variable, optional | default `docs0=https://docs0-870371939888.us-central1.run.app/mcp` |
+| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
 `https://zer0-870371939888.us-central1.run.app` (`zer0.smalltech.in` is the zer0 website on GitHub Pages; pick
 another name and run `DOMAIN=<name> deploy/deploy.sh --apply --step domain` if a custom domain is wanted).
 Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`).
 
-**Slack cutover:** the Slack app formerly called docs0 is now Zer0. Paste `slack/manifest.yml` into its App
-Manifest (request URLs point at Zer0) and reinstall. docs0 then stops receiving Slack events and serves Zer0 over
+**Slack cutover:** the Slack app formerly called tools0 is now Zer0. Paste `slack/manifest.yml` into its App
+Manifest (request URLs point at Zer0) and reinstall. tools0 then stops receiving Slack events and serves Zer0 over
 MCP only; it keeps reading Slack history with the same bot token.
