@@ -31,14 +31,17 @@ SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.a
 # tools0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
 # The other production agents are added only when their token is set: each agent's MCP endpoint is disabled
 # without its own token, so listing one here without a token would only show it as down. "name|Cloud Run service".
-MCP_AGENTS=("sales0|sales0" "cloud0|cloud0" "router0|router0-gateway" "chatbot0|zero-sales-agent")
+# "name|Cloud Run service[|url]": sales0 only accepts its own host (SALES0_ALLOWED_HOSTS), so it needs its domain URL.
+MCP_AGENTS=("sales0|sales0|https://sales0.smalltech.in/mcp" "cloud0|cloud0" "router0|router0-gateway" "chatbot0|zero-sales-agent")
 MCP_TOKEN_ENV=()
 for a in "${MCP_AGENTS[@]}"; do MCP_TOKEN_ENV+=("ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"); done
 default_mcp_servers() {
   local list="tools0=https://tools0-${PROJECT_NUMBER}.${REGION}.run.app/mcp" a tok
   for a in "${MCP_AGENTS[@]}"; do
     tok="ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
-    if [ -n "${!tok:-}" ]; then list="$list,${a%%|*}=https://${a##*|}-${PROJECT_NUMBER}.${REGION}.run.app/mcp"; fi
+    if [ -n "${!tok:-}" ]; then
+      IFS="|" read -r an svc url <<<"$a"; list="$list,$an=${url:-https://$svc-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
+    fi
   done
   echo "$list"
 }
