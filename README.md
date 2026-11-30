@@ -50,8 +50,9 @@ GitHub environment `production`:
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
 | `ZER0_MCP_SERVERS` | variable, optional | default `docs0=https://docs0-870371939888.us-central1.run.app/mcp` |
 
-One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, and
-`--step domain` for `zer0.smalltech.in` (CNAME `zer0` → `ghs.googlehosted.com.`).
+One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
+`https://zer0-870371939888.us-central1.run.app` (`zer0.smalltech.in` is the zer0 website on GitHub Pages; pick
+another name and run `DOMAIN=<name> deploy/deploy.sh --apply --step domain` if a custom domain is wanted).
 Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`).
 
 **Slack cutover:** the Slack app formerly called docs0 is now Zer0. Paste `slack/manifest.yml` into its App
