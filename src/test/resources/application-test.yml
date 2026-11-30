@@ -1,0 +1,29 @@
+# Tests never use real credentials: every integration is forced off or pointed at a local fake here,
+# overriding anything a local .env would supply.
+spring:
+  datasource:
+    url: ${ZER0_TEST_DATABASE_URL:jdbc:postgresql://localhost:5432/zer0_test}
+    hikari:
+      minimum-idle: 1
+      maximum-pool-size: 4
+
+zer0:
+  database:
+    auto-create: false
+  model:
+    anthropic-api-key: ""
+    anthropic-model: claude-sonnet-5-5
+    base-url: ""
+    model: ""
+    api-key: ""
+    input-price-per-mtok: 2.00
+    output-price-per-mtok: 10.00
+    max-steps: 8
+  monthly-budget-usd: 50
+  slack:
+    bot-token: ""
+    signing-secret: ""
+    hold-open-seconds: 20
+    api-base: http://127.0.0.1:1/api/
+  mcp:
+    servers: ""

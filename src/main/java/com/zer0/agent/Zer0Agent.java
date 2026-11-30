@@ -1,0 +1,240 @@
+package com.zer0.agent;
+
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.zer0.agent.LlmClient.LlmSession;
+import com.zer0.agent.LlmClient.LlmTurn;
+import com.zer0.agent.LlmClient.StopReason;
+import com.zer0.agent.LlmClient.ToolCall;
+import com.zer0.agent.LlmClient.ToolResult;
+import com.zer0.config.Zer0Properties;
+import com.zer0.mcp.AgentRegistry;
+import com.zer0.mcp.AgentRegistry.CallContext;
+import com.zer0.mcp.AgentRegistry.ModelTool;
+import com.zer0.mcp.McpClient;
+import java.math.BigDecimal;
+import java.time.Clock;
+import java.time.LocalDate;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.stereotype.Service;
+
+/** Zer0's tool loop: the model calls agent tools until it writes the reply (spec/agent.md). */
+@Service
+public class Zer0Agent {
+
+    private static final Logger log = LoggerFactory.getLogger(Zer0Agent.class);
+    static final int MAX_TOOL_RESULT_CHARS = 40_000;
+    static final int MAX_HISTORY = 10;
+
+    /** One earlier question in the thread and Zer0's reply. */
+    public record Exchange(String question, String reply) {}
+
+    /** A source to show under the reply. */
+    public record Source(String title, String url) {}
+
+    /** An interaction logged by another agent (docs0's interaction id), for feedback buttons. */
+    public record AgentInteraction(String server, long interactionId) {}
+
+    /** One tool call, for the log. */
+    public record ToolUse(String tool, boolean error, long durationMs) {}
+
+    public enum Outcome { REPLIED, ERROR }
+
+    public record Reply(Outcome outcome, String text, List<Source> sources, List<AgentInteraction> interactions,
+            List<ToolUse> tools, long inputTokens, long outputTokens, BigDecimal costUsd, BigDecimal agentCostUsd,
+            int steps, String error) {}
+
+    /** Status lines for the person waiting, e.g. "Asking docs0…". */
+    public interface Progress {
+        void onStatus(String text);
+
+        Progress NONE = text -> {};
+    }
+
+    private final LlmClient llm;
+    private final AgentRegistry agents;
+    private final Zer0Properties.Model settings;
+    private final Clock clock;
+
+    @Autowired
+    public Zer0Agent(LlmClient llm, AgentRegistry agents, Zer0Properties props) {
+        this(llm, agents, props.model(), Clock.systemUTC());
+    }
+
+    public Zer0Agent(LlmClient llm, AgentRegistry agents, Zer0Properties.Model settings, Clock clock) {
+        this.llm = llm;
+        this.agents = agents;
+        this.settings = settings;
+        this.clock = clock;
+    }
+
+    public Reply answer(String question, List<Exchange> history, CallContext context, Progress progress) {
+        Run run = new Run(context, progress == null ? Progress.NONE : progress);
+        try {
+            return run.go(question, history);
+        } catch (LlmClient.LlmException e) {
+            log.warn("Model call failed: type={}", e.type());
+            return run.result(Outcome.ERROR, null, "model call failed: " + e.type());
+        } catch (RuntimeException e) {
+            log.warn("Zer0 agent failed: {}", e.toString());
+            return run.result(Outcome.ERROR, null, "agent failed: " + e.getClass().getSimpleName());
+        }
+    }
+
+    static String firstMessage(String question, List<Exchange> history) {
+        StringBuilder text = new StringBuilder();
+        List<Exchange> recent = history == null ? List.of()
+                : history.subList(Math.max(0, history.size() - MAX_HISTORY), history.size());
+        if (!recent.isEmpty()) {
+            text.append("Earlier in this Slack thread, oldest first:\n");
+            for (Exchange e : recent) {
+                text.append("Question: ").append(e.question()).append('\n');
+                text.append("Your reply: ").append(e.reply() == null ? "(none)" : e.reply()).append("\n\n");
+            }
+            text.append("New question:\n");
+        }
+        return text.append(question).toString();
+    }
+
+    private final class Run {
+        private final CallContext context;
+        private final Progress progress;
+        private final long started = System.nanoTime();
+        private final List<ToolUse> tools = new ArrayList<>();
+        private final Map<String, Source> sources = new LinkedHashMap<>();
+        private final List<AgentInteraction> interactions = new ArrayList<>();
+        private long inputTokens;
+        private long outputTokens;
+        private BigDecimal agentCost = BigDecimal.ZERO;
+        private int steps;
+
+        Run(CallContext context, Progress progress) {
+            this.context = context;
+            this.progress = progress;
+        }
+
+        Reply go(String question, List<Exchange> history) {
+            List<ModelTool> available = agents.modelTools();
+            LlmSession session = llm.start(SystemPrompt.build(LocalDate.now(clock), agents.servers()),
+                    available.stream().map(ModelTool::spec).toList());
+            LlmTurn turn = count(session.send(firstMessage(question, history)));
+            int maxSteps = Math.max(1, settings.maxSteps());
+            boolean warned = false;
+            while (turn.stopReason() == StopReason.TOOL_USE && !turn.toolCalls().isEmpty()) {
+                if (steps >= maxSteps) {
+                    if (warned) {
+                        return result(Outcome.ERROR, null, "step limit reached");
+                    }
+                    warned = true;
+                    List<ToolResult> skipped = turn.toolCalls().stream()
+                            .map(c -> new ToolResult(c.id(), "Not run: the step limit is reached.", true)).toList();
+                    turn = count(session.sendToolResults(skipped, "Write your reply now with what you have."));
+                    continue;
+                }
+                List<ToolResult> results = new ArrayList<>();
+                for (ToolCall call : turn.toolCalls()) {
+                    results.add(run(call, available));
+                }
+                turn = count(session.sendToolResults(results, null));
+            }
+            return switch (turn.stopReason()) {
+                case END_TURN, OTHER -> turn.text() == null || turn.text().isBlank()
+                        ? result(Outcome.ERROR, null, "empty reply (" + turn.stopDetail() + ")")
+                        : result(Outcome.REPLIED, turn.text().strip(), null);
+                case MAX_TOKENS -> result(Outcome.ERROR, null, "reply too long");
+                case REFUSAL -> result(Outcome.ERROR, null, "model refused: " + turn.stopDetail());
+                case TOOL_USE -> result(Outcome.ERROR, null, "tool call without tools");
+            };
+        }
+
+        private LlmTurn count(LlmTurn turn) {
+            steps++;
+            inputTokens += turn.inputTokens();
+            outputTokens += turn.outputTokens();
+            return turn;
+        }
+
+        private ToolResult run(ToolCall call, List<ModelTool> available) {
+            Optional<ModelTool> tool = available.stream().filter(t -> t.qualifiedName().equals(call.name())).findFirst();
+            if (tool.isEmpty()) {
+                tools.add(new ToolUse(call.name(), true, 0));
+                return new ToolResult(call.id(), "Unknown tool " + call.name() + ".", true);
+            }
+            progress.onStatus(status(tool.get()));
+            long t0 = System.nanoTime();
+            try {
+                McpClient.Result result = agents.call(tool.get(), call.input(), context);
+                tools.add(new ToolUse(call.name(), result.isError(), (System.nanoTime() - t0) / 1_000_000));
+                collect(tool.get(), result);
+                String text = result.text() == null ? "" : result.text();
+                if (text.length() > MAX_TOOL_RESULT_CHARS) {
+                    text = text.substring(0, MAX_TOOL_RESULT_CHARS) + "\n[truncated]";
+                }
+                return new ToolResult(call.id(), text.isEmpty() ? "(no content)" : text, result.isError());
+            } catch (McpClient.McpException e) {
+                tools.add(new ToolUse(call.name(), true, (System.nanoTime() - t0) / 1_000_000));
+                log.warn("Agent tool {} failed: {}", call.name(), e.getMessage());
+                return new ToolResult(call.id(), tool.get().server() + " could not be reached right now.", true);
+            }
+        }
+
+        private String status(ModelTool tool) {
+            return switch (tool.tool()) {
+                case "ask_docs" -> "Asking " + tool.server() + "…";
+                case "search_docs" -> "Searching " + tool.server() + "…";
+                case "read_document" -> "Reading a document in " + tool.server() + "…";
+                default -> "Using " + tool.server() + "…";
+            };
+        }
+
+        /** Sources, interaction ids and cost that an agent reported, from its structured result. */
+        private void collect(ModelTool tool, McpClient.Result result) {
+            JsonObject s = result.structured();
+            if (s == null || result.isError()) {
+                return;
+            }
+            if (s.get("interaction_id") != null && s.get("interaction_id").isJsonPrimitive()) {
+                interactions.add(new AgentInteraction(tool.server(), s.get("interaction_id").getAsLong()));
+            }
+            if (s.get("cost_usd") != null && s.get("cost_usd").isJsonPrimitive()) {
+                try {
+                    agentCost = agentCost.add(s.get("cost_usd").getAsBigDecimal());
+                } catch (RuntimeException ignored) {
+                    // not a number: leave it out
+                }
+            }
+            boolean answered = s.get("kind") == null || !s.get("kind").isJsonPrimitive()
+                    || "ANSWER".equals(s.get("kind").getAsString());
+            if (answered && s.get("citations") != null && s.get("citations").isJsonArray()) {
+                for (JsonElement e : s.getAsJsonArray("citations")) {
+                    if (e instanceof JsonObject c) {
+                        String url = text(c, "url");
+                        String title = text(c, "title");
+                        if (title != null) {
+                            sources.putIfAbsent(url != null ? url : title, new Source(title, url));
+                        }
+                    }
+                }
+            }
+        }
+
+        Reply result(Outcome outcome, String text, String error) {
+            long ms = (System.nanoTime() - started) / 1_000_000;
+            BigDecimal cost = settings.cost(inputTokens, outputTokens);
+            return new Reply(outcome, text, List.copyOf(sources.values()), List.copyOf(interactions),
+                    List.copyOf(tools), inputTokens, outputTokens, cost, agentCost, steps, error);
+        }
+    }
+
+    private static String text(JsonObject o, String field) {
+        JsonElement e = o.get(field);
+        return e != null && e.isJsonPrimitive() ? e.getAsString() : null;
+    }
+}

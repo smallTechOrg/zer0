@@ -1,0 +1,47 @@
+# Slack app manifest for Zer0 on Cloud Run (events over HTTP). This is the SAME Slack app that docs0 used (renamed
+# Zer0): https://api.slack.com/apps -> the app -> App Manifest -> paste -> Save, then Reinstall to Workspace.
+# Replace the two request URLs if Zer0 is served from another address.
+display_information:
+  name: Zer0
+  description: smallTech's assistant. Asks docs0 and the rest of the Zer0 agents for you.
+  background_color: "#111827"
+features:
+  app_home:
+    home_tab_enabled: false
+    messages_tab_enabled: true
+    messages_tab_read_only_enabled: false
+  bot_user:
+    display_name: Zer0
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - app_mentions:read
+      - chat:write
+      - channels:history
+      - groups:history
+      - im:history
+      - mpim:history
+      - channels:read
+      - groups:read
+      - im:write
+      - mpim:read
+      - users:read
+      - users:read.email
+      - channels:join
+      - reactions:read
+settings:
+  event_subscriptions:
+    request_url: https://zer0.smalltech.in/slack/events
+    bot_events:
+      - app_mention
+      - message.channels
+      - message.groups
+      - message.im
+      - message.mpim
+  interactivity:
+    is_enabled: true
+    request_url: https://zer0.smalltech.in/slack/interactions
+  org_deploy_enabled: false
+  socket_mode_enabled: false
+  token_rotation_enabled: false

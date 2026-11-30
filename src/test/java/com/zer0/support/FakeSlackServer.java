@@ -1,0 +1,83 @@
+package com.zer0.support;
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.sun.net.httpserver.HttpServer;
+import java.io.IOException;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/** The Slack Web API on localhost: records every call and answers from a small model of the workspace. */
+public final class FakeSlackServer implements AutoCloseable {
+
+    public record Call(String method, JsonObject body) {}
+
+    public static final String BOT = "UZER0";
+    private final HttpServer server;
+    public final List<Call> calls = new CopyOnWriteArrayList<>();
+    public final Map<String, Boolean> privateChannels = new ConcurrentHashMap<>();
+    public final Map<String, List<String>> members = new ConcurrentHashMap<>();
+    public final Map<String, String> emails = new ConcurrentHashMap<>();
+    public final Map<String, Boolean> bots = new ConcurrentHashMap<>();
+    private final AtomicInteger ts = new AtomicInteger(1000);
+
+    public FakeSlackServer() throws IOException {
+        server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/api/", exchange -> {
+            String method = exchange.getRequestURI().getPath().substring("/api/".length());
+            String raw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            JsonObject body = raw.isBlank() ? new JsonObject() : JsonParser.parseString(raw).getAsJsonObject();
+            calls.add(new Call(method, body));
+            String reply = answer(method, body);
+            byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
+            exchange.getResponseHeaders().add("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, bytes.length);
+            exchange.getResponseBody().write(bytes);
+            exchange.close();
+        });
+        server.start();
+    }
+
+    public String apiBase() {
+        return "http://127.0.0.1:" + server.getAddress().getPort() + "/api/";
+    }
+
+    private String answer(String method, JsonObject body) {
+        return switch (method) {
+            case "auth.test" -> "{\"ok\":true,\"user_id\":\"" + BOT + "\"}";
+            case "chat.postMessage" -> "{\"ok\":true,\"ts\":\"" + ts.incrementAndGet() + ".000\"}";
+            case "chat.update", "chat.postEphemeral" -> "{\"ok\":true}";
+            case "conversations.info" -> {
+                String c = body.get("channel").getAsString();
+                boolean isPrivate = privateChannels.getOrDefault(c, false);
+                yield "{\"ok\":true,\"channel\":{\"id\":\"" + c + "\",\"is_private\":" + isPrivate + "}}";
+            }
+            case "conversations.members" -> {
+                List<String> m = members.getOrDefault(body.get("channel").getAsString(), List.of());
+                yield "{\"ok\":true,\"members\":[" + String.join(",", m.stream().map(s -> "\"" + s + "\"").toList()) + "]}";
+            }
+            case "users.info" -> {
+                String u = body.get("user").getAsString();
+                String email = emails.get(u);
+                yield "{\"ok\":true,\"user\":{\"id\":\"" + u + "\",\"name\":\"" + u.toLowerCase() + "\",\"is_bot\":"
+                        + bots.getOrDefault(u, u.equals(BOT)) + ",\"profile\":{"
+                        + (email == null ? "" : "\"email\":\"" + email + "\"") + "}}}";
+            }
+            default -> "{\"ok\":false,\"error\":\"unknown_method\"}";
+        };
+    }
+
+    public List<Call> calls(String method) {
+        return calls.stream().filter(c -> c.method().equals(method)).toList();
+    }
+
+    @Override
+    public void close() {
+        server.stop(0);
+    }
+}
