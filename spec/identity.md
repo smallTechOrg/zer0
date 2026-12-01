@@ -185,6 +185,7 @@ moment: access removed since the code was issued gives `invalid_grant`. HTTPS re
 | `membership` | (tenant, user, `tenant_role` owner / admin / member) |
 | `agent_role` | (tenant, user, agent, role viewer / editor / admin); removed with the membership |
 | `invite` | (tenant, lower-case email, tenant role, invited by): accepted or declined by the person on My access |
+| `preassigned_role` | (tenant, lower-case email, agent, role, assigned by): agent roles for an email that is not a member yet; applied over the default roles when the person joins (domain auto-join or accepted invite), then deleted. No access by themselves |
 | `tenant_removed_email` | (tenant, lower-case email) an admin removed; such an email never gets default roles through Slack (V5) |
 | `slack_workspace` | team id → tenant |
 | `slack_user_link` | (team id, Slack user id) → user; made only by a confirmed one-time link (V4 removed earlier links) |
@@ -206,6 +207,8 @@ Any Google account may sign in. Then:
    else create one. An email already tied to another `sub` is refused ("ask a Zer0 admin").
 2. Pending invites are **never** applied by signing in, not even the first time: the person accepts (or declines)
    each one on My access, and then gets the invited role with the tenant's default roles.
+   Whenever a person joins a tenant (domain auto-join or an accepted invite), agent roles an admin pre-assigned to
+   their email replace the defaults for those agents.
 3. At the first sign-in only, domain auto-join: when Google's `hd` claim (Workspace accounts only) equals a
    tenant's `google_domain` and the email is in that domain, the person joins as `member` with the default roles.
    Someone an admin removes stays removed.

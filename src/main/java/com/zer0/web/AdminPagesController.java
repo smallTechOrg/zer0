@@ -35,6 +35,8 @@ public class AdminPagesController {
             Map.entry("saved", "Saved."),
             Map.entry("invited", "Invitation saved. The person accepts it on My access after signing in."),
             Map.entry("removed", "Removed."),
+            Map.entry("preassigned", "Saved. These roles apply when the person joins (domain auto-join at their first "
+                    + "Google sign-in, or an accepted invite)."),
             Map.entry("last-owner", "An organisation needs at least one owner."),
             Map.entry("owners-only", "Only an owner can change owners."),
             Map.entry("not-allowed", "You are not an admin here any more."),
@@ -220,6 +222,40 @@ public class AdminPagesController {
             b.append("</table><button>Save roles</button></form>");
         }
 
+        b.append("<h2>Roles before someone joins</h2><p class=\"note\">Agent roles for an email that is not a "
+                + "member yet. They replace the default roles when the person joins (auto-join at their first Google "
+                + "sign-in, or an accepted invite) and give no access before that. For someone who is already a "
+                + "member, this sets their roles directly.</p>");
+        if (!agentList.isEmpty()) {
+            b.append("<form method=\"post\" action=\"").append(base).append("/preassign\">").append(Html.csrf(session))
+                    .append("<table><tr><th>Email</th>");
+            agentList.forEach(a -> b.append("<th>").append(Html.e(a)).append("</th>"));
+            b.append("</tr><tr><td><input type=\"email\" name=\"email\" required placeholder=\"name@example.com\" "
+                    + "size=\"28\"></td>");
+            for (String a : agentList) {
+                b.append("<td>").append(select("pre." + a, Roles.AGENT_ROLES, null, true)).append("</td>");
+            }
+            b.append("</tr></table><button>Save</button></form>");
+            var pending = directory.preassigned(tenant);
+            if (!pending.isEmpty()) {
+                b.append("<table><tr><th>Waiting for</th>");
+                agentList.forEach(a -> b.append("<th>").append(Html.e(a)).append("</th>"));
+                b.append("<th>By</th><th></th></tr>");
+                for (Directory.Preassigned p : pending) {
+                    b.append("<tr><td>").append(Html.e(p.email())).append("</td>");
+                    for (String a : agentList) {
+                        b.append("<td>").append(Html.e(p.roles().getOrDefault(a, "none"))).append("</td>");
+                    }
+                    b.append("<td>").append(Html.e(p.assignedBy() == null ? "-" : p.assignedBy()))
+                            .append("</td><td><form class=\"inline\" method=\"post\" action=\"").append(base)
+                            .append("/preassign/cancel\">").append(Html.csrf(session))
+                            .append("<input type=\"hidden\" name=\"email\" value=\"").append(Html.e(p.email()))
+                            .append("\"><button>Cancel</button></form></td></tr>");
+                }
+                b.append("</table>");
+            }
+        }
+
         b.append("<h2>Auto-join and default roles</h2><form method=\"post\" action=\"").append(base)
                 .append("/settings\">").append(Html.csrf(session))
                 .append("<p>Google domain <input name=\"google_domain\" value=\"").append(Html.e(t.googleDomain()))
@@ -340,6 +376,61 @@ public class AdminPagesController {
         }
         if (form.get("email") != null) {
             directory.cancelInvite(tenant, form.get("email"));
+        }
+        return back(tenant, "removed");
+    }
+
+    /**
+     * Roles for an email before the person joins: fields {@code email} and {@code pre.<agent>} = viewer | editor |
+     * admin | "" (none). For an email that already belongs to a member, the roles are set on the member directly.
+     */
+    @PostMapping("/admin/t/{tenant}/preassign")
+    public ResponseEntity<String> preassign(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        String email = Roles.lower(form.get("email"));
+        if (email == null || !email.matches("[^@\\s]+@[^@\\s]+\\.[^@\\s]+") || email.length() > 254) {
+            return back(tenant, "bad-email");
+        }
+        Map<String, String> roles = new LinkedHashMap<>();
+        for (var e : form.entrySet()) {
+            if (!e.getKey().startsWith("pre.") || e.getValue() == null || e.getValue().isBlank()) {
+                continue;
+            }
+            String agent = e.getKey().substring(4);
+            if (!Roles.validAgentName(agent) || !Roles.validAgentRole(e.getValue())) {
+                return back(tenant, "bad-input");
+            }
+            roles.put(agent, e.getValue());
+        }
+        var known = directory.userByEmail(email).filter(u -> directory.tenantRole(tenant, u.id()).isPresent());
+        if (known.isPresent()) {
+            String user = known.get().id();
+            for (String agent : agentNames(tenant)) {
+                directory.setAgentRole(tenant, user, agent, roles.get(agent));
+            }
+            log.info("Admin {} set the roles of member {} in {} to {}", session.user().id(), user, tenant, roles);
+            return back(tenant, "saved");
+        }
+        directory.preassign(tenant, email, roles, session.user().id());
+        log.info("Admin {} pre-assigned roles in {} for a person who has not joined: {}", session.user().id(), tenant,
+                roles);
+        return back(tenant, "preassigned");
+    }
+
+    @PostMapping("/admin/t/{tenant}/preassign/cancel")
+    public ResponseEntity<String> cancelPreassign(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        if (form.get("email") != null) {
+            directory.preassign(tenant, form.get("email"), Map.of(), null);
         }
         return back(tenant, "removed");
     }
