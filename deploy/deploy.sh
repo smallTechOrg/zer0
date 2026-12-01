@@ -32,7 +32,7 @@ SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.a
 # The other production agents are added only when their token is set: each agent's MCP endpoint is disabled
 # without its own token, so listing one here without a token would only show it as down. "name|Cloud Run service".
 # "name|Cloud Run service[|url]": sales0 only accepts its own host (SALES0_ALLOWED_HOSTS), so it needs its domain URL.
-MCP_AGENTS=("sales0|sales0|https://sales0.smalltech.in/mcp" "cloud0|cloud0" "router0|router0-gateway" "chatbot0|zero-sales-agent")
+MCP_AGENTS=("sales0|sales0|https://sales0.smalltech.in/mcp" "cloud0|cloud0|https://cloud0.smalltech.in/mcp" "router0|router0-gateway" "chatbot0|zero-sales-agent")
 MCP_TOKEN_ENV=()
 # ZER0_AGENT_USERS_<NAME>: optional comma-separated Slack user ids who may use that agent (unset = everyone).
 MCP_USERS_ENV=(ZER0_AGENT_USERS_TOOLS0)

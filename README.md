@@ -51,7 +51,7 @@ GitHub environment `production`:
 | `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | comma-separated Slack user ids who may use that agent; unset = everyone who can message Zer0. An agent a person may not use is not offered to the model for their question |
 | `ZER0_ADMIN_TOKEN` | secret, optional | bearer token for the read-only `/admin` endpoints (below), e.g. `openssl rand -hex 32`; unset = they are disabled (401) |
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
-| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 is `https://sales0.smalltech.in/mcp`, since it only accepts its own host; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
+| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 and cloud0 use their domains, `https://sales0.smalltech.in/mcp` and `https://cloud0.smalltech.in/mcp`; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
 `https://zer0-870371939888.us-central1.run.app` (`zer0.smalltech.in` is the zer0 website on GitHub Pages; pick
