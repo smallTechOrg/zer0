@@ -36,15 +36,22 @@ public class AuthCodes {
         return code;
     }
 
-    /** Marks the code used and returns it; empty when unknown or already used. {@code live} is false once expired. */
-    public Optional<Code> redeem(String code) {
-        if (code == null || code.isEmpty() || code.length() > 200) {
+    /**
+     * Redeems the code in one statement that also checks everything about it: unused, unexpired, issued to this
+     * client for this redirect URI, and {@code challenge} (S256 of the presented verifier) equal to the stored one.
+     * A request that fails any check does not use the code up. Empty when anything does not match.
+     */
+    public Optional<Code> redeem(String code, String clientId, String redirectUri, String challenge) {
+        if (code == null || code.isEmpty() || code.length() > 200 || clientId == null || redirectUri == null
+                || challenge == null) {
             return Optional.empty();
         }
         return jdbc.sql("""
-                UPDATE oidc_code SET used_at = now() WHERE code_hash = ? AND used_at IS NULL
-                RETURNING client_id, user_id, tenant, redirect_uri, code_challenge, nonce, expires_at > now() AS live""")
-                .param(Secrets.sha256(code))
+                UPDATE oidc_code SET used_at = now()
+                WHERE code_hash = ? AND used_at IS NULL AND expires_at > now() AND client_id = ? AND redirect_uri = ?
+                  AND code_challenge = ?
+                RETURNING client_id, user_id, tenant, redirect_uri, code_challenge, nonce, true AS live""")
+                .param(Secrets.sha256(code)).param(clientId).param(redirectUri).param(challenge)
                 .query((rs, i) -> new Code(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4),
                         rs.getString(5), rs.getString(6), rs.getBoolean(7))).optional();
     }

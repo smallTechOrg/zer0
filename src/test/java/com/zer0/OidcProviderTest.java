@@ -40,8 +40,8 @@ import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilde
 @AutoConfigureMockMvc
 class OidcProviderTest {
 
-    static final String SALES0_SECRET = "s0-oidc-secret-1234567890";
-    static final String TOOLS0_SECRET = "t0-oidc-secret-0987654321";
+    static final String SALES0_SECRET = "s0-oidc-secret-1234567890-abcdefghijkl";
+    static final String TOOLS0_SECRET = "t0-oidc-secret-0987654321-abcdefghijkl";
     static final String CALLBACK = "https://sales0.smalltech.in/auth/zer0/callback";
     static final String VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-and-some-more";
     static final String CHALLENGE = Secrets.s256(VERIFIER);
@@ -50,9 +50,10 @@ class OidcProviderTest {
     static void wire(DynamicPropertyRegistry registry) {
         registry.add("zer0.identity.oidc-clients", () -> "sales0=" + CALLBACK
                 + " http://localhost:8080/auth/zer0/callback;tools0=https://tools0.smalltech.in/auth/zer0/callback;"
-                + "bad=ftp://x;evil=https://e.example/cb#frag");
+                + "bad=ftp://x;evil=https://e.example/cb#frag;weak=https://weak.example/cb");
         registry.add("ZER0_OIDC_SECRET_SALES0", () -> SALES0_SECRET);
         registry.add("ZER0_OIDC_SECRET_TOOLS0", () -> TOOLS0_SECRET);
+        registry.add("ZER0_OIDC_SECRET_WEAK", () -> "short-secret");
     }
 
     @Autowired
@@ -338,7 +339,9 @@ class OidcProviderTest {
     @Test
     void onlyValidClientsFromTheEnvironmentAreRegisteredAndOnlySecretHashesAreStored() {
         assertThat(jdbc.sql("SELECT client_id FROM oidc_client ORDER BY 1").query(String.class).list())
-                .containsExactly("sales0", "tools0");
+                .containsExactly("sales0", "tools0", "weak");
+        // A secret shorter than 32 characters is not accepted: that client has no secret.
+        assertThat(clients.authenticate("weak", "short-secret")).isEmpty();
         byte[] hash = jdbc.sql("SELECT secret_hash FROM oidc_client WHERE client_id = 'sales0'").query(byte[].class).single();
         assertThat(hash).isEqualTo(Secrets.sha256(SALES0_SECRET));
     }
@@ -347,5 +350,34 @@ class OidcProviderTest {
         assertThat(r.getStatus()).isEqualTo(400);
         assertThat(json(r).get("error").getAsString()).isEqualTo("invalid_grant");
         assertThat(r.getContentAsString()).doesNotContain("id_token");
+    }
+
+    /** Review finding 6: a failed exchange (wrong client, redirect URI or verifier) does not burn the code. */
+    @Test
+    void aFailedExchangeDoesNotBurnTheCode() throws Exception {
+        String code = code(Map.of());
+        assertGrantRefused(token(basic("tools0", TOOLS0_SECRET), code, CALLBACK, VERIFIER));
+        assertGrantRefused(token(basic("sales0", SALES0_SECRET), code, "http://localhost:8080/auth/zer0/callback", VERIFIER));
+        assertGrantRefused(token(basic("sales0", SALES0_SECRET), code, CALLBACK, "y".repeat(43)));
+        assertThat(token(basic("sales0", SALES0_SECRET), code, CALLBACK, VERIFIER).getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void codeVerifierAndRedirectUriAreReadOnlyFromTheBody() throws Exception {
+        String code = code(Map.of());
+        MockHttpServletResponse r = mvc.perform(post("/oauth2/token?code=" + code + "&code_verifier=" + VERIFIER)
+                .contentType(MediaType.APPLICATION_FORM_URLENCODED).header("Authorization", basic("sales0", SALES0_SECRET))
+                .param("grant_type", "authorization_code").param("redirect_uri", CALLBACK)).andReturn().getResponse();
+        assertThat(r.getStatus()).isEqualTo(400);
+        assertThat(json(r).get("error").getAsString()).isEqualTo("invalid_request");
+        assertThat(token(basic("sales0", SALES0_SECRET), code, CALLBACK, VERIFIER).getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void httpsResponsesCarryHsts() throws Exception {
+        assertThat(mvc.perform(get("/.well-known/openid-configuration").header("X-Forwarded-Proto", "https"))
+                .andReturn().getResponse().getHeader("Strict-Transport-Security")).contains("max-age=");
+        assertThat(mvc.perform(get("/.well-known/openid-configuration")).andReturn().getResponse()
+                .getHeader("Strict-Transport-Security")).isNull();
     }
 }

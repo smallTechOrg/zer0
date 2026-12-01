@@ -217,6 +217,12 @@ public class OidcProviderController {
             log.info("Token: client authentication failed");
             return tokenError(HttpStatus.UNAUTHORIZED, "invalid_client", "client authentication failed");
         }
+        // The grant's parameters count only in the POST body, never in the URL (which ends up in logs).
+        java.util.Set<String> inUrl = queryNames(request.getQueryString());
+        if (inUrl.stream().anyMatch(List.of("grant_type", "code", "code_verifier", "redirect_uri", "client_id",
+                "client_secret")::contains)) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "parameters must be sent in the request body");
+        }
         if (!"authorization_code".equals(request.getParameter("grant_type"))) {
             return tokenError(HttpStatus.BAD_REQUEST, "unsupported_grant_type", "only authorization_code is supported");
         }
@@ -224,27 +230,22 @@ public class OidcProviderController {
         if (code == null || code.isBlank()) {
             return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "code is required");
         }
-        Optional<AuthCodes.Code> redeemed = codes.redeem(code);
-        if (redeemed.isEmpty()) {
-            log.info("Token: unknown or reused code for client={}", client.get().clientId());
-            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant", "the code is not valid or was already used");
-        }
-        AuthCodes.Code c = redeemed.get();
-        if (!c.live()) {
-            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant", "the code has expired");
-        }
-        if (!c.clientId().equals(client.get().clientId())) {
-            log.warn("Token: client={} presented a code issued to another client", client.get().clientId());
-            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant", "the code was not issued to this client");
-        }
-        if (!c.redirectUri().equals(request.getParameter("redirect_uri"))) {
-            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant", "redirect_uri does not match");
-        }
         String verifier = request.getParameter("code_verifier");
-        if (verifier == null || !PKCE.matcher(verifier).matches()
-                || !Secrets.equal(Secrets.s256(verifier), c.codeChallenge())) {
+        if (verifier == null || !PKCE.matcher(verifier).matches()) {
             return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant", "PKCE verification failed");
         }
+        // One statement checks client, redirect URI, PKCE, expiry and single use, and only then uses the code up:
+        // a wrong client or verifier cannot burn someone else's code.
+        Optional<AuthCodes.Code> redeemed = codes.redeem(code, client.get().clientId(),
+                request.getParameter("redirect_uri"), Secrets.s256(verifier));
+        if (redeemed.isEmpty()) {
+            log.info("Token: code refused for client={} (unknown, used, expired, or client/redirect/PKCE mismatch)",
+                    client.get().clientId());
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant",
+                    "the code is not valid, expired, already used, or does not match this client, redirect_uri or "
+                            + "code_verifier");
+        }
+        AuthCodes.Code c = redeemed.get();
         Optional<Directory.AppUser> user = directory.user(c.userId());
         // Roles are read again now, so access removed since the code was issued is respected.
         String role = user.map(u -> directory.agentRoles(c.tenant(), u.id()).get(c.clientId())).orElse(null);
@@ -261,6 +262,17 @@ public class OidcProviderController {
         body.put("scope", "openid email profile");
         body.put("id_token", idToken);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("Pragma", "no-cache").body(body);
+    }
+
+    static java.util.Set<String> queryNames(String query) {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        if (query != null) {
+            for (String pair : query.split("&")) {
+                int eq = pair.indexOf('=');
+                names.add(URLDecoder.decode(eq < 0 ? pair : pair.substring(0, eq), StandardCharsets.UTF_8));
+            }
+        }
+        return names;
     }
 
     /** client_id and client_secret from a Basic header (each form-url-encoded, RFC 6749 2.3.1), or null. */

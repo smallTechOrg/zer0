@@ -40,11 +40,23 @@ public class SigningKeys {
 
     @Autowired
     public SigningKeys(Zer0Properties props) {
-        this(props.identity().signingKey(), props.identity().signingKeyId());
+        this(props.identity().signingKey(), props.identity().signingKeyId(), props.identity().issuer());
     }
 
     public SigningKeys(String pem, String keyId) {
+        this(pem, keyId, "http://localhost");
+    }
+
+    /**
+     * An ephemeral key is allowed only when the issuer is local (localhost / 127.0.0.1: development and tests);
+     * anywhere else a missing ZER0_SIGNING_KEY stops the start.
+     */
+    public SigningKeys(String pem, String keyId, String issuer) {
         try {
+            if ((pem == null || pem.isBlank()) && !local(issuer)) {
+                throw new IllegalStateException("ZER0_SIGNING_KEY is required when ZER0_PUBLIC_URL (" + issuer
+                        + ") is not localhost: ephemeral signing keys are for local development only");
+            }
             if (pem == null || pem.isBlank()) {
                 this.key = new RSAKeyGenerator(2048).keyUse(KeyUse.SIGNATURE).algorithm(JWSAlgorithm.RS256)
                         .keyIDFromThumbprint(true).generate();
@@ -59,6 +71,15 @@ public class SigningKeys {
             this.signer = new RSASSASigner(key);
         } catch (JOSEException e) {
             throw new IllegalStateException("signing key could not be loaded: " + e.getMessage());
+        }
+    }
+
+    static boolean local(String issuer) {
+        try {
+            String host = java.net.URI.create(issuer).getHost();
+            return host != null && (host.equals("localhost") || host.equals("127.0.0.1") || host.equals("[::1]"));
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 

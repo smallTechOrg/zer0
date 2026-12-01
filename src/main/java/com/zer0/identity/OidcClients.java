@@ -29,6 +29,8 @@ public class OidcClients {
     private static final Logger log = LoggerFactory.getLogger(OidcClients.class);
     /** Compared against when the client is unknown, so the time taken does not tell whether it exists. */
     private static final byte[] NO_HASH = Secrets.sha256("no client");
+    /** The shortest client secret accepted from ZER0_OIDC_SECRET_*. */
+    static final int MIN_SECRET_LENGTH = 32;
 
     public record Client(String clientId, List<String> redirectUris, byte[] secretHash, boolean secretFromEnv,
             OffsetDateTime secretSetAt, String tenant, String managedBy) {
@@ -58,7 +60,13 @@ public class OidcClients {
         Map<String, List<String>> configured = parse(settings.oidcClients());
         for (var e : configured.entrySet()) {
             String name = e.getKey();
-            String secret = env.getProperty("ZER0_OIDC_SECRET_" + name.toUpperCase(Locale.ROOT).replace('-', '_'), "");
+            String secret = env.getProperty("ZER0_OIDC_SECRET_" + name.toUpperCase(Locale.ROOT).replace('-', '_'), "")
+                    .strip();
+            if (!secret.isEmpty() && secret.length() < MIN_SECRET_LENGTH) {
+                log.warn("OIDC client {}: ZER0_OIDC_SECRET_* is shorter than {} characters and is ignored "
+                        + "(use e.g. openssl rand -hex 32)", name, MIN_SECRET_LENGTH);
+                secret = "";
+            }
             jdbc.sql("""
                     INSERT INTO oidc_client (client_id, redirect_uris, managed_by) VALUES (?, ?, 'env')
                     ON CONFLICT (client_id) DO UPDATE SET redirect_uris = EXCLUDED.redirect_uris, managed_by = 'env'""")
