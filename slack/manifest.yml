@@ -27,7 +27,7 @@ oauth_config:
       - im:write
       - mpim:read
       - users:read
-      - users:read.email
+      - users:read.email   # links a Slack user to their Zer0 account by profile email (spec/identity.md)
       - channels:join
       - reactions:read
 settings:

@@ -29,8 +29,18 @@ public class SlackApi {
     /** Who can read a channel: everyone in the workspace, or only its members (private channel, DM, group DM). */
     public enum Privacy { PUBLIC, PRIVATE }
 
-    /** A Slack user as Zer0 needs them. {@code email} is null when the app may not read emails. */
-    public record User(String id, String email, String name, boolean bot, boolean deleted) {}
+    /**
+     * A Slack user as Zer0 needs them. {@code email} is null when the app may not read emails. {@code teamId} is their
+     * home workspace; {@code guest} is true for guests (is_restricted, is_ultra_restricted) and Slack Connect users
+     * from another organisation (is_stranger).
+     */
+    public record User(String id, String email, String name, boolean bot, boolean deleted, String teamId,
+            boolean guest, String image) {
+
+        public User(String id, String email, String name, boolean bot, boolean deleted) {
+            this(id, email, name, bot, deleted, null, false, null);
+        }
+    }
 
     /** A Slack call that did not succeed. {@code code} is Slack's error code or a short reason; never a secret. */
     public static class SlackException extends RuntimeException {
@@ -143,7 +153,15 @@ public class SlackApi {
         String name = firstText(string(profile, "display_name"), string(u, "real_name"), string(profile, "real_name"),
                 string(u, "name"), userId);
         return new User(userId, string(profile, "email"), name, bool(u, "is_bot") || "USLACKBOT".equals(userId),
-                bool(u, "deleted"));
+                bool(u, "deleted"), string(u, "team_id"),
+                bool(u, "is_restricted") || bool(u, "is_ultra_restricted") || bool(u, "is_stranger"),
+                firstText(string(profile, "image_72"), string(profile, "image_48")));
+    }
+
+    /** The name of the bot's own workspace (auth.test) when it is {@code teamId}, else null. */
+    public String workspaceName(String teamId) {
+        JsonObject auth = call("auth.test", new JsonObject());
+        return teamId != null && teamId.equals(string(auth, "team_id")) ? string(auth, "team") : null;
     }
 
     public String botUserId() {

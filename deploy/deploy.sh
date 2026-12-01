@@ -12,6 +12,8 @@
 # --env-vars-file and are never printed.
 # Required (apply only): ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0,
 #   and ZER0_ANTHROPIC_API_KEY unless ZER0_LLM_BASE_URL + ZER0_LLM_MODEL are set.
+#   ZER0_SIGNING_KEY is always required: Zer0 refuses to start on a non-localhost ZER0_PUBLIC_URL without it.
+#   Identity hub (spec/identity.md): once ZER0_GOOGLE_CLIENT_ID is set, ZER0_GOOGLE_CLIENT_SECRET is required too.
 set -euo pipefail
 
 PROJECT="${PROJECT:-ai-agent-boilerplate0}"
@@ -34,7 +36,14 @@ SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.a
 # "name|Cloud Run service[|url]": sales0 only accepts its own host (SALES0_ALLOWED_HOSTS), so it needs its domain URL.
 MCP_AGENTS=("sales0|sales0|https://sales0.smalltech.in/mcp" "cloud0|cloud0|https://cloud0.smalltech.in/mcp" "router0|router0-gateway" "chatbot0|zero-sales-agent")
 MCP_TOKEN_ENV=()
-for a in "${MCP_AGENTS[@]}"; do MCP_TOKEN_ENV+=("ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"); done
+# ZER0_AGENT_USERS_<NAME>: bootstrap fallback, used only while the tenant has no owner (unset = everyone).
+MCP_USERS_ENV=(ZER0_AGENT_USERS_TOOLS0)
+# ZER0_OIDC_SECRET_<NAME>: each agent's OIDC client secret (optional; else managed on Zer0's admin page).
+OIDC_SECRET_ENV=(ZER0_OIDC_SECRET_TOOLS0)
+for a in "${MCP_AGENTS[@]}"; do
+  up="$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
+  MCP_TOKEN_ENV+=("ZER0_MCP_TOKEN_$up"); MCP_USERS_ENV+=("ZER0_AGENT_USERS_$up"); OIDC_SECRET_ENV+=("ZER0_OIDC_SECRET_$up")
+done
 default_mcp_servers() {
   local list="tools0=https://tools0-${PROJECT_NUMBER}.${REGION}.run.app/mcp" a tok
   for a in "${MCP_AGENTS[@]}"; do
@@ -68,14 +77,16 @@ echo "# project=$PROJECT region=$REGION instance=$INSTANCE service=$SERVICE db=$
 run() { echo "\$ $*"; if [ "$APPLY" -eq 1 ]; then eval "$*"; fi; }
 note() { echo "# $*"; }
 
-REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0)
+REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0 ZER0_SIGNING_KEY)
 OPTIONAL_ENV=(ZER0_ANTHROPIC_API_KEY ZER0_ANTHROPIC_MODEL ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
-  ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX
-  "${MCP_TOKEN_ENV[@]}")
+  ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX ZER0_ADMIN_TOKEN
+  "${MCP_TOKEN_ENV[@]}" "${MCP_USERS_ENV[@]}"
+  ZER0_PUBLIC_URL ZER0_GOOGLE_CLIENT_ID ZER0_GOOGLE_CLIENT_SECRET ZER0_SIGNING_KEY_ID
+  ZER0_DEFAULT_TENANT ZER0_BOOTSTRAP_OWNERS ZER0_OPERATORS ZER0_OIDC_CLIENTS "${OIDC_SECRET_ENV[@]}")
 FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"
   "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_MCP_SERVERS=$MCP_SERVERS")
 DEFAULT_ENV=("ZER0_ANTHROPIC_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
-  "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3")
+  "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3" "ZER0_PUBLIC_URL=$SERVICE_URL" "ZER0_DEFAULT_TENANT=smalltech")
 
 ENVFILE="<env-file>"
 make_env_file() {
@@ -83,6 +94,11 @@ make_env_file() {
   for v in "${REQUIRED_ENV[@]}"; do [ -n "${!v:-}" ] || missing+=("$v"); done
   if [ -z "${ZER0_ANTHROPIC_API_KEY:-}" ] && { [ -z "${ZER0_LLM_BASE_URL:-}" ] || [ -z "${ZER0_LLM_MODEL:-}" ]; }; then
     missing+=("ZER0_ANTHROPIC_API_KEY (or ZER0_LLM_BASE_URL + ZER0_LLM_MODEL)")
+  fi
+  if [ -n "${ZER0_GOOGLE_CLIENT_ID:-}" ]; then
+    [ -n "${ZER0_GOOGLE_CLIENT_SECRET:-}" ] || missing+=("ZER0_GOOGLE_CLIENT_SECRET (identity is on: ZER0_GOOGLE_CLIENT_ID is set)")
+  else
+    note "identity hub off: ZER0_GOOGLE_CLIENT_ID is not set (no Google sign-in; agents' OIDC sign-in cannot complete)"
   fi
   if [ ${#missing[@]} -gt 0 ]; then echo "ERROR: set these environment variables first: ${missing[*]}" >&2; exit 1; fi
   ENVFILE="$(mktemp)"; chmod 600 "$ENVFILE"; trap 'rm -f "$ENVFILE"' EXIT
@@ -135,6 +151,8 @@ step_verify() {
   note "step: verify (read-only)"
   run "curl -fsS -m 60 $SERVICE_URL/health"
   note "Slack app (renamed Zer0): Request URLs $SERVICE_URL/slack/events and $SERVICE_URL/slack/interactions (slack/manifest.yml)"
+  run "curl -fsS -m 60 $SERVICE_URL/.well-known/openid-configuration"
+  note "Google OAuth client: authorized redirect URI ${ZER0_PUBLIC_URL:-$SERVICE_URL}/auth/google/callback"
 }
 
 step_domain() {

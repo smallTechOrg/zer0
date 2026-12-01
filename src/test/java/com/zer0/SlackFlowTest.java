@@ -136,6 +136,7 @@ class SlackFlowTest {
     @BeforeEach
     void reset() {
         jdbc.sql("TRUNCATE feedback, turn, conversation RESTART IDENTITY CASCADE").update();
+        com.zer0.support.IdentityData.reset(jdbc);
         slack.calls.clear();
         slack.privateChannels.clear();
         slack.members.clear();

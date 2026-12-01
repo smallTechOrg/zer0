@@ -90,4 +90,13 @@ class McpClientTest {
         assertThat(sent.has("asker_slack_id")).isFalse();
         assertThat(sent.toString()).doesNotContain("UEVIL");
     }
+
+    @Test
+    void anIdentityTokenIsSentOnlyWithTheCallItWasGivenFor() {
+        McpClient client = new McpClient("sales0", server.url(), "s0-mcp");
+        client.callTool("ask_docs", new JsonObject(), "eyJ.identity.sig");
+        client.callTool("ask_docs", new JsonObject());
+        assertThat(server.calls).extracting(FakeMcpServer.Call::identity).containsExactly("eyJ.identity.sig", null);
+        assertThat(server.calls).extracting(FakeMcpServer.Call::authorization).containsOnly("Bearer s0-mcp");
+    }
 }

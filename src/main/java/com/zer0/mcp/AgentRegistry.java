@@ -45,8 +45,22 @@ public class AgentRegistry {
     public record ModelTool(String qualifiedName, String server, String tool, ToolSpec spec, Set<String> injected,
             boolean readOnly) {}
 
-    /** What Zer0's code knows about the current question, injected into every call that takes it. */
-    public record CallContext(JsonObject audience, JsonObject conversation, String askerSlackId) {}
+    /**
+     * What Zer0's code knows about the current question, injected into every call that takes it. {@code agents}: the
+     * agents this person may use (null: decided by the legacy per-agent Slack lists). {@code identity}: the
+     * X-Zer0-Identity token for a call to an agent, or null (null function: none).
+     */
+    public record CallContext(JsonObject audience, JsonObject conversation, String askerSlackId, Set<String> agents,
+            java.util.function.Function<String, String> identity) {
+
+        public CallContext(JsonObject audience, JsonObject conversation, String askerSlackId) {
+            this(audience, conversation, askerSlackId, null, null);
+        }
+
+        public String identityFor(String agent) {
+            return identity == null ? null : identity.apply(agent);
+        }
+    }
 
     /** The health of one configured agent. */
     public record ServerStatus(String name, boolean up, String detail) {}
@@ -56,15 +70,52 @@ public class AgentRegistry {
     private final Map<String, McpClient> clients = new LinkedHashMap<>();
     private final Map<String, Cached> cache = new ConcurrentHashMap<>();
     private final Clock clock;
+    /** Agent name to the Slack user ids who may use it. An agent with no entry is open to everyone. */
+    private final Map<String, Set<String>> allowedUsers;
 
     @Autowired
     public AgentRegistry(Zer0Properties props, Environment env) {
-        this(parse(props.mcp() == null ? null : props.mcp().servers(), env), Clock.systemUTC());
+        this(parse(props.mcp() == null ? null : props.mcp().servers(), env), Clock.systemUTC(), null);
+        this.clients.keySet().forEach(name -> {
+            Set<String> users = parseUsers(env.getProperty("ZER0_AGENT_USERS_" + envName(name), ""));
+            if (!users.isEmpty()) {
+                this.allowedUsers.put(name, users);
+                log.info("Agent {} is limited to {} Slack user(s)", name, users.size());
+            }
+        });
     }
 
     public AgentRegistry(List<McpClient> clients, Clock clock) {
+        this(clients, clock, null);
+    }
+
+    public AgentRegistry(List<McpClient> clients, Clock clock, Map<String, Set<String>> allowedUsers) {
         clients.forEach(c -> this.clients.put(c.name(), c));
         this.clock = clock;
+        this.allowedUsers = new ConcurrentHashMap<>(allowedUsers == null ? Map.of() : allowedUsers);
+    }
+
+    static String envName(String agent) {
+        return agent.toUpperCase(Locale.ROOT).replace('-', '_');
+    }
+
+    /** Parses "U123, U456" (ZER0_AGENT_USERS_<NAME>); blank means no limit. */
+    static Set<String> parseUsers(String value) {
+        Set<String> out = new java.util.LinkedHashSet<>();
+        if (value != null) {
+            for (String id : value.split(",")) {
+                if (!id.isBlank()) {
+                    out.add(id.strip());
+                }
+            }
+        }
+        return out;
+    }
+
+    /** True when this person may use this agent: it has no user list, or they are on it. */
+    public boolean allowed(String server, String slackUserId) {
+        Set<String> users = allowedUsers.get(server);
+        return users == null || (slackUserId != null && users.contains(slackUserId));
     }
 
     /** Parses "tools0=https://x/mcp,sales0=https://y/mcp"; each token comes from ZER0_MCP_TOKEN_<NAME>. */
@@ -85,7 +136,7 @@ public class AgentRegistry {
                 log.warn("Ignoring ZER0_MCP_SERVERS entry '{}': name must be [a-z0-9_-], url http(s)", name);
                 continue;
             }
-            String token = env.getProperty("ZER0_MCP_TOKEN_" + name.toUpperCase(Locale.ROOT).replace('-', '_'), "");
+            String token = env.getProperty("ZER0_MCP_TOKEN_" + envName(name), "");
             out.add(new McpClient(name, url, token));
         }
         return out;
@@ -93,6 +144,21 @@ public class AgentRegistry {
 
     public List<String> servers() {
         return List.copyOf(clients.keySet());
+    }
+
+    /** The agents this person may use. */
+    public List<String> servers(String slackUserId) {
+        return clients.keySet().stream().filter(name -> allowed(name, slackUserId)).toList();
+    }
+
+    /** The tools the model may call for this person: those of the agents they may use. */
+    public List<ModelTool> modelTools(String slackUserId) {
+        return modelTools().stream().filter(t -> allowed(t.server(), slackUserId)).toList();
+    }
+
+    /** The tools of these agents only. */
+    public List<ModelTool> modelToolsOf(Set<String> agents) {
+        return modelTools().stream().filter(t -> agents.contains(t.server())).toList();
     }
 
     /** Every tool the model may call, across all agents that answered. An agent that is down offers none. */
@@ -146,7 +212,8 @@ public class AgentRegistry {
 
     /** Calls a tool the model chose, with Zer0's own values in every injected argument. */
     public McpClient.Result call(ModelTool tool, Map<String, Object> modelArguments, CallContext context) {
-        return client(tool.server()).callTool(tool.tool(), finalArguments(tool, modelArguments, context));
+        return client(tool.server()).callTool(tool.tool(), finalArguments(tool, modelArguments, context),
+                context == null ? null : context.identityFor(tool.server()));
     }
 
     /**
@@ -172,7 +239,12 @@ public class AgentRegistry {
 
     /** A call made by Zer0's code (feedback, corrections), not by the model. */
     public McpClient.Result callDirect(String server, String tool, JsonObject arguments) {
-        return client(server).callTool(tool, arguments);
+        return callDirect(server, tool, arguments, null);
+    }
+
+    /** A call made by Zer0's code on someone's behalf, with their X-Zer0-Identity token (may be null). */
+    public McpClient.Result callDirect(String server, String tool, JsonObject arguments, String identity) {
+        return client(server).callTool(tool, arguments, identity);
     }
 
     public List<ServerStatus> status() {

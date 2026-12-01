@@ -8,6 +8,7 @@ import com.zer0.agent.Zer0Agent;
 import com.zer0.config.Zer0Properties;
 import com.zer0.log.ConversationLog;
 import com.zer0.log.PendingCallLog;
+import com.zer0.identity.Roles;
 import com.zer0.mcp.AgentRegistry;
 import java.util.ArrayList;
 import java.util.List;
@@ -33,7 +34,8 @@ public class SlackHandler {
     private static final Pattern MENTION = Pattern.compile("<@[A-Z0-9]+(\\|[^>]*)?>");
 
     /** One question to answer. {@code replyThreadTs} is where the reply goes (null: top level of a DM). */
-    record Question(String channel, String user, String text, String threadKey, String replyThreadTs, boolean dm) {}
+    record Question(String channel, String user, String text, String threadKey, String replyThreadTs, boolean dm,
+            String teamId) {}
 
     private final SlackApi slack;
     private final AudienceBuilder audiences;
@@ -43,9 +45,12 @@ public class SlackHandler {
     private final Zer0Properties props;
     private final PendingCallLog pending;
     private final CorrectionDetector corrections;
+    private final AskerAccess access;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
-            AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections) {
+            AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections,
+            AskerAccess access) {
+        this.access = access;
         this.pending = pending;
         this.corrections = corrections;
         this.slack = slack;
@@ -61,14 +66,15 @@ public class SlackHandler {
     /** Handles one {@code event_callback} envelope. Returns when the reply is posted (or nothing was to be done). */
     public void event(JsonObject envelope) {
         JsonObject event = envelope.get("event") instanceof JsonObject e ? e : null;
-        Question q = event == null ? null : question(event);
+        String team = text(envelope, "team_id") != null ? text(envelope, "team_id") : text(event, "team");
+        Question q = event == null ? null : question(event, team);
         if (q != null) {
             answer(q);
         }
     }
 
     /** The question in an event, or null when Zer0 should stay quiet. */
-    Question question(JsonObject event) {
+    Question question(JsonObject event, String teamId) {
         String type = text(event, "type");
         if (text(event, "bot_id") != null || text(event, "subtype") != null) {
             return null;
@@ -93,19 +99,19 @@ public class SlackHandler {
         String clean = MENTION.matcher(raw).replaceAll(" ").replaceAll("\\s+", " ").strip();
         if ("app_mention".equals(type)) {
             String thread = threadTs != null ? threadTs : ts;
-            return new Question(channel, user, clean, thread, thread, false);
+            return new Question(channel, user, clean, thread, thread, false, teamId);
         }
         if (!"message".equals(type)) {
             return null;
         }
         if ("im".equals(text(event, "channel_type"))) {
             // A DM: the whole DM is one conversation unless the message is in a thread.
-            return new Question(channel, user, clean, threadTs != null ? threadTs : "", threadTs, true);
+            return new Question(channel, user, clean, threadTs != null ? threadTs : "", threadTs, true, teamId);
         }
         // A channel message without a mention (mentions come as app_mention): only a follow-up in a thread Zer0
         // already replied in.
         if (threadTs != null && (bot == null || !raw.contains("<@" + bot)) && conversations.exists(channel, threadTs)) {
-            return new Question(channel, user, clean, threadTs, threadTs, false);
+            return new Question(channel, user, clean, threadTs, threadTs, false, teamId);
         }
         return null;
     }
@@ -126,9 +132,19 @@ public class SlackHandler {
             post(q, refusal);
             return;
         }
+        // Who is asking: their tenant, linked Zer0 account and roles decide which agents are offered.
+        AskerAccess.Asker asker = access.resolve(q.teamId(), q.user());
+        String hint = access.linkHint(asker);
+        if (hint != null) {
+            try {
+                slack.postEphemeral(q.channel(), q.replyThreadTs(), q.user(), hint);
+            } catch (RuntimeException e) {
+                log.debug("Sign-in hint not shown: {}", e.getMessage());
+            }
+        }
         // A follow-up in a thread where an agent answered may be a correction of that answer.
         long[] classifier = {0, 0};
-        if (!q.threadKey().isEmpty() && handledAsCorrection(q, classifier)) {
+        if (!q.threadKey().isEmpty() && handledAsCorrection(q, asker, classifier)) {
             return;
         }
         String statusTs;
@@ -147,7 +163,9 @@ public class SlackHandler {
         if (audience.channelPrivate() != null) {
             where.addProperty("channel_private", audience.channelPrivate());
         }
-        AgentRegistry.CallContext context = new AgentRegistry.CallContext(audience.toJson(), where, q.user());
+        java.util.Set<String> allowed = access.agents(asker);
+        AgentRegistry.CallContext context = new AgentRegistry.CallContext(audience.toJson(), where, q.user(), allowed,
+                access.identities(asker));
         Zer0Agent.Reply reply = agent.answer(q.text(), conversations.history(conversation, 10), context,
                 throttled(q.channel(), statusTs));
         long turn = conversations.insert(conversation, q.user(), q.text(), reply);
@@ -172,16 +190,17 @@ public class SlackHandler {
         long ms = (System.nanoTime() - started) / 1_000_000;
         conversations.setDuration(turn, ms);
         log.info("Answered: turn={} outcome={} steps={} tools={} inputTokens={} outputTokens={} costUsd={} "
-                        + "agentCostUsd={} audience={} ms={} error={}", turn, reply.outcome(), reply.steps(),
-                reply.tools().size(), reply.inputTokens(), reply.outputTokens(), reply.costUsd(), reply.agentCostUsd(),
-                audience.members().size(), ms, reply.error());
+                        + "agentCostUsd={} audience={} ms={} sub={} tenant={} agents={} error={}", turn, reply.outcome(),
+                reply.steps(), reply.tools().size(), reply.inputTokens(), reply.outputTokens(), reply.costUsd(),
+                reply.agentCostUsd(), audience.members().size(), ms,
+                asker.user() == null ? null : asker.user().id(), asker.tenant(), allowed, reply.error());
     }
 
     /**
      * True when the message corrected an earlier answer and was forwarded to the agent that gave it. The classifier's
      * tokens are put in {@code spent} (input, output) for the caller to add to the turn when it is not a correction.
      */
-    private boolean handledAsCorrection(Question q, long[] spent) {
+    private boolean handledAsCorrection(Question q, AskerAccess.Asker asker, long[] spent) {
         var last = conversations.latestAgentTurn(q.channel(), q.threadKey());
         if (last.isEmpty()) {
             return false;
@@ -209,8 +228,13 @@ public class SlackHandler {
         args.addProperty("author_name", name == null ? q.user() : name);
         args.addProperty("correction", verdict.correction());
         String ack = "Thanks — I've sent that correction for review.";
+        String identity = access.identity(asker, interaction.server());
         try {
-            agents.callDirect(interaction.server(), "submit_correction", args);
+            if (identity == null && asker.enforced()) {
+                // Roles decide here: nothing is sent to an agent without saying who is asking.
+                throw new IllegalStateException("no identity for " + interaction.server());
+            }
+            agents.callDirect(interaction.server(), "submit_correction", args, identity);
         } catch (RuntimeException e) {
             log.warn("Correction could not be forwarded to {}: {}", interaction.server(), e.getMessage());
             ack = "Sorry, I couldn't send that correction just now. Please try again in a moment.";
@@ -297,13 +321,19 @@ public class SlackHandler {
         if (!conversations.feedback(turnId, user, rating)) {
             return;
         }
+        AskerAccess.Asker rater = access.resolve(team(payload), user);
         conversations.turn(turnId).ifPresent(t -> t.interactions().forEach(i -> {
             JsonObject args = new JsonObject();
             args.addProperty("interaction_id", i.interactionId());
             args.addProperty("slack_user_id", user);
             args.addProperty("rating", rating);
+            String identity = access.identity(rater, i.server());
+            if (identity == null && rater.enforced()) {
+                log.info("Feedback not forwarded to {}: the rater has no identity for it", i.server());
+                return;
+            }
             try {
-                agents.callDirect(i.server(), "record_feedback", args);
+                agents.callDirect(i.server(), "record_feedback", args, identity);
             } catch (RuntimeException e) {
                 log.warn("Feedback could not be forwarded to {}: {}", i.server(), e.getMessage());
             }
@@ -357,8 +387,17 @@ public class SlackHandler {
             return;
         }
         String message;
+        AskerAccess.Asker asker = access.resolve(team(payload), user);
+        String identity = access.identity(asker, call.server());
+        // The role is checked again now: access may have changed since the proposal. A change needs editor.
+        if (asker.enforced() && (identity == null || !Roles.atLeast(asker.roles().get(call.server()), "editor"))) {
+            String reason = "You need editor access to " + call.server() + " for this. Ask a Zer0 admin.";
+            pending.finish(id, false, null, reason);
+            ephemeral(channel, threadTs, user, "❌ Couldn't do it: " + ReplyRenderer.escape(reason));
+            return;
+        }
         try {
-            McpResultView done = view(agents.callDirect(call.server(), call.tool(), call.arguments()));
+            McpResultView done = view(agents.callDirect(call.server(), call.tool(), call.arguments(), identity));
             if (done.error() == null) {
                 pending.finish(id, true, done.url(), null);
                 message = "✅ Done: " + done.link();
@@ -405,6 +444,14 @@ public class SlackHandler {
         } catch (RuntimeException e) {
             log.debug("Ephemeral message not shown: {}", e.getMessage());
         }
+    }
+
+    /** The workspace of an interaction payload. */
+    static String team(JsonObject payload) {
+        if (payload.get("team") instanceof JsonObject t && text(t, "id") != null) {
+            return text(t, "id");
+        }
+        return payload.get("user") instanceof JsonObject u ? text(u, "team_id") : null;
     }
 
     static String text(JsonObject o, String field) {

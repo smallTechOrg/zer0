@@ -1,0 +1,326 @@
+package com.zer0.web;
+
+import com.zer0.identity.AuthCodes;
+import com.zer0.identity.Directory;
+import com.zer0.identity.IdentityTokens;
+import com.zer0.identity.OidcClients;
+import com.zer0.identity.Roles;
+import com.zer0.identity.Secrets;
+import com.zer0.identity.SigningKeys;
+import com.zer0.identity.WebSessions;
+import jakarta.servlet.http.HttpServletRequest;
+import java.net.URLDecoder;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * Zer0 as the OpenID Connect provider of the agents (identity contract, section B): discovery, JWKS, the
+ * authorization endpoint (code flow, PKCE S256 required, exact redirect URI, tenant choice, no code without a
+ * role for the client agent) and the token endpoint (client_secret_basic, one-time 60 s codes).
+ */
+@RestController
+public class OidcProviderController {
+
+    private static final Logger log = LoggerFactory.getLogger(OidcProviderController.class);
+    public static final String AUTHORIZE_PATH = "/oauth2/authorize";
+    public static final String TOKEN_PATH = "/oauth2/token";
+    /** RFC 7636: 43-128 characters of [A-Za-z0-9-._~]. A S256 challenge is exactly 43. */
+    private static final Pattern PKCE = Pattern.compile("[A-Za-z0-9._~-]{43,128}");
+
+    private final OidcClients clients;
+    private final WebSessions sessions;
+    private final Directory directory;
+    private final AuthCodes codes;
+    private final IdentityTokens tokens;
+    private final SigningKeys keys;
+
+    public OidcProviderController(OidcClients clients, WebSessions sessions, Directory directory, AuthCodes codes,
+            IdentityTokens tokens, SigningKeys keys) {
+        this.clients = clients;
+        this.sessions = sessions;
+        this.directory = directory;
+        this.codes = codes;
+        this.tokens = tokens;
+        this.keys = keys;
+    }
+
+    @GetMapping("/.well-known/openid-configuration")
+    public ResponseEntity<Map<String, Object>> discovery() {
+        String iss = tokens.issuer();
+        Map<String, Object> d = new LinkedHashMap<>();
+        d.put("issuer", iss);
+        d.put("authorization_endpoint", iss + AUTHORIZE_PATH);
+        d.put("token_endpoint", iss + TOKEN_PATH);
+        d.put("jwks_uri", iss + "/.well-known/jwks.json");
+        d.put("response_types_supported", List.of("code"));
+        d.put("grant_types_supported", List.of("authorization_code"));
+        d.put("subject_types_supported", List.of("public"));
+        d.put("id_token_signing_alg_values_supported", List.of("RS256"));
+        d.put("scopes_supported", List.of("openid", "email", "profile"));
+        d.put("token_endpoint_auth_methods_supported", List.of("client_secret_basic"));
+        d.put("code_challenge_methods_supported", List.of("S256"));
+        d.put("claims_supported", List.of("iss", "aud", "sub", "email", "email_verified", "name", "picture", "nonce",
+                "tenant", "roles", "typ", "iat", "exp", "jti"));
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(java.time.Duration.ofMinutes(5))).body(d);
+    }
+
+    @GetMapping("/.well-known/jwks.json")
+    public ResponseEntity<Map<String, Object>> jwks() {
+        return ResponseEntity.ok().cacheControl(CacheControl.maxAge(java.time.Duration.ofMinutes(5))).body(keys.jwks());
+    }
+
+    // ---- authorization endpoint ----
+
+    @GetMapping(AUTHORIZE_PATH)
+    public ResponseEntity<String> authorize(HttpServletRequest request) {
+        Map<String, String[]> params = request.getParameterMap();
+        String clientId = single(params, "client_id");
+        String redirectUri = single(params, "redirect_uri");
+        Optional<OidcClients.Client> client = clients.find(clientId);
+        // Until client and redirect URI are known to be good, errors are shown here, never redirected.
+        if (client.isEmpty()) {
+            return Html.page(HttpStatus.BAD_REQUEST, "Sign-in request not valid",
+                    "<p class=\"err\">Unknown client. The agent that sent you here is not registered with Zer0.</p>");
+        }
+        if (redirectUri == null || !client.get().redirectUris().contains(redirectUri)) {
+            return Html.page(HttpStatus.BAD_REQUEST, "Sign-in request not valid",
+                    "<p class=\"err\">The return address (redirect_uri) is not registered for "
+                            + Html.e(client.get().clientId()) + ".</p>");
+        }
+        String state = single(params, "state");
+        for (String name : List.of("response_type", "client_id", "redirect_uri", "scope", "state", "nonce",
+                "code_challenge", "code_challenge_method", "tenant")) {
+            if (params.containsKey(name) && params.get(name).length > 1) {
+                return errorRedirect(redirectUri, "invalid_request", name + " is repeated", state);
+            }
+        }
+        if (!"code".equals(single(params, "response_type"))) {
+            return errorRedirect(redirectUri, "unsupported_response_type", "only response_type=code is supported", state);
+        }
+        String scope = single(params, "scope");
+        if (scope == null || !List.of(scope.split(" ")).contains("openid")) {
+            return errorRedirect(redirectUri, "invalid_scope", "scope must include openid", state);
+        }
+        String challenge = single(params, "code_challenge");
+        if (challenge == null || !PKCE.matcher(challenge).matches()) {
+            return errorRedirect(redirectUri, "invalid_request", "PKCE code_challenge is required", state);
+        }
+        if (!"S256".equals(single(params, "code_challenge_method"))) {
+            return errorRedirect(redirectUri, "invalid_request", "code_challenge_method must be S256", state);
+        }
+        String nonce = single(params, "nonce");
+        if ((nonce != null && nonce.length() > 512) || (state != null && state.length() > 2048)) {
+            return errorRedirect(redirectUri, "invalid_request", "state or nonce too long", state);
+        }
+        String tenantParam = single(params, "tenant");
+        if (tenantParam != null && !Roles.validSlug(tenantParam)) {
+            return errorRedirect(redirectUri, "invalid_request", "tenant is not a valid tenant id", state);
+        }
+
+        var session = sessions.current(request);
+        if (session.isEmpty()) {
+            String here = AUTHORIZE_PATH + "?" + query(params, null);
+            return Html.redirect("/login?return_to=" + URLEncoder.encode(here, StandardCharsets.UTF_8));
+        }
+        Directory.AppUser user = session.get().user();
+        String agent = client.get().clientId();
+        List<Directory.Membership> memberships = directory.memberships(user.id()).stream()
+                .filter(m -> client.get().tenant() == null || client.get().tenant().equals(m.tenant())).toList();
+        String tenant;
+        if (tenantParam != null) {
+            tenant = tenantParam;
+            if (memberships.stream().noneMatch(m -> m.tenant().equals(tenant))) {
+                return noAccess(agent, tenant, user);
+            }
+        } else if (memberships.size() == 1) {
+            tenant = memberships.get(0).tenant();
+        } else if (memberships.isEmpty()) {
+            return noAccess(agent, null, user);
+        } else {
+            return chooser(agent, memberships, params);
+        }
+        String role = directory.agentRoles(tenant, user.id()).get(agent);
+        if (role == null) {
+            return noAccess(agent, tenant, user);
+        }
+        String code = codes.issue(agent, user.id(), tenant, redirectUri, challenge, nonce);
+        log.info("Authorize: code for client={} sub={} tenant={}", agent, user.id(), tenant);
+        StringBuilder location = new StringBuilder(redirectUri).append(redirectUri.contains("?") ? '&' : '?')
+                .append("code=").append(enc(code));
+        if (state != null) {
+            location.append("&state=").append(enc(state));
+        }
+        return Html.redirect(location.toString());
+    }
+
+    private ResponseEntity<String> noAccess(String agent, String tenant, Directory.AppUser user) {
+        log.info("Authorize: no access client={} sub={} tenant={}", agent, user.id(), tenant);
+        String where = tenant == null ? "" : " in " + Html.e(tenant);
+        return Html.page(HttpStatus.FORBIDDEN, "No access",
+                "<p>You don't have access to " + Html.e(agent) + where + ". Ask an admin.</p>"
+                        + "<p class=\"note\">Signed in as " + Html.e(user.email())
+                        + ". <a href=\"/me\">See your access</a> · <a href=\"/logout\">Use another account</a></p>",
+                Html.nav(false));
+    }
+
+    private ResponseEntity<String> chooser(String agent, List<Directory.Membership> memberships,
+            Map<String, String[]> params) {
+        StringBuilder body = new StringBuilder("<p>Which organisation do you want to use " + Html.e(agent)
+                + " for?</p><ul>");
+        for (Directory.Membership m : memberships) {
+            String href = AUTHORIZE_PATH + "?" + query(params, "tenant") + "&tenant=" + enc(m.tenant());
+            body.append("<li><a href=\"").append(Html.e(href)).append("\">").append(Html.e(m.tenantName()))
+                    .append("</a> <span class=\"note\">(").append(Html.e(m.tenant())).append(")</span></li>");
+        }
+        return Html.page(HttpStatus.OK, "Choose an organisation", body.append("</ul>").toString());
+    }
+
+    private static ResponseEntity<String> errorRedirect(String redirectUri, String error, String description,
+            String state) {
+        StringBuilder location = new StringBuilder(redirectUri).append(redirectUri.contains("?") ? '&' : '?')
+                .append("error=").append(enc(error)).append("&error_description=").append(enc(description));
+        if (state != null) {
+            location.append("&state=").append(enc(state));
+        }
+        return Html.redirect(location.toString());
+    }
+
+    // ---- token endpoint ----
+
+    @PostMapping(TOKEN_PATH)
+    public ResponseEntity<Map<String, Object>> token(HttpServletRequest request) {
+        String[] basic = basic(request.getHeader(HttpHeaders.AUTHORIZATION));
+        if (basic == null) {
+            return tokenError(HttpStatus.UNAUTHORIZED, "invalid_client", "client_secret_basic authentication is required");
+        }
+        String clientIdParam = request.getParameter("client_id");
+        if (clientIdParam != null && !clientIdParam.equals(basic[0])) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "client_id does not match the credentials");
+        }
+        Optional<OidcClients.Client> client = clients.authenticate(basic[0], basic[1]);
+        if (client.isEmpty()) {
+            log.info("Token: client authentication failed");
+            return tokenError(HttpStatus.UNAUTHORIZED, "invalid_client", "client authentication failed");
+        }
+        // The grant's parameters count only in the POST body, never in the URL (which ends up in logs).
+        java.util.Set<String> inUrl = queryNames(request.getQueryString());
+        if (inUrl.stream().anyMatch(List.of("grant_type", "code", "code_verifier", "redirect_uri", "client_id",
+                "client_secret")::contains)) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "parameters must be sent in the request body");
+        }
+        if (!"authorization_code".equals(request.getParameter("grant_type"))) {
+            return tokenError(HttpStatus.BAD_REQUEST, "unsupported_grant_type", "only authorization_code is supported");
+        }
+        String code = request.getParameter("code");
+        if (code == null || code.isBlank()) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "code is required");
+        }
+        String verifier = request.getParameter("code_verifier");
+        if (verifier == null || !PKCE.matcher(verifier).matches()) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant", "PKCE verification failed");
+        }
+        // One statement checks client, redirect URI, PKCE, expiry and single use, and only then uses the code up:
+        // a wrong client or verifier cannot burn someone else's code.
+        Optional<AuthCodes.Code> redeemed = codes.redeem(code, client.get().clientId(),
+                request.getParameter("redirect_uri"), Secrets.s256(verifier));
+        if (redeemed.isEmpty()) {
+            log.info("Token: code refused for client={} (unknown, used, expired, or client/redirect/PKCE mismatch)",
+                    client.get().clientId());
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant",
+                    "the code is not valid, expired, already used, or does not match this client, redirect_uri or "
+                            + "code_verifier");
+        }
+        AuthCodes.Code c = redeemed.get();
+        Optional<Directory.AppUser> user = directory.user(c.userId());
+        // Roles are read again now, so access removed since the code was issued is respected.
+        String role = user.map(u -> directory.agentRoles(c.tenant(), u.id()).get(c.clientId())).orElse(null);
+        if (role == null) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_grant", "the person has no access to this agent");
+        }
+        String idToken = tokens.idToken(c.clientId(), user.get(), c.tenant(), role, c.nonce());
+        log.info("Token: id_token for client={} sub={} tenant={}", c.clientId(), c.userId(), c.tenant());
+        Map<String, Object> body = new LinkedHashMap<>();
+        // The access token is opaque and not accepted anywhere: agents use the ID token only.
+        body.put("access_token", Secrets.token(32));
+        body.put("token_type", "Bearer");
+        body.put("expires_in", IdentityTokens.LIFETIME.toSeconds());
+        body.put("scope", "openid email profile");
+        body.put("id_token", idToken);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("Pragma", "no-cache").body(body);
+    }
+
+    static java.util.Set<String> queryNames(String query) {
+        java.util.Set<String> names = new java.util.HashSet<>();
+        if (query != null) {
+            for (String pair : query.split("&")) {
+                int eq = pair.indexOf('=');
+                names.add(URLDecoder.decode(eq < 0 ? pair : pair.substring(0, eq), StandardCharsets.UTF_8));
+            }
+        }
+        return names;
+    }
+
+    /** client_id and client_secret from a Basic header (each form-url-encoded, RFC 6749 2.3.1), or null. */
+    static String[] basic(String header) {
+        if (header == null || !header.regionMatches(true, 0, "Basic ", 0, 6)) {
+            return null;
+        }
+        try {
+            String decoded = new String(Base64.getDecoder().decode(header.substring(6).strip()), StandardCharsets.UTF_8);
+            int colon = decoded.indexOf(':');
+            if (colon <= 0) {
+                return null;
+            }
+            return new String[] {URLDecoder.decode(decoded.substring(0, colon), StandardCharsets.UTF_8),
+                    URLDecoder.decode(decoded.substring(colon + 1), StandardCharsets.UTF_8)};
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    private static ResponseEntity<Map<String, Object>> tokenError(HttpStatus status, String error, String description) {
+        ResponseEntity.BodyBuilder b = ResponseEntity.status(status).cacheControl(CacheControl.noStore())
+                .header("Pragma", "no-cache");
+        if (status == HttpStatus.UNAUTHORIZED) {
+            b.header(HttpHeaders.WWW_AUTHENTICATE, "Basic realm=\"zer0\"");
+        }
+        return b.body(Map.of("error", error, "error_description", description));
+    }
+
+    private static String single(Map<String, String[]> params, String name) {
+        String[] values = params.get(name);
+        return values == null || values.length == 0 || values[0].isEmpty() ? null : values[0];
+    }
+
+    /** The request's parameters as a query string again, without {@code skip}. */
+    private static String query(Map<String, String[]> params, String skip) {
+        StringBuilder q = new StringBuilder();
+        params.forEach((name, values) -> {
+            if (!name.equals(skip)) {
+                for (String v : values) {
+                    q.append(q.isEmpty() ? "" : "&").append(enc(name)).append('=').append(enc(v));
+                }
+            }
+        });
+        return q.toString();
+    }
+
+    private static String enc(String s) {
+        return URLEncoder.encode(s, StandardCharsets.UTF_8);
+    }
+}

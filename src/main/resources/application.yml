@@ -46,6 +46,8 @@ zer0:
     max-steps: ${ZER0_AGENT_MAX_STEPS:8}
   # Hard monthly spend cap in USD (Zer0's own model calls). 0 disables the cap.
   monthly-budget-usd: ${ZER0_MONTHLY_BUDGET_USD:50}
+  # Bearer token for the read-only /admin endpoints (recent turns, ratings). Empty: they are disabled (401).
+  admin-token: ${ZER0_ADMIN_TOKEN:}
   slack:
     bot-token: ${ZER0_SLACK_BOT_TOKEN:}
     signing-secret: ${ZER0_SLACK_SIGNING_SECRET:}
@@ -58,3 +60,27 @@ zer0:
   # ZER0_MCP_TOKEN_TOOLS0=d0-mcp-...
   mcp:
     servers: ${ZER0_MCP_SERVERS:}
+  # Zer0 as the identity hub: Google sign-in, tenants and roles, OIDC provider for the agents (spec/identity.md).
+  identity:
+    # Zer0's public base URL: the token issuer, and where Google sends people back (<url>/auth/google/callback).
+    public-url: ${ZER0_PUBLIC_URL:http://localhost:8090}
+    # The tenant a newly seen Slack workspace and ZER0_BOOTSTRAP_OWNERS belong to.
+    default-tenant: ${ZER0_DEFAULT_TENANT:smalltech}
+    # Comma-separated Google emails that become owners of the default tenant at their first sign-in.
+    bootstrap-owners: ${ZER0_BOOTSTRAP_OWNERS:}
+    # Comma-separated Google emails of Zer0's operators: they set tenants' auto-join domains and manage the agents'
+    # OIDC clients. A bootstrap owner who owns the default tenant is an operator too.
+    operators: ${ZER0_OPERATORS:}
+    # PKCS#8 RSA private key (PEM) that signs every token, and its key id (default: the key's thumbprint).
+    # Empty: an ephemeral key is generated at start (development only; tokens stop verifying after a restart).
+    signing-key: ${ZER0_SIGNING_KEY:}
+    signing-key-id: ${ZER0_SIGNING_KEY_ID:}
+    # The agents as OIDC clients: name=redirect_uri[ redirect_uri...];name=... Each secret in ZER0_OIDC_SECRET_<NAME>.
+    oidc-clients: ${ZER0_OIDC_CLIENTS:}
+    google:
+      client-id: ${ZER0_GOOGLE_CLIENT_ID:}
+      client-secret: ${ZER0_GOOGLE_CLIENT_SECRET:}
+      issuer: https://accounts.google.com
+      authorization-uri: https://accounts.google.com/o/oauth2/v2/auth
+      token-uri: https://oauth2.googleapis.com/token
+      jwks-uri: https://www.googleapis.com/oauth2/v3/certs

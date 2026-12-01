@@ -5,11 +5,15 @@ import com.zer0.agent.Zer0Agent;
 import com.zer0.agent.Zer0Agent.Exchange;
 import java.math.BigDecimal;
 import java.time.LocalDate;
+import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Repository;
 
@@ -22,6 +26,29 @@ public class ConversationLog {
     /** A logged turn, for feedback. */
     public record Turn(long id, long conversationId, List<Zer0Agent.AgentInteraction> interactions, String question,
             String reply) {}
+
+    /** One tool call of a logged turn; {@code agent} is the part of the name before "__", or null. */
+    public record LoggedTool(String agent, String name, boolean error, long durationMs) {}
+
+    /** One person's 👍/👎 on a turn. */
+    public record Rating(String userId, String rating, String time) {}
+
+    /** A turn as the owner sees it at /admin/turns. */
+    public record LoggedTurn(long id, String time, String askerSlackId, String channelKind, String question,
+            String reply, boolean replyTruncated, String outcome, List<LoggedTool> tools, long inputTokens,
+            long outputTokens, BigDecimal costUsd, BigDecimal agentCostUsd, long durationMs, String error,
+            List<Rating> ratings) {}
+
+    /** 👍 and 👎 counts. */
+    public record Counts(long up, long down) {}
+
+    /** Ratings given in a period: all of them, and per agent called in the rated turn. */
+    public record FeedbackSummary(long up, long down, Map<String, Counts> byAgent) {}
+
+    /** The {@code byAgent} key for rated turns that called no agent. */
+    public static final String NO_AGENT = "(no agent)";
+
+    private record StoredTool(String tool, boolean error, long durationMs) {}
 
     private final JdbcClient jdbc;
 
@@ -147,6 +174,89 @@ public class ConversationLog {
                 .param("c", conversationId).param("u", slackUserId).param("q", text).param("r", ack)
                 .param("i", inputTokens).param("o", outputTokens).param("cost", costUsd)
                 .query(Long.class).single();
+    }
+
+    /**
+     * Recent turns, newest first. {@code rating} is "up", "down", "none" (no rating yet) or null for all;
+     * {@code since} may be null. Replies longer than {@code maxReplyChars} are cut.
+     */
+    public List<LoggedTurn> recentTurns(int limit, String rating, OffsetDateTime since, int maxReplyChars) {
+        String where = "WHERE true";
+        if (since != null) {
+            where += " AND t.created_at >= :since";
+        }
+        if ("none".equals(rating)) {
+            where += " AND NOT EXISTS (SELECT 1 FROM feedback f WHERE f.turn_id = t.id)";
+        } else if (rating != null) {
+            where += " AND EXISTS (SELECT 1 FROM feedback f WHERE f.turn_id = t.id AND f.rating = :rating)";
+        }
+        JdbcClient.StatementSpec sql = jdbc.sql("""
+                        SELECT t.id, t.created_at, t.slack_user_id, c.is_dm, c.channel_private, t.question,
+                               left(t.reply, :max) AS reply, coalesce(char_length(t.reply) > :max, false) AS truncated,
+                               t.outcome, t.tool_calls::text AS tools, t.input_tokens, t.output_tokens, t.cost_usd,
+                               t.agent_cost_usd, t.duration_ms, t.error,
+                               (SELECT coalesce(json_agg(json_build_object('userId', f.slack_user_id, 'rating',
+                                           f.rating, 'time', f.created_at) ORDER BY f.created_at, f.slack_user_id),
+                                       '[]')::text
+                                FROM feedback f WHERE f.turn_id = t.id) AS ratings
+                        FROM turn t JOIN conversation c ON c.id = t.conversation_id
+                        """ + where + " ORDER BY t.id DESC LIMIT :limit")
+                .param("max", maxReplyChars).param("limit", limit);
+        if (since != null) {
+            sql = sql.param("since", since);
+        }
+        if (rating != null && !"none".equals(rating)) {
+            sql = sql.param("rating", rating);
+        }
+        return sql.query((rs, n) -> {
+            Boolean priv = (Boolean) rs.getObject("channel_private");
+            String kind = rs.getBoolean("is_dm") ? "dm" : priv == null ? "unknown" : priv ? "private" : "public";
+            List<LoggedTool> tools = new ArrayList<>();
+            for (StoredTool t : GSON.fromJson(rs.getString("tools"), StoredTool[].class)) {
+                String name = t.tool() == null ? "" : t.tool();
+                int sep = name.indexOf("__");
+                tools.add(new LoggedTool(sep > 0 ? name.substring(0, sep) : null, name, t.error(), t.durationMs()));
+            }
+            return new LoggedTurn(rs.getLong("id"), rs.getObject("created_at", OffsetDateTime.class).toInstant().toString(),
+                    rs.getString("slack_user_id"), kind, rs.getString("question"), rs.getString("reply"),
+                    rs.getBoolean("truncated"), rs.getString("outcome"), tools, rs.getLong("input_tokens"),
+                    rs.getLong("output_tokens"), rs.getBigDecimal("cost_usd"), rs.getBigDecimal("agent_cost_usd"),
+                    rs.getLong("duration_ms"), rs.getString("error"),
+                    List.of(GSON.fromJson(rs.getString("ratings"), Rating[].class)));
+        }).list();
+    }
+
+    /** 👍/👎 given in the last {@code days} days: overall and per agent called in the rated turn. */
+    public FeedbackSummary feedbackSummary(int days) {
+        OffsetDateTime from = OffsetDateTime.now(ZoneOffset.UTC).minusDays(days);
+        long[] total = new long[2];
+        jdbc.sql("SELECT rating, count(*) AS n FROM feedback WHERE created_at >= :from GROUP BY rating")
+                .param("from", from)
+                .query(rs -> {
+                    total["up".equals(rs.getString("rating")) ? 0 : 1] = rs.getLong("n");
+                });
+        Map<String, long[]> agents = new TreeMap<>();
+        jdbc.sql("""
+                        SELECT a.agent, f.rating, count(*) AS n
+                        FROM feedback f JOIN turn t ON t.id = f.turn_id
+                        CROSS JOIN LATERAL (
+                            SELECT DISTINCT split_part(e ->> 'tool', '__', 1) AS agent
+                            FROM jsonb_array_elements(t.tool_calls) e WHERE strpos(e ->> 'tool', '__') > 1
+                            UNION ALL
+                            SELECT :none WHERE NOT EXISTS (
+                                SELECT 1 FROM jsonb_array_elements(t.tool_calls) e WHERE strpos(e ->> 'tool', '__') > 1)
+                        ) a
+                        WHERE f.created_at >= :from
+                        GROUP BY a.agent, f.rating
+                        """)
+                .param("from", from).param("none", NO_AGENT)
+                .query(rs -> {
+                    agents.computeIfAbsent(rs.getString("agent"), k -> new long[2])[
+                            "up".equals(rs.getString("rating")) ? 0 : 1] = rs.getLong("n");
+                });
+        Map<String, Counts> byAgent = new LinkedHashMap<>();
+        agents.forEach((agent, n) -> byAgent.put(agent, new Counts(n[0], n[1])));
+        return new FeedbackSummary(total[0], total[1], byAgent);
     }
 
     /** Zer0's own model spend this calendar month (UTC), in USD. */

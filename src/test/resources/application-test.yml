@@ -20,6 +20,7 @@ zer0:
     output-price-per-mtok: 10.00
     max-steps: 8
   monthly-budget-usd: 50
+  admin-token: ""
   slack:
     bot-token: ""
     signing-secret: ""
@@ -27,3 +28,18 @@ zer0:
     api-base: http://127.0.0.1:1/api/
   mcp:
     servers: ""
+  identity:
+    public-url: http://localhost:8090
+    default-tenant: smalltech
+    bootstrap-owners: ""
+    operators: ""
+    signing-key: ""
+    signing-key-id: ""
+    oidc-clients: ""
+    google:
+      client-id: ""
+      client-secret: ""
+      issuer: https://accounts.google.com
+      authorization-uri: http://127.0.0.1:1/auth
+      token-uri: http://127.0.0.1:1/token
+      jwks-uri: http://127.0.0.1:1/jwks

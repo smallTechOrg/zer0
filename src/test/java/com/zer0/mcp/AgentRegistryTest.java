@@ -43,4 +43,26 @@ class AgentRegistryTest {
             assertThat(args.has("audience")).isFalse(); // this tool does not take one
         }
     }
+
+    @Test
+    void anAgentWithAUserListIsOfferedOnlyToThoseUsers() throws Exception {
+        try (FakeMcpServer server = new FakeMcpServer()) {
+            AgentRegistry registry = new AgentRegistry(
+                    List.of(new McpClient("tools0", server.url(), "t"), new McpClient("sales0", server.url(), "t")),
+                    Clock.systemUTC(), Map.of("sales0", java.util.Set.of("UBOSS")));
+
+            assertThat(registry.servers("UBOSS")).containsExactly("tools0", "sales0");
+            assertThat(registry.servers("UOTHER")).containsExactly("tools0");
+            assertThat(registry.servers(null)).containsExactly("tools0");
+            assertThat(registry.modelTools("UBOSS")).extracting(AgentRegistry.ModelTool::server).contains("tools0", "sales0");
+            assertThat(registry.modelTools("UOTHER")).extracting(AgentRegistry.ModelTool::server).containsOnly("tools0");
+            assertThat(registry.modelTools(null)).extracting(AgentRegistry.ModelTool::server).containsOnly("tools0");
+        }
+    }
+
+    @Test
+    void aBlankUserListMeansNoLimit() {
+        assertThat(AgentRegistry.parseUsers(" ")).isEmpty();
+        assertThat(AgentRegistry.parseUsers("U1, U2,,")).containsExactly("U1", "U2");
+    }
 }

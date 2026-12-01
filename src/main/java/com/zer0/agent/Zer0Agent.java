@@ -129,8 +129,18 @@ public class Zer0Agent {
         }
 
         Reply go(String question, List<Exchange> history) {
-            List<ModelTool> available = agents.modelTools();
-            LlmSession session = llm.start(SystemPrompt.build(LocalDate.now(clock), agents.servers()),
+            // Only the agents this person may use are offered: a tool that is not offered cannot be called.
+            String asker = context == null ? null : context.askerSlackId();
+            List<ModelTool> available;
+            List<String> servers;
+            if (context != null && context.agents() != null) {
+                available = agents.modelToolsOf(context.agents());
+                servers = agents.servers().stream().filter(context.agents()::contains).toList();
+            } else {
+                available = agents.modelTools(asker);
+                servers = agents.servers(asker);
+            }
+            LlmSession session = llm.start(SystemPrompt.build(LocalDate.now(clock), servers),
                     available.stream().map(ModelTool::spec).toList());
             LlmTurn turn = count(session.send(firstMessage(question, history)));
             int maxSteps = Math.max(1, settings.maxSteps());
