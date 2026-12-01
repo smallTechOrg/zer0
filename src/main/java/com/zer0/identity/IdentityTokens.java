@@ -44,16 +44,27 @@ public class IdentityTokens {
 
     /** Section A: who is asking, for one call to {@code agent}. {@code slackUserId} may be null. */
     public String forAgentCall(String agent, AppUser user, String tenant, String role, String slackUserId) {
-        JWTClaimsSet.Builder b = base(agent, user, tenant, role);
+        JWTClaimsSet.Builder b = base(agent, user.id(), user.email(), user.name(), tenant, role).claim("linked", true);
         if (slackUserId != null) {
             b.claim("slack_user_id", slackUserId);
         }
         return keys.sign(b.build());
     }
 
+    /**
+     * Section A for a Slack user not linked to a Zer0 account yet, who gets the tenant's default member roles because
+     * their Slack email is in the tenant's domain: {@code sub} is {@code slack:<team>:<user>} (never anyone's Zer0
+     * id), {@code linked: false}, and the email is the Slack profile email.
+     */
+    public String forUnlinkedSlackUser(String agent, String teamId, String slackUserId, String email, String name,
+            String tenant, String role) {
+        return keys.sign(base(agent, "slack:" + teamId + ":" + slackUserId, email, name, tenant, role)
+                .claim("linked", false).claim("slack_user_id", slackUserId).build());
+    }
+
     /** Section B: the ID token for an agent's web sign-in. */
     public String idToken(String clientId, AppUser user, String tenant, String role, String nonce) {
-        JWTClaimsSet.Builder b = base(clientId, user, tenant, role)
+        JWTClaimsSet.Builder b = base(clientId, user.id(), user.email(), user.name(), tenant, role)
                 .claim("email_verified", user.signedIn());
         if (user.picture() != null) {
             b.claim("picture", user.picture());
@@ -64,21 +75,22 @@ public class IdentityTokens {
         return keys.sign(b.build());
     }
 
-    private JWTClaimsSet.Builder base(String audience, AppUser user, String tenant, String role) {
+    private JWTClaimsSet.Builder base(String audience, String subject, String email, String name, String tenant,
+            String role) {
         Instant now = clock.instant();
         JWTClaimsSet.Builder b = new JWTClaimsSet.Builder()
                 .issuer(issuer)
                 .audience(audience)
-                .subject(user.id())
-                .claim("email", user.email())
+                .subject(subject)
+                .claim("email", email)
                 .claim("tenant", tenant)
                 .claim("roles", role == null ? List.of() : List.of(role))
                 .claim("typ", TYP)
                 .issueTime(Date.from(now))
                 .expirationTime(Date.from(now.plus(LIFETIME)))
                 .jwtID(Secrets.token(16));
-        if (user.name() != null) {
-            b.claim("name", user.name());
+        if (name != null) {
+            b.claim("name", name);
         }
         return b;
     }

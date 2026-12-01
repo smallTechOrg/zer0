@@ -129,10 +129,10 @@ class OidcProviderTest {
     void discoveryAndJwksDescribeTheProvider() throws Exception {
         JsonObject d = json(mvc.perform(get("/.well-known/openid-configuration")).andExpect(status().isOk()).andReturn()
                 .getResponse());
-        assertThat(d.get("issuer").getAsString()).isEqualTo("http://zer0.test");
-        assertThat(d.get("authorization_endpoint").getAsString()).isEqualTo("http://zer0.test/oauth2/authorize");
-        assertThat(d.get("token_endpoint").getAsString()).isEqualTo("http://zer0.test/oauth2/token");
-        assertThat(d.get("jwks_uri").getAsString()).isEqualTo("http://zer0.test/.well-known/jwks.json");
+        assertThat(d.get("issuer").getAsString()).isEqualTo("http://localhost:8090");
+        assertThat(d.get("authorization_endpoint").getAsString()).isEqualTo("http://localhost:8090/oauth2/authorize");
+        assertThat(d.get("token_endpoint").getAsString()).isEqualTo("http://localhost:8090/oauth2/token");
+        assertThat(d.get("jwks_uri").getAsString()).isEqualTo("http://localhost:8090/.well-known/jwks.json");
         assertThat(d.get("code_challenge_methods_supported").toString()).isEqualTo("[\"S256\"]");
         assertThat(d.get("id_token_signing_alg_values_supported").toString()).isEqualTo("[\"RS256\"]");
         JWKSet jwks = JWKSet.parse(mvc.perform(get("/.well-known/jwks.json")).andExpect(status().isOk()).andReturn()
@@ -157,7 +157,7 @@ class OidcProviderTest {
         assertThat(jwt.getHeader().getAlgorithm()).isEqualTo(JWSAlgorithm.RS256);
         assertThat(jwt.verify(new RSASSAVerifier(key))).isTrue();
         JWTClaimsSet c = jwt.getJWTClaimsSet();
-        assertThat(c.getIssuer()).isEqualTo("http://zer0.test");
+        assertThat(c.getIssuer()).isEqualTo("http://localhost:8090");
         assertThat(c.getAudience()).containsExactly("sales0");
         assertThat(c.getSubject()).isEqualTo(ana).startsWith("u_");
         assertThat(c.getStringClaim("email")).isEqualTo("ana@smalltech.in");

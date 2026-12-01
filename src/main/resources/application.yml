@@ -68,6 +68,9 @@ zer0:
     default-tenant: ${ZER0_DEFAULT_TENANT:smalltech}
     # Comma-separated Google emails that become owners of the default tenant at their first sign-in.
     bootstrap-owners: ${ZER0_BOOTSTRAP_OWNERS:}
+    # Comma-separated Google emails of Zer0's operators: they set tenants' auto-join domains and manage the agents'
+    # OIDC clients. A bootstrap owner who owns the default tenant is an operator too.
+    operators: ${ZER0_OPERATORS:}
     # PKCS#8 RSA private key (PEM) that signs every token, and its key id (default: the key's thumbprint).
     # Empty: an ephemeral key is generated at start (development only; tokens stop verifying after a restart).
     signing-key: ${ZER0_SIGNING_KEY:}

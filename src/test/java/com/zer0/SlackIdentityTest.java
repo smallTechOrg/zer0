@@ -90,6 +90,8 @@ class SlackIdentityTest {
     static class AskEveryAgent {
         static final List<List<String>> offered = new CopyOnWriteArrayList<>();
         static final List<String> prompts = new CopyOnWriteArrayList<>();
+        /** When set, the model asks to create a Linear issue in tools0 instead (needs confirmation). */
+        static volatile boolean propose;
 
         @Bean
         @Primary
@@ -103,6 +105,11 @@ class SlackIdentityTest {
                         @Override
                         public LlmTurn send(String userText) {
                             List<ToolCall> calls = new ArrayList<>();
+                            if (propose) {
+                                return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("p",
+                                        "tools0__linear_create_issue", Map.of("team", "Eng", "title", "Fix"))), 10, 1,
+                                        "tool_use");
+                            }
                             for (ToolSpec t : tools) {
                                 if (t.name().endsWith("__ask_docs")) {
                                     calls.add(new ToolCall("c" + calls.size(), t.name(), Map.of("question", userText)));
@@ -146,12 +153,20 @@ class SlackIdentityTest {
         sales0.calls.clear();
         AskEveryAgent.offered.clear();
         AskEveryAgent.prompts.clear();
+        AskEveryAgent.propose = false;
     }
 
     /** Makes roles decide for smalltech: it gets an owner (not the asker). */
     void roleMode() {
         String boss = IdentityData.user(jdbc, "boss@smalltech.in");
         IdentityData.member(jdbc, "smalltech", boss, "owner");
+    }
+
+    /** Links the Slack user (workspace T1) to the Zer0 user, as /link/slack would. */
+    void link(String slackUser, String userId) {
+        jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T1', 'smalltech') ON CONFLICT DO NOTHING").update();
+        jdbc.sql("INSERT INTO slack_user_link (team_id, slack_user_id, user_id) VALUES ('T1', ?, ?)").param(slackUser)
+                .param(userId).update();
     }
 
     /** A fresh Slack user id, so the per-person caches of one test do not affect another. */
@@ -183,7 +198,7 @@ class SlackIdentityTest {
 
     List<FakeSlackServer.Call> hints() {
         return slack.calls("chat.postEphemeral").stream()
-                .filter(c -> c.body().get("text").getAsString().contains("sign in once")).toList();
+                .filter(c -> c.body().get("text").getAsString().contains("link your Slack account")).toList();
     }
 
     @Test
@@ -195,6 +210,7 @@ class SlackIdentityTest {
         IdentityData.role(jdbc, "smalltech", ana, "tools0", "viewer");
         IdentityData.role(jdbc, "smalltech", ana, "sales0", "editor");
         slack.emails.put(u, "Ana@SmallTech.in");
+        link(u, ana);
 
         ask("T1", u, "how are sales?");
 
@@ -212,7 +228,7 @@ class SlackIdentityTest {
         assertThat(s.getAudience()).containsExactly("sales0");
         assertThat(s.getStringListClaim("roles")).containsExactly("editor");
         for (JWTClaimsSet c : List.of(t, s)) {
-            assertThat(c.getIssuer()).isEqualTo("http://zer0.test");
+            assertThat(c.getIssuer()).isEqualTo("http://localhost:8090");
             assertThat(c.getSubject()).isEqualTo(ana);
             assertThat(c.getStringClaim("email")).isEqualTo("ana@smalltech.in");
             assertThat(c.getStringClaim("name")).isEqualTo("ana");
@@ -224,11 +240,7 @@ class SlackIdentityTest {
             assertThat(life).isPositive().isLessThanOrEqualTo(300);
         }
         assertThat(t.getJWTID()).isNotEqualTo(s.getJWTID());
-        // The workspace now belongs to the default tenant and the Slack user is linked.
-        assertThat(jdbc.sql("SELECT tenant FROM slack_workspace WHERE team_id = 'T1'").query(String.class).single())
-                .isEqualTo("smalltech");
-        assertThat(jdbc.sql("SELECT user_id FROM slack_user_link WHERE slack_user_id = ?").param(u).query(String.class)
-                .single()).isEqualTo(ana);
+        assertThat(t.getBooleanClaim("linked")).isTrue();
         assertThat(hints()).isEmpty();
 
         // A 👍 on the reply is forwarded with the rater's identity too.
@@ -250,6 +262,7 @@ class SlackIdentityTest {
         IdentityData.member(jdbc, "smalltech", raj, "member");
         IdentityData.role(jdbc, "smalltech", raj, "tools0", "viewer");
         slack.emails.put(u, "raj@smalltech.in");
+        link(u, raj);
 
         ask("T1", u, "how are sales?");
 
@@ -271,14 +284,14 @@ class SlackIdentityTest {
         assertThat(tools0.calls).isEmpty();
         assertThat(sales0.calls).isEmpty();
         assertThat(hints()).hasSize(1);
-        assertThat(hints().get(0).body().get("text").getAsString()).contains("http://zer0.test/login");
+        assertThat(hints().get(0).body().get("text").getAsString()).contains("http://localhost:8090/link/slack?code=");
         assertThat(hints().get(0).body().get("user").getAsString()).isEqualTo(u);
         assertThat(jdbc.sql("SELECT count(*) FROM app_user WHERE email = 'stranger@gmail.com'").query(Long.class).single())
                 .isZero();
     }
 
     @Test
-    void someoneFromTheTenantsDomainGetsTheDefaultRolesBeforeSigningInAndOneHint() throws Exception {
+    void someoneFromTheTenantsDomainGetsTheDefaultRolesBeforeLinkingAndOneHint() throws Exception {
         roleMode();
         String u = slackUser();
         slack.emails.put(u, "newbie@smalltech.in");
@@ -286,32 +299,212 @@ class SlackIdentityTest {
         ask("T1", u, "first question");
         ask("T1", u, "second question");
 
-        String id = jdbc.sql("SELECT id FROM app_user WHERE email = 'newbie@smalltech.in'").query(String.class).single();
-        assertThat(jdbc.sql("SELECT google_sub FROM app_user WHERE id = ?").param(id).query(String.class).optional()).isEmpty();
-        assertThat(jdbc.sql("SELECT tenant_role FROM membership WHERE user_id = ?").param(id).query(String.class).single())
-                .isEqualTo("member");
+        // No account is made from Slack data; the calls carry a pseudo subject and the default roles.
+        assertThat(jdbc.sql("SELECT count(*) FROM app_user WHERE email = 'newbie@smalltech.in'").query(Long.class)
+                .single()).isZero();
         assertThat(AskEveryAgent.offered.get(0)).contains("tools0__ask_docs").noneMatch(n -> n.startsWith("sales0__"));
-        assertThat(verified(tools0.calls.get(0).identity()).getSubject()).isEqualTo(id);
+        JWTClaimsSet c = verified(tools0.calls.get(0).identity());
+        assertThat(c.getSubject()).isEqualTo("slack:T1:" + u);
+        assertThat(c.getBooleanClaim("linked")).isFalse();
+        assertThat(c.getStringClaim("tenant")).isEqualTo("smalltech");
         // The hint is shown once, not on every question.
         assertThat(hints()).hasSize(1);
-        // users.info was asked once: the link is stored.
-        assertThat(slack.calls("users.info").stream().filter(c -> c.body().get("user").getAsString().equals(u))).hasSize(1);
     }
 
     @Test
-    void aLinkedPersonAnAdminRemovedGetsNoAgentsAndIsNotJoinedAgain() throws Exception {
+    void aLinkedPersonAnAdminRemovedGetsNoAgents() throws Exception {
         roleMode();
         String u = slackUser();
+        String gone = IdentityData.user(jdbc, "gone@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", gone, "member");
+        IdentityData.role(jdbc, "smalltech", gone, "tools0", "viewer");
         slack.emails.put(u, "gone@smalltech.in");
+        link(u, gone);
         ask("T1", u, "first");
         assertThat(tools0.calls).hasSize(1);
-        jdbc.sql("DELETE FROM membership WHERE user_id = (SELECT id FROM app_user WHERE email = 'gone@smalltech.in')")
-                .update();
+        jdbc.sql("DELETE FROM membership WHERE user_id = ?").param(gone).update();
         ask("T1", u, "second");
         assertThat(AskEveryAgent.offered.get(1)).isEmpty();
         assertThat(tools0.calls).hasSize(1);
-        assertThat(jdbc.sql("SELECT count(*) FROM membership m JOIN app_user u ON u.id = m.user_id "
-                + "WHERE u.email = 'gone@smalltech.in'").query(Long.class).single()).isZero();
+    }
+
+    /** Review finding 1 (was: a Slack user whose email matched an existing Zer0 account acted as that person). */
+    @Test
+    void aSlackEmailNeverLinksToAnExistingGoogleAccount() throws Exception {
+        roleMode();
+        String victim = IdentityData.user(jdbc, "ceo@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", victim, "owner");
+        IdentityData.role(jdbc, "smalltech", victim, "sales0", "admin");
+        String attacker = slackUser();
+        slack.emails.put(attacker, "ceo@smalltech.in");
+        ask("T1", attacker, "hi");
+
+        // Only the tenant's default member roles (the email is in the auto-join domain), as nobody in particular.
+        assertThat(AskEveryAgent.offered.get(0)).contains("tools0__ask_docs").noneMatch(n -> n.startsWith("sales0__"));
+        assertThat(sales0.calls).isEmpty();
+        JWTClaimsSet c = verified(tools0.calls.get(0).identity());
+        assertThat(c.getSubject()).isEqualTo("slack:T1:" + attacker).isNotEqualTo(victim);
+        assertThat(c.getBooleanClaim("linked")).isFalse();
+        assertThat(c.getStringListClaim("roles")).containsExactly("viewer");
+        assertThat(c.getStringClaim("email")).isEqualTo("ceo@smalltech.in");
+        assertThat(jdbc.sql("SELECT count(*) FROM slack_user_link").query(Long.class).single()).isZero();
+        // They are told how to link, with a one-time link.
+        assertThat(hints()).hasSize(1);
+        assertThat(hints().get(0).body().get("text").getAsString()).contains("http://localhost:8090/link/slack?code=");
+    }
+
+    static String linkCode(FakeSlackServer.Call hint) {
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("/link/slack\\?code=([A-Za-z0-9_-]+)")
+                .matcher(hint.body().get("text").getAsString());
+        assertThat(m.find()).isTrue();
+        return m.group(1);
+    }
+
+    @Test
+    void theOneTimeLinkLinksOnlyTheGoogleAccountWithTheSameEmailAndOnlyOnce() throws Exception {
+        roleMode();
+        String ana = IdentityData.user(jdbc, "ana3@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", ana, "member");
+        IdentityData.role(jdbc, "smalltech", ana, "sales0", "editor");
+        String mallory = IdentityData.user(jdbc, "mallory@smalltech.in");
+        String u = slackUser();
+        slack.emails.put(u, "Ana3@smalltech.in");
+        ask("T1", u, "hi");
+        String code = linkCode(hints().get(0));
+
+        // Not signed in: sent to sign in first, and back.
+        String login = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                .get("/link/slack").param("code", code)).andExpect(status().isFound()).andReturn().getResponse()
+                .getHeader("Location");
+        assertThat(login).startsWith("/login?return_to=");
+        // Someone else signed in (different Google email): refused, nothing linked, and the code still works.
+        IdentityData.Browser m = IdentityData.signIn(jdbc, mallory);
+        mvc.perform(post("/link/slack").cookie(m.cookie()).param("_csrf", m.csrf()).param("code", code))
+                .andExpect(status().isForbidden());
+        // Without the CSRF token: refused.
+        IdentityData.Browser a = IdentityData.signIn(jdbc, ana);
+        mvc.perform(post("/link/slack").cookie(a.cookie()).param("code", code)).andExpect(status().isForbidden());
+        assertThat(jdbc.sql("SELECT count(*) FROM slack_user_link").query(Long.class).single()).isZero();
+        // The right person: the confirmation page, then the link.
+        String page = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/link/slack")
+                .param("code", code).cookie(a.cookie())).andExpect(status().isOk()).andReturn().getResponse()
+                .getContentAsString();
+        assertThat(page).contains(u).contains("T1").contains("name=\"_csrf\"");
+        mvc.perform(post("/link/slack").cookie(a.cookie()).param("_csrf", a.csrf()).param("code", code))
+                .andExpect(status().isOk());
+        assertThat(jdbc.sql("SELECT user_id FROM slack_user_link WHERE slack_user_id = ?").param(u).query(String.class)
+                .single()).isEqualTo(ana);
+        // Single use.
+        mvc.perform(post("/link/slack").cookie(a.cookie()).param("_csrf", a.csrf()).param("code", code))
+                .andExpect(status().isBadRequest());
+
+        ask("T1", u, "again");
+        assertThat(AskEveryAgent.offered.get(1)).contains("sales0__ask_docs");
+        JWTClaimsSet c = verified(sales0.calls.get(0).identity());
+        assertThat(c.getSubject()).isEqualTo(ana);
+        assertThat(c.getBooleanClaim("linked")).isTrue();
+        // The Slack email changing later does not move the link, but the team is checked on every use.
+        slack.teams.put(u, "T9");
+        ask("T1", u, "from elsewhere");
+        assertThat(AskEveryAgent.offered.get(2)).isEmpty();
+    }
+
+    @Test
+    void anExpiredLinkCodeIsRefused() throws Exception {
+        roleMode();
+        String ana = IdentityData.user(jdbc, "ana4@smalltech.in");
+        String u = slackUser();
+        slack.emails.put(u, "ana4@smalltech.in");
+        ask("T1", u, "hi");
+        String code = linkCode(hints().get(0));
+        jdbc.sql("UPDATE slack_link_code SET expires_at = now() - interval '1 second'").update();
+        IdentityData.Browser a = IdentityData.signIn(jdbc, ana);
+        mvc.perform(post("/link/slack").cookie(a.cookie()).param("_csrf", a.csrf()).param("code", code))
+                .andExpect(status().isBadRequest());
+        assertThat(jdbc.sql("SELECT count(*) FROM slack_user_link").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void guestsSlackConnectUsersAndOtherWorkspacesGetNothing() throws Exception {
+        roleMode();
+        for (String flag : List.of("is_restricted", "is_ultra_restricted", "is_stranger", "other-team")) {
+            String u = slackUser();
+            slack.emails.put(u, "guest-" + u + "@smalltech.in");
+            if (flag.equals("other-team")) {
+                slack.teams.put(u, "T9");
+            } else {
+                slack.flags.put(u, flag);
+            }
+            int before = tools0.calls.size();
+            ask("T1", u, "hi");
+            assertThat(AskEveryAgent.offered.get(AskEveryAgent.offered.size() - 1)).as(flag).isEmpty();
+            assertThat(tools0.calls).hasSize(before);
+        }
+        assertThat(hints()).isEmpty();
+    }
+
+    /** Review finding 2: a tenant that had owners and has none left denies every agent, no legacy fallback. */
+    @Test
+    void aTenantWithoutOwnersAnyMoreDeniesEveryAgent() throws Exception {
+        roleMode();
+        jdbc.sql("DELETE FROM membership WHERE tenant_role = 'owner'").update();
+        ask(null, "ULEGACY", "question");
+        assertThat(AskEveryAgent.offered.get(0)).isEmpty();
+        assertThat(tools0.calls).isEmpty();
+    }
+
+    void click(String team, String user, String actionId, long value) throws Exception {
+        String payload = "{\"type\":\"block_actions\",\"team\":{\"id\":\"" + team + "\"},\"user\":{\"id\":\"" + user
+                + "\"},\"channel\":{\"id\":\"CPUB\"},\"container\":{\"thread_ts\":\"1.1\"},\"actions\":[{\"action_id\":\""
+                + actionId + "\",\"value\":\"" + value + "\"}]}";
+        send("/slack/interactions", "payload=" + URLEncoder.encode(payload, StandardCharsets.UTF_8),
+                MediaType.APPLICATION_FORM_URLENCODED_VALUE);
+    }
+
+    List<FakeMcpServer.Call> creates() {
+        return tools0.calls.stream().filter(c -> c.tool().equals("linear_create_issue")).toList();
+    }
+
+    /** Review finding 4: the role is checked again at Confirm, and a call is never sent without identity. */
+    @Test
+    void confirmChecksTheRoleAgainAndRunsWithTheIdentity() throws Exception {
+        roleMode();
+        String u = slackUser();
+        String ed = IdentityData.user(jdbc, "ed@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", ed, "member");
+        IdentityData.role(jdbc, "smalltech", ed, "tools0", "editor");
+        slack.emails.put(u, "ed@smalltech.in");
+        link(u, ed);
+        AskEveryAgent.propose = true;
+
+        ask("T1", u, "file it");
+        long first = jdbc.sql("SELECT max(id) FROM pending_call").query(Long.class).single();
+        jdbc.sql("UPDATE agent_role SET role = 'viewer' WHERE user_id = ?").param(ed).update();
+        click("T1", u, "zer0_confirm", first);
+        assertThat(creates()).isEmpty();
+        assertThat(jdbc.sql("SELECT status FROM pending_call WHERE id = ?").param(first).query(String.class).single())
+                .isEqualTo("FAILED");
+
+        jdbc.sql("UPDATE agent_role SET role = 'editor' WHERE user_id = ?").param(ed).update();
+        ask("T1", u, "file it again");
+        long second = jdbc.sql("SELECT max(id) FROM pending_call").query(Long.class).single();
+        click("T1", u, "zer0_confirm", second);
+        assertThat(creates()).hasSize(1);
+        assertThat(verified(creates().get(0).identity()).getSubject()).isEqualTo(ed);
+    }
+
+    @Test
+    void feedbackFromSomeoneWithoutAnIdentityIsNotForwarded() throws Exception {
+        roleMode();
+        String u = slackUser();
+        slack.emails.put(u, "asker@smalltech.in");
+        ask("T1", u, "question");
+        long turn = jdbc.sql("SELECT id FROM turn").query(Long.class).single();
+        String stranger = slackUser();
+        slack.emails.put(stranger, "stranger@gmail.com");
+        click("T1", stranger, "zer0_feedback_down", turn);
+        assertThat(tools0.calls.stream().filter(c -> c.tool().equals("record_feedback"))).isEmpty();
+        assertThat(jdbc.sql("SELECT count(*) FROM feedback").query(Long.class).single()).isEqualTo(1); // still recorded
     }
 
     @Test

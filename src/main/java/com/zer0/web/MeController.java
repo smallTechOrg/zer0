@@ -21,6 +21,32 @@ public class MeController {
         this.directory = directory;
     }
 
+    /** Accepts or declines an invitation addressed to the signed-in person's Google email. */
+    @org.springframework.web.bind.annotation.PostMapping("/me/invites/{action}")
+    public ResponseEntity<String> invite(@org.springframework.web.bind.annotation.PathVariable String action,
+            @org.springframework.web.bind.annotation.RequestParam(name = "tenant", required = false) String tenant,
+            @org.springframework.web.bind.annotation.RequestParam(name = com.zer0.identity.WebSessions.CSRF_FIELD,
+                    required = false) String csrf, HttpServletRequest request) {
+        var session = auth.session(request);
+        if (session.isEmpty() || !com.zer0.identity.WebSessions.csrfValid(session.get(), csrf)
+                || !session.get().user().signedIn() || tenant == null || !Roles.validSlug(tenant)) {
+            return Html.page(HttpStatus.FORBIDDEN, "Not allowed",
+                    "<p class=\"err\">Your session or this form has expired. Reload My access and try again.</p>");
+        }
+        Directory.AppUser user = session.get().user();
+        if ("accept".equals(action)) {
+            if (directory.acceptInvite(tenant, user.id(), user.email())) {
+                org.slf4j.LoggerFactory.getLogger(MeController.class).info("User {} accepted the invite of {}",
+                        user.id(), tenant);
+            }
+        } else if ("decline".equals(action)) {
+            directory.cancelInvite(tenant, user.email());
+        } else {
+            return Html.page(HttpStatus.NOT_FOUND, "Not found", "<p>Not found.</p>");
+        }
+        return ResponseEntity.status(HttpStatus.SEE_OTHER).location(java.net.URI.create("/me")).body("");
+    }
+
     @GetMapping("/me")
     public ResponseEntity<String> me(HttpServletRequest request) {
         var session = auth.session(request);
@@ -49,11 +75,29 @@ public class MeController {
             }
             body.append("</table>");
         }
+        var invites = directory.invitesFor(user.email());
+        if (!invites.isEmpty()) {
+            body.append("<h2>Invitations</h2><table><tr><th>Organisation</th><th>Role</th><th></th></tr>");
+            for (Directory.Membership i : invites) {
+                body.append("<tr><td>").append(Html.e(i.tenantName())).append(" <span class=\"note\">(")
+                        .append(Html.e(i.tenant())).append(")</span></td><td>").append(Html.e(i.tenantRole()))
+                        .append("</td><td>");
+                for (String action : new String[] {"accept", "decline"}) {
+                    body.append("<form class=\"inline\" method=\"post\" action=\"/me/invites/").append(action)
+                            .append("\">").append(Html.csrf(session.get()))
+                            .append("<input type=\"hidden\" name=\"tenant\" value=\"").append(Html.e(i.tenant()))
+                            .append("\"><button>").append(action.equals("accept") ? "Accept" : "Decline")
+                            .append("</button></form> ");
+                }
+                body.append("</td></tr>");
+            }
+            body.append("</table>");
+        }
         var links = directory.links(user.id());
         body.append("<h2>Slack</h2>");
         if (links.isEmpty()) {
-            body.append("<p>No Slack account is linked yet. It is linked automatically the next time you message "
-                    + "Zer0 in Slack, when your Slack email is this one.</p>");
+            body.append("<p>No Slack account is linked yet. Message Zer0 in Slack: it sends you a one-time link to "
+                    + "connect it (your Slack email must be this one).</p>");
         } else {
             body.append("<table><tr><th>Workspace</th><th>Slack user</th><th>Organisation</th></tr>");
             for (Directory.SlackLink l : links) {

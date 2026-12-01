@@ -120,7 +120,7 @@ class GoogleSignInTest {
     void aGoogleSignInStartsAZer0SessionWithStateNonceAndPkce() throws Exception {
         Started s = start("/me");
         assertThat(s.query()).containsEntry("client_id", FakeGoogle.CLIENT_ID)
-                .containsEntry("redirect_uri", "http://zer0.test/auth/google/callback")
+                .containsEntry("redirect_uri", "http://localhost:8090/auth/google/callback")
                 .containsEntry("code_challenge_method", "S256").containsEntry("response_type", "code");
         assertThat(s.query().get("scope")).contains("openid").contains("email");
         assertThat(s.query().get("state")).hasSizeGreaterThan(30);
@@ -194,11 +194,14 @@ class GoogleSignInTest {
         // Someone not on the list does not.
         signIn(new FakeGoogle.Person("g-6", "dev@smalltech.in", true, "Dev", "smalltech.in"), null);
         assertThat(memberships(userId("dev@smalltech.in"))).containsExactly("smalltech:member");
-        // A bootstrap owner later demoted by another owner is not promoted again at the next sign-in.
+        // The list applies only while the tenant has never had an owner: the second listed email is not made owner.
         signIn(new FakeGoogle.Person("g-7", "other@example.com", true, "Other", null), null);
-        jdbc.sql("UPDATE membership SET tenant_role = 'member' WHERE user_id = ?").param(userId("other@example.com")).update();
-        signIn(new FakeGoogle.Person("g-7", "other@example.com", true, "Other", null), null);
-        assertThat(memberships(userId("other@example.com"))).containsExactly("smalltech:member");
+        assertThat(memberships(userId("other@example.com"))).isEmpty();
+        // Even when every owner is gone later (review finding 2): no re-bootstrap.
+        jdbc.sql("DELETE FROM membership WHERE tenant_role = 'owner'").update();
+        jdbc.sql("DELETE FROM app_user WHERE email = 'other@example.com'").update();
+        signIn(new FakeGoogle.Person("g-7b", "other@example.com", true, "Other", null), null);
+        assertThat(memberships(userId("other@example.com"))).isEmpty();
     }
 
     @Test

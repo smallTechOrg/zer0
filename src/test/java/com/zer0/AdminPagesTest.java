@@ -24,7 +24,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 
 /** The admin pages: only owners/admins, CSRF on every change, owner rules, OIDC clients for operators. */
-@SpringBootTest(properties = "zer0.admin-token=" + AdminPagesTest.TOKEN)
+@SpringBootTest(properties = {"zer0.admin-token=" + AdminPagesTest.TOKEN, "zer0.identity.operators=owner@smalltech.in"})
 @ActiveProfiles("test")
 @AutoConfigureMockMvc
 class AdminPagesTest {
@@ -166,10 +166,15 @@ class AdminPagesTest {
         mvc.perform(form("/admin/t/smalltech/invites", adminBrowser, "email", "not-an-email", "tenant_role", "member"))
                 .andExpect(status().isSeeOther());
         assertThat(jdbc.sql("SELECT count(*) FROM invite").query(Long.class).single()).isEqualTo(1);
-        // Someone Zer0 knows joins at once, with the default roles.
+        // Someone Zer0 knows is not added: they accept on My access, then get the default roles.
         String known = IdentityData.user(jdbc, "known@gmail.com");
         mvc.perform(form("/admin/t/smalltech/invites", adminBrowser, "email", "known@gmail.com", "tenant_role", "member"))
                 .andExpect(status().isSeeOther());
+        assertThat(tenantRole(known)).isNull();
+        IdentityData.Browser kb = IdentityData.signIn(jdbc, known);
+        assertThat(mvc.perform(get("/me").cookie(kb.cookie())).andReturn().getResponse().getContentAsString())
+                .contains("smallTech").contains("/me/invites/accept");
+        mvc.perform(form("/me/invites/accept", kb, "tenant", "smalltech")).andExpect(status().isSeeOther());
         assertThat(tenantRole(known)).isEqualTo("member");
         assertThat(role(known, "tools0")).isEqualTo("viewer");
         mvc.perform(form("/admin/t/smalltech/invites/cancel", adminBrowser, "email", "new@gmail.com"))
@@ -179,16 +184,16 @@ class AdminPagesTest {
 
     @Test
     void domainAndDefaultRolesAreSettable() throws Exception {
-        mvc.perform(form("/admin/t/smalltech/settings", adminBrowser, "google_domain", "SmallTech.IN",
+        mvc.perform(form("/admin/t/smalltech/settings", ownerBrowser, "google_domain", "SmallTech.IN",
                 "default.tools0", "viewer", "default.sales0", "editor", "default.cloud0", "")).andExpect(status().isSeeOther());
         assertThat(jdbc.sql("SELECT google_domain FROM tenant WHERE slug = 'smalltech'").query(String.class).single())
                 .isEqualTo("smalltech.in");
         assertThat(jdbc.sql("SELECT agent || ':' || role FROM tenant_default_role ORDER BY agent").query(String.class).list())
                 .containsExactly("sales0:editor", "tools0:viewer");
-        mvc.perform(form("/admin/t/smalltech/settings", adminBrowser, "google_domain", "")).andExpect(status().isSeeOther());
+        mvc.perform(form("/admin/t/smalltech/settings", ownerBrowser, "google_domain", "")).andExpect(status().isSeeOther());
         assertThat(jdbc.sql("SELECT google_domain FROM tenant WHERE slug = 'smalltech'").query(String.class).optional())
                 .isEmpty();
-        mvc.perform(form("/admin/t/smalltech/settings", adminBrowser, "google_domain", "evil\"><script>"))
+        mvc.perform(form("/admin/t/smalltech/settings", ownerBrowser, "google_domain", "evil\"><script>"))
                 .andExpect(status().isSeeOther());
         assertThat(jdbc.sql("SELECT google_domain FROM tenant WHERE slug = 'smalltech'").query(String.class).optional())
                 .isEmpty();
@@ -243,5 +248,64 @@ class AdminPagesTest {
         assertThat(r.getHeader("Content-Security-Policy")).contains("frame-ancestors 'none'");
         assertThat(r.getHeader("X-Frame-Options")).isEqualTo("DENY");
         assertThat(r.getHeader("Cache-Control")).contains("no-store");
+    }
+
+    /** Review finding 2: two owners demoting each other at once must leave one owner. */
+    @Test
+    void twoOwnersDemotingEachOtherAtOnceLeaveAnOwner() throws Exception {
+        int zero = 0;
+        for (int i = 0; i < 30; i++) {
+            jdbc.sql("UPDATE membership SET tenant_role = 'owner' WHERE user_id IN (?, ?)").param(owner).param(admin).update();
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+            var latch = new java.util.concurrent.CountDownLatch(1);
+            var f1 = pool.submit(() -> {
+                latch.await();
+                return mvc.perform(form("/admin/t/smalltech/members/role", ownerBrowser, "user", admin, "tenant_role",
+                        "member")).andReturn();
+            });
+            var f2 = pool.submit(() -> {
+                latch.await();
+                return mvc.perform(form("/admin/t/smalltech/members/remove", adminBrowser, "user", owner)).andReturn();
+            });
+            latch.countDown();
+            f1.get();
+            f2.get();
+            pool.shutdown();
+            long owners = jdbc.sql("SELECT count(*) FROM membership WHERE tenant = 'smalltech' AND tenant_role = 'owner'")
+                    .query(Long.class).single();
+            if (owners == 0) {
+                zero++;
+            }
+        }
+        assertThat(zero).isZero();
+    }
+
+    /** Review finding 3: a tenant admin can neither claim another domain nor pull in people from elsewhere. */
+    @Test
+    void anotherTenantsAdminCannotClaimADomainOrPullPeopleIn() throws Exception {
+        IdentityData.tenant(jdbc, "acme", "Acme");
+        String evil = IdentityData.user(jdbc, "evil@acme.com");
+        IdentityData.member(jdbc, "acme", evil, "owner");
+        IdentityData.Browser eb = IdentityData.signIn(jdbc, evil);
+        mvc.perform(form("/admin/t/acme/settings", eb, "google_domain", "smalltech.in", "default.sales0", "admin"))
+                .andExpect(status().isSeeOther());
+        assertThat(jdbc.sql("SELECT google_domain FROM tenant WHERE slug = 'acme'").query(String.class).optional()).isEmpty();
+        // Same answer whether the email is known or not; nobody is added without accepting.
+        String known = mvc.perform(form("/admin/t/acme/invites", eb, "email", "owner@smalltech.in", "tenant_role", "member"))
+                .andExpect(status().isSeeOther()).andReturn().getResponse().getHeader("Location");
+        String unknown = mvc.perform(form("/admin/t/acme/invites", eb, "email", "nobody@smalltech.in", "tenant_role",
+                "member")).andExpect(status().isSeeOther()).andReturn().getResponse().getHeader("Location");
+        assertThat(known).isEqualTo(unknown);
+        assertThat(jdbc.sql("SELECT count(*) FROM membership WHERE tenant = 'acme' AND user_id = ?").param(owner)
+                .query(Long.class).single()).isZero();
+        assertThat(jdbc.sql("SELECT count(*) FROM agent_role WHERE tenant = 'acme' AND user_id = ?").param(owner)
+                .query(Long.class).single()).isZero();
+        // The invited person can decline.
+        mvc.perform(form("/me/invites/decline", ownerBrowser, "tenant", "acme")).andExpect(status().isSeeOther());
+        assertThat(jdbc.sql("SELECT count(*) FROM invite WHERE tenant = 'acme' AND email = 'owner@smalltech.in'")
+                .query(Long.class).single()).isZero();
+        // Accepting needs the CSRF token.
+        mvc.perform(post("/me/invites/accept").cookie(ownerBrowser.cookie()).param("tenant", "acme"))
+                .andExpect(status().isForbidden());
     }
 }

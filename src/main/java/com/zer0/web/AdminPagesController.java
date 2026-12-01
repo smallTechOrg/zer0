@@ -33,10 +33,12 @@ public class AdminPagesController {
     private static final Logger log = LoggerFactory.getLogger(AdminPagesController.class);
     private static final Map<String, String> MESSAGES = Map.ofEntries(
             Map.entry("saved", "Saved."),
-            Map.entry("invited", "Invitation saved. It applies when that email signs in (or is already applied)."),
+            Map.entry("invited", "Invitation saved. The person accepts it on My access (or joins at their first sign-in)."),
             Map.entry("removed", "Removed."),
             Map.entry("last-owner", "An organisation needs at least one owner."),
             Map.entry("owners-only", "Only an owner can change owners."),
+            Map.entry("not-allowed", "You are not an admin here any more."),
+            Map.entry("operators-only", "Only a Zer0 operator can set the auto-join domain."),
             Map.entry("bad-email", "That is not an email address."),
             Map.entry("bad-input", "Some values were not valid and were skipped."),
             Map.entry("exists", "A client with that name already exists."),
@@ -110,7 +112,7 @@ public class AdminPagesController {
         var managed = directory.memberships(session.get().user().id()).stream()
                 .filter(m -> Roles.manages(m.tenantRole())).toList();
         boolean operator = auth.operator(session.get());
-        if (managed.isEmpty()) {
+        if (managed.isEmpty() && !operator) {
             return Html.page(HttpStatus.FORBIDDEN, "Not allowed", "<p>You are not an admin of any organisation.</p>",
                     Html.nav(false));
         }
@@ -221,7 +223,8 @@ public class AdminPagesController {
         b.append("<h2>Auto-join and default roles</h2><form method=\"post\" action=\"").append(base)
                 .append("/settings\">").append(Html.csrf(session))
                 .append("<p>Google domain <input name=\"google_domain\" value=\"").append(Html.e(t.googleDomain()))
-                .append("\" placeholder=\"example.com\"> <span class=\"note\">Google Workspace accounts of this "
+                .append("\" placeholder=\"example.com\"").append(auth.operator(session) ? "" : " readonly")
+                .append("> <span class=\"note\">Set by Zer0 operators. Google Workspace accounts of this "
                         + "domain join as members at first sign-in; empty = nobody joins by themselves.</span></p>"
                         + "<table><tr><th>Agent</th><th>Default role for new members</th></tr>");
         Map<String, String> defaults = directory.defaultRoles(tenant);
@@ -260,20 +263,16 @@ public class AdminPagesController {
         WebSessions.Session session = ((Allowed) gate).session();
         String user = form.get("user");
         String role = form.get("tenant_role");
-        Optional<String> current = user == null ? Optional.empty() : directory.tenantRole(tenant, user);
-        if (current.isEmpty() || !Roles.validTenantRole(role)) {
+        if (user == null || !Roles.validTenantRole(role)) {
             return back(tenant, "bad-input");
         }
-        boolean owner = auth.ownsTenant(session, tenant);
-        if (!owner && ("owner".equals(role) || "owner".equals(current.get()))) {
-            return back(tenant, "owners-only");
+        // Checked and applied in one transaction with the tenant locked: two owners demoting each other at once
+        // cannot leave the tenant without an owner.
+        Directory.Change result = directory.changeMembership(tenant, session.user().id(), user, role);
+        if (result == Directory.Change.DONE) {
+            log.info("Admin {} set tenant role of {} in {} to {}", session.user().id(), user, tenant, role);
         }
-        if ("owner".equals(current.get()) && !"owner".equals(role) && directory.ownerCount(tenant) <= 1) {
-            return back(tenant, "last-owner");
-        }
-        directory.setTenantRole(tenant, user, role);
-        log.info("Admin {} set tenant role of {} in {} to {}", session.user().id(), user, tenant, role);
-        return back(tenant, "saved");
+        return back(tenant, message(result, "saved"));
     }
 
     @PostMapping("/admin/t/{tenant}/members/remove")
@@ -285,21 +284,25 @@ public class AdminPagesController {
         }
         WebSessions.Session session = ((Allowed) gate).session();
         String user = form.get("user");
-        Optional<String> current = user == null ? Optional.empty() : directory.tenantRole(tenant, user);
-        if (current.isEmpty()) {
+        if (user == null) {
             return back(tenant, "bad-input");
         }
-        if ("owner".equals(current.get())) {
-            if (!auth.ownsTenant(session, tenant)) {
-                return back(tenant, "owners-only");
-            }
-            if (directory.ownerCount(tenant) <= 1) {
-                return back(tenant, "last-owner");
-            }
+        Directory.Change result = directory.changeMembership(tenant, session.user().id(), user, null);
+        if (result == Directory.Change.DONE) {
+            log.info("Admin {} removed {} from {}", session.user().id(), user, tenant);
         }
-        directory.removeMember(tenant, user);
-        log.info("Admin {} removed {} from {}", session.user().id(), user, tenant);
-        return back(tenant, "removed");
+        return back(tenant, message(result, "removed"));
+    }
+
+    private static String message(Directory.Change result, String done) {
+        return switch (result) {
+            case DONE -> done;
+            case NOT_MEMBER -> "bad-input";
+            case OWNERS_ONLY -> "owners-only";
+            case LAST_OWNER -> "last-owner";
+            case NOT_ALLOWED -> "not-allowed";
+        };
+
     }
 
     @PostMapping("/admin/t/{tenant}/invites")
@@ -321,13 +324,9 @@ public class AdminPagesController {
         if ("owner".equals(role) && !auth.ownsTenant(session, tenant)) {
             return back(tenant, "owners-only");
         }
-        // Someone Zer0 already knows joins now; anyone else when they first sign in.
-        Optional<Directory.AppUser> known = directory.userByEmail(email);
-        if (known.isPresent()) {
-            directory.join(tenant, known.get().id(), role);
-        } else {
-            directory.invite(tenant, email, role, session.user().id());
-        }
+        // Always a pending invite, and the same answer whether or not Zer0 knows the email: nobody is added to a
+        // tenant without accepting, and the form tells nothing about who has an account.
+        directory.invite(tenant, email, role, session.user().id());
         log.info("Admin {} invited a person to {} as {}", session.user().id(), tenant, role);
         return back(tenant, "invited");
     }
@@ -388,10 +387,18 @@ public class AdminPagesController {
         }
         WebSessions.Session session = ((Allowed) gate).session();
         String domain = Roles.lower(form.get("google_domain"));
+        String current = directory.tenant(tenant).map(Directory.Tenant::googleDomain).orElse(null);
+        boolean changesDomain = domain != null && !domain.equals(current == null ? "" : current);
         boolean bad = false;
-        if (domain != null && !domain.isEmpty() && !domain.matches("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")) {
+        String refused = null;
+        if (changesDomain && !auth.operator(session)) {
+            // The auto-join domain decides who joins a tenant: only operators may set it, so no tenant admin can
+            // claim another organisation's people.
+            refused = "operators-only";
+        } else if (changesDomain && !domain.isEmpty()
+                && !domain.matches("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")) {
             bad = true;
-        } else {
+        } else if (changesDomain) {
             directory.setDomain(tenant, domain);
         }
         Map<String, String> defaults = new LinkedHashMap<>();
@@ -408,7 +415,7 @@ public class AdminPagesController {
         directory.setDefaultRoles(tenant, defaults);
         log.info("Admin {} changed auto-join settings of {}: domain={} defaults={}", session.user().id(), tenant,
                 domain, defaults);
-        return back(tenant, bad ? "bad-input" : "saved");
+        return back(tenant, refused != null ? refused : bad ? "bad-input" : "saved");
     }
 
     // ---- OIDC clients (operators) ----

@@ -12,7 +12,7 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * What a Google sign-in does to the directory: find or create the person (by Google sub, else by email for a row
  * made from an invite or Slack), accept their pending invites, auto-join tenants whose domain is their Google
- * hosted domain, and make ZER0_BOOTSTRAP_OWNERS owners of the default tenant.
+ * hosted domain, and make a ZER0_BOOTSTRAP_OWNERS email owner of the default tenant while it has never had one.
  */
 @Service
 public class SignInService {
@@ -64,7 +64,10 @@ public class SignInService {
             first = true;
         }
         directory.recordLogin(user.id(), google.sub(), email, google.name(), google.picture());
-        directory.acceptInvites(user.id(), email);
+        if (first) {
+            // At the first sign-in pending invites apply; later ones are accepted on My access.
+            directory.acceptInvites(user.id(), email);
+        }
         // Domain auto-join happens at the first sign-in only, so someone an admin removed stays removed.
         String hd = Roles.lower(google.hd());
         if (first && hd != null && !hd.isBlank() && Roles.lower(email).endsWith("@" + hd)) {
@@ -75,7 +78,8 @@ public class SignInService {
             }
         }
         String tenant = settings.tenant();
-        if (settings.bootstrapOwnerEmails().contains(Roles.lower(email)) && (first || !directory.hasOwner(tenant))) {
+        // Only while the default tenant has never had an owner: once claimed, owners manage owners.
+        if (settings.bootstrapOwnerEmails().contains(Roles.lower(email)) && !directory.hadOwner(tenant)) {
             directory.ensureTenant(tenant);
             if (!directory.join(tenant, user.id(), "owner")) {
                 directory.setTenantRole(tenant, user.id(), "owner");

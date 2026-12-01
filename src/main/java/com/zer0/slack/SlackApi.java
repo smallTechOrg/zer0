@@ -29,8 +29,18 @@ public class SlackApi {
     /** Who can read a channel: everyone in the workspace, or only its members (private channel, DM, group DM). */
     public enum Privacy { PUBLIC, PRIVATE }
 
-    /** A Slack user as Zer0 needs them. {@code email} is null when the app may not read emails. */
-    public record User(String id, String email, String name, boolean bot, boolean deleted) {}
+    /**
+     * A Slack user as Zer0 needs them. {@code email} is null when the app may not read emails. {@code teamId} is their
+     * home workspace; {@code guest} is true for guests (is_restricted, is_ultra_restricted) and Slack Connect users
+     * from another organisation (is_stranger).
+     */
+    public record User(String id, String email, String name, boolean bot, boolean deleted, String teamId,
+            boolean guest) {
+
+        public User(String id, String email, String name, boolean bot, boolean deleted) {
+            this(id, email, name, bot, deleted, null, false);
+        }
+    }
 
     /** A Slack call that did not succeed. {@code code} is Slack's error code or a short reason; never a secret. */
     public static class SlackException extends RuntimeException {
@@ -143,7 +153,8 @@ public class SlackApi {
         String name = firstText(string(profile, "display_name"), string(u, "real_name"), string(profile, "real_name"),
                 string(u, "name"), userId);
         return new User(userId, string(profile, "email"), name, bool(u, "is_bot") || "USLACKBOT".equals(userId),
-                bool(u, "deleted"));
+                bool(u, "deleted"), string(u, "team_id"),
+                bool(u, "is_restricted") || bool(u, "is_ultra_restricted") || bool(u, "is_stranger"));
     }
 
     public String botUserId() {

@@ -10,7 +10,6 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.LinkedHashSet;
 import java.util.Map;
-import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Function;
@@ -20,31 +19,49 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
- * Who is asking in Slack, as Zer0 sees it: the workspace's tenant, the Zer0 user linked to the Slack user (linked by
- * Slack profile email on first sight), and their role per agent. Decides which agents are offered to the model and
- * mints the X-Zer0-Identity token for each agent call.
+ * Who is asking in Slack, as Zer0 sees it: the workspace's tenant, the Zer0 user the Slack user has linked (only
+ * through the one-time link Zer0 sends, confirmed after a Google sign-in with the same email), and their role per
+ * agent. Decides which agents are offered to the model and mints the X-Zer0-Identity token for each agent call.
  *
- * <p>Rollout: until a tenant has its first owner (ZER0_BOOTSTRAP_OWNERS), the legacy per-agent Slack lists
- * (ZER0_AGENT_USERS_&lt;NAME&gt;, unset = everyone) still decide for that tenant, and an identity header is sent only
- * for an agent the person already has a role for. Once it has an owner, roles decide.
+ * <p>Every question checks the Slack profile (users.info): the user must belong to the event's workspace and must
+ * not be a guest or a Slack Connect user from another organisation, or they get nothing. A Slack email alone never
+ * makes anyone a Zer0 user: an unlinked user whose email is in the tenant's domain gets only the tenant's default
+ * member roles, under a pseudo subject {@code slack:<team>:<user>}.
+ *
+ * <p>Modes per tenant: LEGACY until it has ever had an owner (the per-agent Slack lists ZER0_AGENT_USERS_&lt;NAME&gt;
+ * decide; identity only where a role exists), ROLES while it has an owner, LOCKED when it had owners and has none
+ * left (no agents at all).
  */
 @Component
 public class AskerAccess {
 
     private static final Logger log = LoggerFactory.getLogger(AskerAccess.class);
-    static final Duration LOOKUP_AGAIN_AFTER = Duration.ofMinutes(10);
-    static final Duration HINT_EVERY = Duration.ofHours(12);
+    static final Duration HINT_EVERY = Duration.ofHours(1);
+    static final int LINK_CODE_MINUTES = 60;
+
+    public enum Mode { NONE, LEGACY, ROLES, LOCKED }
 
     /**
-     * The person asking. {@code tenant} is null for a workspace that belongs to no tenant; {@code user} is null when
-     * no Zer0 account could be linked; {@code roles} maps agent to role in that tenant.
+     * The person asking. {@code user}: the linked Zer0 user, or null. {@code slackEmail}: their Slack profile email
+     * when the profile checked out (else null). {@code unlinkedDomainMember}: not linked, but in the tenant's domain,
+     * so {@code roles} are the tenant's default roles. {@code verified}: the Slack profile passed the checks.
      */
-    public record Asker(String teamId, String slackUserId, String tenant, Directory.AppUser user,
-            Map<String, String> roles, boolean legacy) {
+    public record Asker(String teamId, String slackUserId, String tenant, Mode mode, Directory.AppUser user,
+            String slackEmail, String slackName, boolean unlinkedDomainMember, boolean verified,
+            Map<String, String> roles) {
 
-        /** True when this person should be told to sign in to Zer0 once. */
-        public boolean needsSignIn() {
-            return !legacy && tenant != null && (user == null || !user.signedIn());
+        /** Whether this person should be sent a link to connect their Slack user to their Zer0 account. */
+        public boolean needsLink() {
+            return mode == Mode.ROLES && verified && user == null && slackEmail != null;
+        }
+
+        /** True when roles decide (not the legacy lists): a call without identity must then not be made. */
+        public boolean enforced() {
+            return mode != Mode.LEGACY;
+        }
+
+        public boolean legacy() {
+            return mode == Mode.LEGACY;
         }
     }
 
@@ -54,7 +71,6 @@ public class AskerAccess {
     private final IdentityTokens tokens;
     private final Zer0Properties.Identity settings;
     private final Clock clock;
-    private final Map<String, Instant> lookedUp = new ConcurrentHashMap<>();
     private final Map<String, Instant> hinted = new ConcurrentHashMap<>();
 
     @Autowired
@@ -76,17 +92,35 @@ public class AskerAccess {
     public Asker resolve(String teamId, String slackUserId) {
         String tenant = tenantOf(teamId);
         if (tenant == null || slackUserId == null) {
-            return new Asker(teamId, slackUserId, tenant, null, Map.of(), false);
+            return new Asker(teamId, slackUserId, tenant, Mode.NONE, null, null, null, false, false, Map.of());
         }
-        boolean legacy = !directory.hasOwner(tenant);
-        Directory.AppUser user = null;
+        Mode mode = !directory.hadOwner(tenant) ? Mode.LEGACY : directory.hasOwner(tenant) ? Mode.ROLES : Mode.LOCKED;
+        SlackApi.User profile;
         try {
-            user = linkedUser(teamId == null ? "" : teamId, slackUserId, tenant).orElse(null);
+            profile = slack.user(slackUserId);
         } catch (RuntimeException e) {
-            log.warn("Slack user could not be linked: team={} user={} error={}", teamId, slackUserId, e.getMessage());
+            log.warn("Slack profile not available, no identity: team={} user={} error={}", teamId, slackUserId,
+                    e.getMessage());
+            profile = null;
         }
-        Map<String, String> roles = user == null ? Map.of() : directory.agentRoles(tenant, user.id());
-        return new Asker(teamId, slackUserId, tenant, user, roles, legacy);
+        String team = teamId != null ? teamId : profile == null ? null : profile.teamId();
+        boolean verified = profile != null && !profile.bot() && !profile.deleted() && !profile.guest()
+                && team != null && team.equals(profile.teamId());
+        if (!verified || mode == Mode.LOCKED) {
+            if (profile != null && !verified) {
+                log.info("Slack user {} gets no identity: guest, other workspace, bot or deleted", slackUserId);
+            }
+            return new Asker(team, slackUserId, tenant, mode, null, null, null, false, verified, Map.of());
+        }
+        String email = profile.email() == null || !profile.email().contains("@") ? null : profile.email().strip();
+        Directory.AppUser user = directory.linkedUser(team, slackUserId).flatMap(directory::user).orElse(null);
+        if (user != null) {
+            return new Asker(team, slackUserId, tenant, mode, user, email, profile.name(), false, true,
+                    directory.agentRoles(tenant, user.id()));
+        }
+        boolean domainMember = inDomain(tenant, email);
+        return new Asker(team, slackUserId, tenant, mode, null, email, profile.name(), domainMember, true,
+                domainMember ? directory.defaultRoles(tenant) : Map.of());
     }
 
     /** The workspace's tenant: its link, or the default tenant for the first workspace seen (or no team id). */
@@ -97,53 +131,6 @@ public class AskerAccess {
         return directory.claimWorkspace(teamId, settings.tenant()).orElse(null);
     }
 
-    /**
-     * The Zer0 user for this Slack user: the stored link, or one found by Slack profile email (users.info needs
-     * users:read.email). Someone whose email is in the tenant's auto-join domain or has a pending invite gets an
-     * account (not yet signed in) with the tenant's default roles. Lookups that find nobody are retried after 10 min.
-     */
-    private Optional<Directory.AppUser> linkedUser(String teamId, String slackUserId, String tenant) {
-        Optional<String> linked = directory.linkedUser(teamId, slackUserId);
-        if (linked.isPresent()) {
-            // Linked before: membership is whatever the admins made of it since (no re-joining by domain).
-            return directory.user(linked.get());
-        }
-        String key = teamId + "/" + slackUserId;
-        Instant last = lookedUp.get(key);
-        if (last != null && Duration.between(last, clock.instant()).compareTo(LOOKUP_AGAIN_AFTER) < 0) {
-            return Optional.empty();
-        }
-        lookedUp.put(key, clock.instant());
-        SlackApi.User profile = slack.user(slackUserId);
-        if (profile.bot() || profile.deleted() || profile.email() == null || !profile.email().contains("@")) {
-            return Optional.empty();
-        }
-        String email = profile.email().strip();
-        Optional<Directory.AppUser> user = directory.userByEmail(email);
-        if (user.isEmpty() && (inDomain(tenant, email) || directory.hasInvite(email))) {
-            user = Optional.of(directory.createUser(null, email, profile.name(), null));
-            log.info("Slack user {} has a new Zer0 account {} (not signed in yet)", slackUserId, user.get().id());
-        }
-        if (user.isEmpty()) {
-            return Optional.empty();
-        }
-        directory.acceptInvites(user.get().id(), email);
-        if (!user.get().signedIn()) {
-            // Not signed in with Google yet: the Slack email stands in for the first sign-in's domain auto-join.
-            joinByDomain(tenant, user.get(), email);
-        }
-        directory.link(teamId, slackUserId, user.get().id());
-        lookedUp.remove(key);
-        log.info("Slack user {} linked to Zer0 user {}", slackUserId, user.get().id());
-        return user;
-    }
-
-    private void joinByDomain(String tenant, Directory.AppUser user, String email) {
-        if (inDomain(tenant, email) && directory.join(tenant, user.id(), "member")) {
-            log.info("Zer0 user {} joined tenant {} by Slack email domain", user.id(), tenant);
-        }
-    }
-
     private boolean inDomain(String tenant, String email) {
         String domain = directory.tenant(tenant).map(Directory.Tenant::googleDomain).orElse(null);
         return domain != null && email != null && Roles.lower(email).endsWith("@" + domain);
@@ -152,12 +139,12 @@ public class AskerAccess {
     /** The configured agents this person may use: by role (at least viewer), or by the legacy lists. */
     public Set<String> agents(Asker asker) {
         Set<String> out = new LinkedHashSet<>();
-        if (asker.tenant() == null) {
+        if (asker.mode() == Mode.NONE || asker.mode() == Mode.LOCKED) {
             return out;
         }
         for (String name : agents.servers()) {
             boolean allowed = asker.legacy() ? agents.allowed(name, asker.slackUserId())
-                    : Roles.atLeast(asker.roles().get(name), "viewer");
+                    : asker.verified() && Roles.atLeast(asker.roles().get(name), "viewer");
             if (allowed) {
                 out.add(name);
             }
@@ -167,37 +154,47 @@ public class AskerAccess {
 
     /** The X-Zer0-Identity token for one call to {@code agent}, or null when the person has no role for it. */
     public String identity(Asker asker, String agent) {
-        if (asker == null || asker.user() == null || asker.tenant() == null) {
+        if (asker == null || asker.tenant() == null || !asker.verified()
+                || asker.mode() == Mode.NONE || asker.mode() == Mode.LOCKED) {
             return null;
         }
         String role = asker.roles().get(agent);
         if (role == null) {
             return null;
         }
-        return tokens.forAgentCall(agent, asker.user(), asker.tenant(), role, asker.slackUserId());
+        if (asker.user() != null) {
+            return tokens.forAgentCall(agent, asker.user(), asker.tenant(), role, asker.slackUserId());
+        }
+        if (asker.unlinkedDomainMember()) {
+            return tokens.forUnlinkedSlackUser(agent, asker.teamId(), asker.slackUserId(), asker.slackEmail(),
+                    asker.slackName(), asker.tenant(), role);
+        }
+        return null;
     }
 
     public Function<String, String> identities(Asker asker) {
         return agent -> identity(asker, agent);
     }
 
-    /** True at most once every 12 hours per person: whether to show the sign-in hint now. */
-    public boolean shouldHint(Asker asker) {
-        if (!asker.needsSignIn()) {
-            return false;
+    /**
+     * The hint with a fresh one-time link, at most once an hour per person, or null. The link is shown only to them
+     * (ephemeral) and works once, for 60 minutes, for a Google account with the same email as their Slack profile.
+     */
+    public String linkHint(Asker asker) {
+        if (!asker.needsLink()) {
+            return null;
         }
         String key = asker.teamId() + "/" + asker.slackUserId();
         Instant now = clock.instant();
         Instant last = hinted.get(key);
         if (last != null && Duration.between(last, now).compareTo(HINT_EVERY) < 0) {
-            return false;
+            return null;
         }
         hinted.put(key, now);
-        return true;
-    }
-
-    public String hint() {
-        return "To use the Zer0 agents your team gave you access to, sign in once at <" + settings.issuer()
-                + "/login|Zer0> with your Google account. That links your Slack account.";
+        String code = directory.issueSlackLinkCode(asker.teamId(), asker.slackUserId(), asker.slackEmail(),
+                LINK_CODE_MINUTES);
+        return "To use the Zer0 agents your team gave you access to, link your Slack account once: open <"
+                + settings.issuer() + "/link/slack?code=" + code + "|this link> (it works once, for an hour) and "
+                + "sign in with the Google account of " + asker.slackEmail() + ".";
     }
 }

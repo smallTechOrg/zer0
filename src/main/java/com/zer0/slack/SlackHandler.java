@@ -8,6 +8,7 @@ import com.zer0.agent.Zer0Agent;
 import com.zer0.config.Zer0Properties;
 import com.zer0.log.ConversationLog;
 import com.zer0.log.PendingCallLog;
+import com.zer0.identity.Roles;
 import com.zer0.mcp.AgentRegistry;
 import java.util.ArrayList;
 import java.util.List;
@@ -133,9 +134,10 @@ public class SlackHandler {
         }
         // Who is asking: their tenant, linked Zer0 account and roles decide which agents are offered.
         AskerAccess.Asker asker = access.resolve(q.teamId(), q.user());
-        if (access.shouldHint(asker)) {
+        String hint = access.linkHint(asker);
+        if (hint != null) {
             try {
-                slack.postEphemeral(q.channel(), q.replyThreadTs(), q.user(), access.hint());
+                slack.postEphemeral(q.channel(), q.replyThreadTs(), q.user(), hint);
             } catch (RuntimeException e) {
                 log.debug("Sign-in hint not shown: {}", e.getMessage());
             }
@@ -226,8 +228,13 @@ public class SlackHandler {
         args.addProperty("author_name", name == null ? q.user() : name);
         args.addProperty("correction", verdict.correction());
         String ack = "Thanks — I've sent that correction for review.";
+        String identity = access.identity(asker, interaction.server());
         try {
-            agents.callDirect(interaction.server(), "submit_correction", args, access.identity(asker, interaction.server()));
+            if (identity == null && asker.enforced()) {
+                // Roles decide here: nothing is sent to an agent without saying who is asking.
+                throw new IllegalStateException("no identity for " + interaction.server());
+            }
+            agents.callDirect(interaction.server(), "submit_correction", args, identity);
         } catch (RuntimeException e) {
             log.warn("Correction could not be forwarded to {}: {}", interaction.server(), e.getMessage());
             ack = "Sorry, I couldn't send that correction just now. Please try again in a moment.";
@@ -320,8 +327,13 @@ public class SlackHandler {
             args.addProperty("interaction_id", i.interactionId());
             args.addProperty("slack_user_id", user);
             args.addProperty("rating", rating);
+            String identity = access.identity(rater, i.server());
+            if (identity == null && rater.enforced()) {
+                log.info("Feedback not forwarded to {}: the rater has no identity for it", i.server());
+                return;
+            }
             try {
-                agents.callDirect(i.server(), "record_feedback", args, access.identity(rater, i.server()));
+                agents.callDirect(i.server(), "record_feedback", args, identity);
             } catch (RuntimeException e) {
                 log.warn("Feedback could not be forwarded to {}: {}", i.server(), e.getMessage());
             }
@@ -375,10 +387,17 @@ public class SlackHandler {
             return;
         }
         String message;
+        AskerAccess.Asker asker = access.resolve(team(payload), user);
+        String identity = access.identity(asker, call.server());
+        // The role is checked again now: access may have changed since the proposal. A change needs editor.
+        if (asker.enforced() && (identity == null || !Roles.atLeast(asker.roles().get(call.server()), "editor"))) {
+            String reason = "You need editor access to " + call.server() + " for this. Ask a Zer0 admin.";
+            pending.finish(id, false, null, reason);
+            ephemeral(channel, threadTs, user, "❌ Couldn't do it: " + ReplyRenderer.escape(reason));
+            return;
+        }
         try {
-            AskerAccess.Asker asker = access.resolve(team(payload), user);
-            McpResultView done = view(agents.callDirect(call.server(), call.tool(), call.arguments(),
-                    access.identity(asker, call.server())));
+            McpResultView done = view(agents.callDirect(call.server(), call.tool(), call.arguments(), identity));
             if (done.error() == null) {
                 pending.finish(id, true, done.url(), null);
                 message = "✅ Done: " + done.link();

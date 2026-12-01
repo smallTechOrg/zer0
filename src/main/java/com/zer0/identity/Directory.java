@@ -87,7 +87,16 @@ public class Directory {
         });
     }
 
-    /** True once the tenant has an owner; until then Zer0 keeps the legacy per-agent Slack lists for it. */
+    /**
+     * True once the tenant has ever had an owner (set for good by a trigger). Until then Zer0 keeps the legacy
+     * per-agent Slack lists for it and ZER0_BOOTSTRAP_OWNERS may claim it.
+     */
+    public boolean hadOwner(String tenant) {
+        return jdbc.sql("SELECT had_owner FROM tenant WHERE slug = ?").param(tenant).query(Boolean.class).optional()
+                .orElse(false);
+    }
+
+    /** True when the tenant has an owner now. */
     public boolean hasOwner(String tenant) {
         return jdbc.sql("SELECT count(*) FROM membership WHERE tenant = ? AND tenant_role = 'owner'").param(tenant)
                 .query(Long.class).single() > 0;
@@ -170,6 +179,40 @@ public class Directory {
         return true;
     }
 
+    /** The outcome of an admin's change to a membership. */
+    public enum Change { DONE, NOT_MEMBER, NOT_ALLOWED, OWNERS_ONLY, LAST_OWNER }
+
+    /**
+     * Changes a member's tenant role ({@code newRole}) or removes them ({@code newRole} null), on behalf of
+     * {@code actorId}. Runs with the tenant row locked, so concurrent changes are serialised and every check (the
+     * actor still manages the tenant, only owners touch owners, at least one owner remains) sees the latest state.
+     */
+    @Transactional
+    public Change changeMembership(String tenant, String actorId, String targetId, String newRole) {
+        jdbc.sql("SELECT slug FROM tenant WHERE slug = ? FOR UPDATE").param(tenant).query(String.class).optional();
+        String actor = tenantRole(tenant, actorId).orElse(null);
+        if (!Roles.manages(actor)) {
+            return Change.NOT_ALLOWED;
+        }
+        Optional<String> current = tenantRole(tenant, targetId);
+        if (current.isEmpty()) {
+            return Change.NOT_MEMBER;
+        }
+        boolean touchesOwner = "owner".equals(current.get()) || "owner".equals(newRole);
+        if (touchesOwner && !"owner".equals(actor)) {
+            return Change.OWNERS_ONLY;
+        }
+        if ("owner".equals(current.get()) && !"owner".equals(newRole) && ownerCount(tenant) <= 1) {
+            return Change.LAST_OWNER;
+        }
+        if (newRole == null) {
+            removeMember(tenant, targetId);
+        } else {
+            setTenantRole(tenant, targetId, newRole);
+        }
+        return Change.DONE;
+    }
+
     public void setTenantRole(String tenant, String userId, String tenantRole) {
         jdbc.sql("UPDATE membership SET tenant_role = ? WHERE tenant = ? AND user_id = ?").param(tenantRole)
                 .param(tenant).param(userId).update();
@@ -247,6 +290,23 @@ public class Directory {
         jdbc.sql("DELETE FROM invite WHERE tenant = ? AND email = ?").param(tenant).param(Roles.lower(email)).update();
     }
 
+    /** Pending invites for this email, as (tenant, tenant name, role). */
+    public List<Membership> invitesFor(String email) {
+        return jdbc.sql("""
+                SELECT i.tenant, t.name, i.tenant_role FROM invite i JOIN tenant t ON t.slug = i.tenant
+                WHERE i.email = ? ORDER BY i.tenant""").param(Roles.lower(email))
+                .query((rs, n) -> new Membership(rs.getString(1), rs.getString(2), rs.getString(3))).list();
+    }
+
+    /** The person accepts the invite of one tenant: membership with the invited role and the default roles. */
+    @Transactional
+    public boolean acceptInvite(String tenant, String userId, String email) {
+        Optional<String> role = jdbc.sql("DELETE FROM invite WHERE tenant = ? AND email = ? RETURNING tenant_role")
+                .param(tenant).param(Roles.lower(email)).query(String.class).optional();
+        role.ifPresent(r -> join(tenant, userId, r));
+        return role.isPresent();
+    }
+
     public boolean hasInvite(String email) {
         return jdbc.sql("SELECT count(*) FROM invite WHERE email = ?").param(Roles.lower(email)).query(Long.class)
                 .single() > 0;
@@ -301,9 +361,51 @@ public class Directory {
                 .param(slackUserId).query(String.class).optional();
     }
 
-    public void link(String teamId, String slackUserId, String userId) {
-        jdbc.sql("INSERT INTO slack_user_link (team_id, slack_user_id, user_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
-                .param(teamId).param(slackUserId).param(userId).update();
+    /** A one-time Slack link code (valid {@code minutes}), bound to the workspace, the Slack user and their email. */
+    public String issueSlackLinkCode(String teamId, String slackUserId, String slackEmail, int minutes) {
+        String code = Secrets.token(32);
+        jdbc.sql("DELETE FROM slack_link_code WHERE expires_at < now() - interval '1 day'").update();
+        jdbc.sql("""
+                INSERT INTO slack_link_code (code_hash, team_id, slack_user_id, slack_email, expires_at)
+                VALUES (?, ?, ?, ?, now() + make_interval(mins => ?))""")
+                .param(Secrets.sha256(code)).param(teamId).param(slackUserId).param(slackEmail.strip()).param(minutes)
+                .update();
+        return code;
+    }
+
+    /** A Slack link code as stored. */
+    public record SlackLinkCode(String teamId, String slackUserId, String slackEmail) {}
+
+    /** The code when it can still be used: unused and unexpired. */
+    public Optional<SlackLinkCode> slackLinkCode(String code) {
+        if (code == null || code.isEmpty() || code.length() > 200) {
+            return Optional.empty();
+        }
+        return jdbc.sql("""
+                SELECT team_id, slack_user_id, slack_email FROM slack_link_code
+                WHERE code_hash = ? AND used_at IS NULL AND expires_at > now()""").param(Secrets.sha256(code))
+                .query((rs, i) -> new SlackLinkCode(rs.getString(1), rs.getString(2), rs.getString(3))).optional();
+    }
+
+    /**
+     * Uses the code (once) and links its Slack user to {@code userId}, only when the code is valid and its Slack
+     * email equals {@code email} (the person's Google email). A code whose email does not match stays unused.
+     */
+    @Transactional
+    public Optional<SlackLinkCode> redeemSlackLinkCode(String code, String userId, String email) {
+        if (code == null || code.isEmpty() || code.length() > 200 || email == null) {
+            return Optional.empty();
+        }
+        Optional<SlackLinkCode> used = jdbc.sql("""
+                UPDATE slack_link_code SET used_at = now()
+                WHERE code_hash = ? AND used_at IS NULL AND expires_at > now() AND lower(slack_email) = ?
+                RETURNING team_id, slack_user_id, slack_email""").param(Secrets.sha256(code)).param(Roles.lower(email))
+                .query((rs, i) -> new SlackLinkCode(rs.getString(1), rs.getString(2), rs.getString(3))).optional();
+        used.ifPresent(c -> jdbc.sql("""
+                INSERT INTO slack_user_link (team_id, slack_user_id, user_id) VALUES (?, ?, ?)
+                ON CONFLICT (team_id, slack_user_id) DO UPDATE SET user_id = EXCLUDED.user_id, created_at = now()""")
+                .param(c.teamId()).param(c.slackUserId()).param(userId).update());
+        return used;
     }
 
     public List<SlackLink> links(String userId) {

@@ -52,7 +52,7 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
      * gives out; {@code signingKey} a PKCS#8 RSA private key in PEM (an ephemeral one is generated when empty).
      */
     public record Identity(String publicUrl, String defaultTenant, String bootstrapOwners, String signingKey,
-            String signingKeyId, String oidcClients, Google google) {
+            String signingKeyId, String oidcClients, Google google, String operators) {
 
         /** The issuer: the public URL without a trailing slash. */
         public String issuer() {
@@ -69,9 +69,18 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
 
         /** ZER0_BOOTSTRAP_OWNERS as lower-case emails. */
         public java.util.Set<String> bootstrapOwnerEmails() {
+            return emails(bootstrapOwners);
+        }
+
+        /** ZER0_OPERATORS as lower-case emails: they run Zer0 (auto-join domains, OIDC clients). */
+        public java.util.Set<String> operatorEmails() {
+            return emails(operators);
+        }
+
+        private static java.util.Set<String> emails(String list) {
             java.util.Set<String> out = new java.util.LinkedHashSet<>();
-            if (bootstrapOwners != null) {
-                for (String e : bootstrapOwners.split(",")) {
+            if (list != null) {
+                for (String e : list.split(",")) {
                     if (!e.isBlank()) {
                         out.add(e.strip().toLowerCase(java.util.Locale.ROOT));
                     }
@@ -95,7 +104,7 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
     }
 
     public Identity identity() {
-        return identity != null ? identity : new Identity(null, null, null, null, null, null, null);
+        return identity != null ? identity : new Identity(null, null, null, null, null, null, null, null);
     }
 
     /** True when ZER0_ADMIN_TOKEN is set; without it the /admin endpoints answer 401 to everyone. */

@@ -17,11 +17,13 @@ public class WebAuth {
     private final WebSessions sessions;
     private final Directory directory;
     private final String defaultTenant;
+    private final Zer0Properties.Identity settings;
 
     public WebAuth(WebSessions sessions, Directory directory, Zer0Properties props) {
         this.sessions = sessions;
         this.directory = directory;
-        this.defaultTenant = props.identity().tenant();
+        this.settings = props.identity();
+        this.defaultTenant = settings.tenant();
     }
 
     public Optional<WebSessions.Session> session(HttpServletRequest request) {
@@ -40,9 +42,17 @@ public class WebAuth {
         return directory.tenantRole(tenant, session.user().id()).map("owner"::equals).orElse(false);
     }
 
-    /** Owners of the default tenant run Zer0 itself: they manage the OIDC clients. */
+    /**
+     * Operators run Zer0 itself (auto-join domains, OIDC clients): a Google-signed-in email on ZER0_OPERATORS, or on
+     * ZER0_BOOTSTRAP_OWNERS while it owns the default tenant.
+     */
     public boolean operator(WebSessions.Session session) {
-        return ownsTenant(session, defaultTenant);
+        if (!session.user().signedIn()) {
+            return false;
+        }
+        String email = Roles.lower(session.user().email());
+        return settings.operatorEmails().contains(email)
+                || (settings.bootstrapOwnerEmails().contains(email) && ownsTenant(session, defaultTenant));
     }
 
     public boolean managesAny(WebSessions.Session session) {

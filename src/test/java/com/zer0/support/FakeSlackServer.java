@@ -24,6 +24,9 @@ public final class FakeSlackServer implements AutoCloseable {
     public final Map<String, List<String>> members = new ConcurrentHashMap<>();
     public final Map<String, String> emails = new ConcurrentHashMap<>();
     public final Map<String, Boolean> bots = new ConcurrentHashMap<>();
+    /** A user's home workspace (default T1) and guest / Slack Connect flags, as users.info reports them. */
+    public final Map<String, String> teams = new ConcurrentHashMap<>();
+    public final Map<String, String> flags = new ConcurrentHashMap<>();
     private final AtomicInteger ts = new AtomicInteger(1000);
 
     public FakeSlackServer() throws IOException {
@@ -64,7 +67,9 @@ public final class FakeSlackServer implements AutoCloseable {
             case "users.info" -> {
                 String u = body.get("user").getAsString();
                 String email = emails.get(u);
-                yield "{\"ok\":true,\"user\":{\"id\":\"" + u + "\",\"name\":\"" + u.toLowerCase() + "\",\"is_bot\":"
+                yield "{\"ok\":true,\"user\":{\"id\":\"" + u + "\",\"team_id\":\"" + teams.getOrDefault(u, "T1")
+                        + "\"," + (flags.containsKey(u) ? "\"" + flags.get(u) + "\":true," : "")
+                        + "\"name\":\"" + u.toLowerCase() + "\",\"is_bot\":"
                         + bots.getOrDefault(u, u.equals(BOT)) + ",\"profile\":{"
                         + (email == null ? "" : "\"email\":\"" + email + "\"") + "}}}";
             }

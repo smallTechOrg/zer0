@@ -29,9 +29,10 @@ zer0:
   mcp:
     servers: ""
   identity:
-    public-url: http://zer0.test
+    public-url: http://localhost:8090
     default-tenant: smalltech
     bootstrap-owners: ""
+    operators: ""
     signing-key: ""
     signing-key-id: ""
     oidc-clients: ""
