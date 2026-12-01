@@ -78,7 +78,7 @@ set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # re
 
 ## Deploy (Cloud Run, via GitHub Actions)
 
-Same pattern as tools0: Cloud Run service `zer0` in `ai-agent-boilerplate0`, scale to zero, database `zer0` on the
+Same pattern as tools0: Cloud Run service `zer0` in `ai-agent-boilerplate0`, one instance always on (it is every agent's sign-in), database `zer0` on the
 shared Cloud SQL instance `ai-agent-db` (created by the app on first boot as role `zer0_app`), configuration in the
 GitHub environment `production`:
 
