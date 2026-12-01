@@ -105,7 +105,7 @@ GitHub environment `production`:
 | `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 and cloud0 use their domains, `https://sales0.smalltech.in/mcp` and `https://cloud0.smalltech.in/mcp`; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
-`https://zer0-870371939888.us-central1.run.app`; `zer0.smalltech.in` moves to this service at the website cutover
+`https://zer0.smalltech.in` (Cloud Run domain mapping; the Cloud Run URL `https://zer0-870371939888.us-central1.run.app` also works)
 (above).
 Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`). The workflow
 checks out the `web/` submodule; `deploy/deploy.sh --apply` runs `git submodule update --init --recursive` itself
@@ -123,7 +123,7 @@ and refuses to deploy without `web/code`.
   implementation: `spec/identity.md`.
 
 **First rollout:** create a Google OAuth client (Web application) with the authorized redirect URI
-`https://zer0-870371939888.us-central1.run.app/auth/google/callback`, set `ZER0_GOOGLE_CLIENT_ID`,
+`https://zer0.smalltech.in/auth/google/callback`, set `ZER0_GOOGLE_CLIENT_ID`,
 `ZER0_GOOGLE_CLIENT_SECRET`, `ZER0_SIGNING_KEY` and `ZER0_BOOTSTRAP_OWNERS`, deploy, sign in at `/login`, then
 grant agent roles on `/admin`. Until that first owner signs in, Slack access works as before
 (`ZER0_AGENT_USERS_<NAME>`); from then on, roles decide. Each person links their Slack user once through the
@@ -139,7 +139,7 @@ default tenant also works. Otherwise they answer 401. Answers contain people's q
 keep the token secret.
 
 ```bash
-B=https://zer0-870371939888.us-central1.run.app; H="Authorization: Bearer $ZER0_ADMIN_TOKEN"
+B=https://zer0.smalltech.in; H="Authorization: Bearer $ZER0_ADMIN_TOKEN"
 curl -s -H "$H" "$B/admin/turns?limit=20&rating=down&since=2026-12-01"   # newest first; limit 1-200, default 50
 curl -s -H "$H" "$B/admin/feedback/summary"                              # 👍/👎 in the last 7 and 30 days, per agent
 ```
