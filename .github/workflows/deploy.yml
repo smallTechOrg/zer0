@@ -26,6 +26,7 @@ concurrency:
 permissions:
   contents: read
   id-token: write
+  checks: read     # CI gate: read the commit's check runs
 
 env:
   WORKLOAD_IDENTITY_PROVIDER: projects/870371939888/locations/global/workloadIdentityPools/github/providers/zer0-github
@@ -62,6 +63,29 @@ jobs:
       ZER0_OPERATORS: ${{ vars.ZER0_OPERATORS }}
       ZER0_OIDC_CLIENTS: ${{ vars.ZER0_OIDC_CLIENTS }}
     steps:
+      # Refuse a commit whose CI (ci.yml jobs "test" and "site") did not succeed. Uses the latest run of each job
+      # on exactly this commit, so a re-run that passed counts and a commit CI never ran on is refused.
+      - name: Require green CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+            --jq '.check_runs[] | select(.app.slug == "github-actions") | "\(.id) \(.name) \(.status) \(.conclusion)"')
+          ok=1
+          for job in test site; do
+            latest=$(echo "$runs" | awk -v j="$job" '$2 == j' | sort -n | tail -1)
+            if [ -z "$latest" ]; then
+              echo "::error::CI job '$job' has not run on $SHA"; ok=0
+            elif [ "$(echo "$latest" | awk '{print $3 "/" $4}')" != "completed/success" ]; then
+              echo "::error::CI job '$job' on $SHA is not green: $latest"; ok=0
+            else
+              echo "CI job '$job' on $SHA: success"
+            fi
+          done
+          [ "$ok" = 1 ] || { echo "Not deploying: wait for CI to pass (or fix it) on this commit."; exit 1; }
+
       # web/ is the website (submodule smallTechOrg/zer0-frontend-web, public: no token needed); the image builds it.
       - uses: actions/checkout@v4
         with:
