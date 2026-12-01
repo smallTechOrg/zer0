@@ -1,0 +1,79 @@
+name: CI
+
+# Pull request checks. The job names "test" and "site" are required status checks, and deploy.yml refuses to deploy
+# a commit on which they did not both succeed: rename them in all three places (here, branch protection, deploy.yml).
+#   test: ./mvnw test against a real PostgreSQL (zer0_test). The live checks (src/test/java/com/zer0/live/*Check)
+#         call a real model; Surefire does not pick up *Check classes and they also need ZER0_LIVE=1, so they never run here.
+#   site: builds the website (web/ submodule, smallTechOrg/zer0-frontend-web) the way the Dockerfile does.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: zer0_test
+          POSTGRES_USER: zer0
+          POSTGRES_PASSWORD: zer0
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U zer0 -d zer0_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      ZER0_TEST_DATABASE_URL: jdbc:postgresql://localhost:5432/zer0_test
+      ZER0_DATABASE_USER: zer0
+      ZER0_DATABASE_PASSWORD: zer0
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Test
+        run: ./mvnw -B test
+
+  site:
+    name: site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_API_URL: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.16.0
+          cache: npm
+          cache-dependency-path: web/code/package-lock.json
+
+      - name: Build website
+        working-directory: web/code
+        run: |
+          npm ci --no-audit --no-fund
+          npx next build
+          test -f out/index.html
