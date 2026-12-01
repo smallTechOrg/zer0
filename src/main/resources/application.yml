@@ -46,6 +46,8 @@ zer0:
     max-steps: ${ZER0_AGENT_MAX_STEPS:8}
   # Hard monthly spend cap in USD (Zer0's own model calls). 0 disables the cap.
   monthly-budget-usd: ${ZER0_MONTHLY_BUDGET_USD:50}
+  # Bearer token for the read-only /admin endpoints (recent turns, ratings). Empty: they are disabled (401).
+  admin-token: ${ZER0_ADMIN_TOKEN:}
   slack:
     bot-token: ${ZER0_SLACK_BOT_TOKEN:}
     signing-secret: ${ZER0_SLACK_SIGNING_SECRET:}

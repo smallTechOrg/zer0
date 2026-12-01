@@ -7,7 +7,7 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /** Every Zer0 setting, bound from {@code zer0.*} (environment variables ZER0_*). */
 @ConfigurationProperties(prefix = "zer0")
-public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp) {
+public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken) {
 
     public record Model(String anthropicApiKey, String anthropicModel, String baseUrl, String model, String apiKey,
             BigDecimal inputPricePerMtok, BigDecimal outputPricePerMtok, int maxSteps) {
@@ -45,6 +45,11 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
     }
 
     public record Mcp(String servers) {}
+
+    /** True when ZER0_ADMIN_TOKEN is set; without it the /admin endpoints answer 401 to everyone. */
+    public boolean adminEnabled() {
+        return hasText(adminToken);
+    }
 
     public boolean capped() {
         return monthlyBudgetUsd != null && monthlyBudgetUsd.signum() > 0;

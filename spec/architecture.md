@@ -17,8 +17,8 @@ src/main/java/com/zer0/
                 /slack/interactions, hold-open), AudienceBuilder, ReplyRenderer, SlackHandler
   mcp/          McpClient (Streamable HTTP, JSON responses), AgentRegistry (configured MCP servers)
   agent/        LlmClient + Anthropic/OpenAI-compatible clients, Zer0Agent (tool loop), SystemPrompt
-  log/          ConversationLog (threads and turns in Postgres), Budget
-  web/          HealthController
+  log/          ConversationLog (threads, turns and ratings in Postgres; the queries behind /admin), Budget
+  web/          HealthController, AdminController (/admin/turns, /admin/feedback/summary)
 src/main/resources/db/migration/   Flyway V1..
 ```
 
@@ -34,6 +34,20 @@ src/main/resources/db/migration/   Flyway V1..
    itself (`audience`, `conversation`, `asker_slack_id`). It calls tools until the model writes its reply (max
    `ZER0_AGENT_MAX_STEPS`).
 5. The status message is replaced by the reply, sources and feedback buttons; the turn is logged.
+
+## Admin endpoints (read-only)
+
+The database is on a private network, so the owner reads recent turns and ratings over HTTP. Both need
+`Authorization: Bearer <ZER0_ADMIN_TOKEN>`, compared in constant time; when the setting is unset or empty they are
+disabled and answer 401 to everyone. Nothing is written, and the token is never logged.
+
+- `GET /admin/turns?limit=50&rating=up|down|none&since=<ISO date or date-time>`: newest first (limit 1..200). Each
+  turn: `id`, `time`, `askerSlackId`, `channelKind` (`dm` / `private` / `public` / `unknown`), `question`, `reply`
+  (cut at 4000 characters, then `replyTruncated`), `outcome`, `tools` (`agent`, `name`, `error`, `durationMs`, from
+  `turn.tool_calls`), `inputTokens`, `outputTokens`, `costUsd`, `agentCostUsd`, `durationMs`, `error`, `ratings`
+  (`userId`, `rating`, `time`).
+- `GET /admin/feedback/summary`: `last7Days` and `last30Days` (by the time of the rating), each with `up`, `down`
+  and `byAgent` (every agent called in the rated turn; `(no agent)` when none was).
 
 ## Conventions
 

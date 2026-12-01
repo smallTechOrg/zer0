@@ -22,6 +22,10 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
   apology in Slack, logged with the error.
 - **Cost:** tokens × configured prices per turn; tools0's own cost is reported by tools0 and logged alongside.
 
+- **Tuning:** every turn's question, reply, tool calls and 👍/👎 are in Postgres; the owner reads them with
+  `GET /admin/turns` and `GET /admin/feedback/summary` (bearer `ZER0_ADMIN_TOKEN`, see architecture.md) to find the
+  answers that were rated down and which agent was behind them.
+
 ## Actions need confirmation (phase 2)
 
 - A tool is read-only only when the server announces `annotations.readOnlyHint: true`; anything else (including no

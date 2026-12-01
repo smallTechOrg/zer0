@@ -20,6 +20,7 @@ zer0:
     output-price-per-mtok: 10.00
     max-steps: 8
   monthly-budget-usd: 50
+  admin-token: ""
   slack:
     bot-token: ""
     signing-secret: ""

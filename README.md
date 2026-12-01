@@ -49,6 +49,7 @@ GitHub environment `production`:
 | `ZER0_MCP_TOKEN_TOOLS0` | secret | created on hosted tools0's Admin → Agents page |
 | `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0` | secret, optional | the value set as `<AGENT>_MCP_TOKEN` on that agent's Cloud Run service; an agent is added to Zer0 only when its token is set |
 | `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | comma-separated Slack user ids who may use that agent; unset = everyone who can message Zer0. An agent a person may not use is not offered to the model for their question |
+| `ZER0_ADMIN_TOKEN` | secret, optional | bearer token for the read-only `/admin` endpoints (below), e.g. `openssl rand -hex 32`; unset = they are disabled (401) |
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
 | `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 is `https://sales0.smalltech.in/mcp`, since it only accepts its own host; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
 
@@ -56,6 +57,21 @@ One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, the
 `https://zer0-870371939888.us-central1.run.app` (`zer0.smalltech.in` is the zer0 website on GitHub Pages; pick
 another name and run `DOMAIN=<name> deploy/deploy.sh --apply --step domain` if a custom domain is wanted).
 Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`).
+
+## Recent turns and ratings
+
+The database is on a private network, so the owner reads the log over HTTP. Both endpoints are read-only JSON and
+need `Authorization: Bearer $ZER0_ADMIN_TOKEN`; without that setting they always answer 401. Answers contain
+people's questions and Zer0's replies, so keep the token secret.
+
+```bash
+B=https://zer0-870371939888.us-central1.run.app; H="Authorization: Bearer $ZER0_ADMIN_TOKEN"
+curl -s -H "$H" "$B/admin/turns?limit=20&rating=down&since=2026-12-01"   # newest first; limit 1-200, default 50
+curl -s -H "$H" "$B/admin/feedback/summary"                              # 👍/👎 in the last 7 and 30 days, per agent
+```
+
+`rating` is `up`, `down` or `none` (no rating yet); `since` is a date or a date-time with offset. A reply over
+4000 characters is cut, with `replyTruncated: true`.
 
 **Slack cutover:** the Slack app formerly called tools0 is now Zer0. Paste `slack/manifest.yml` into its App
 Manifest (request URLs point at Zer0) and reinstall. tools0 then stops receiving Slack events and serves Zer0 over
