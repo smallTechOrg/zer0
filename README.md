@@ -17,6 +17,11 @@ history, Linear, Trello). See `spec/` for the design and the roadmap.
 4. The reply replaces "Thinking…", with tools0's sources and 👍/👎 buttons (forwarded to tools0 as feedback).
    Every question, reply, tool call and cost is logged in Postgres.
 
+Zer0 is also the **identity hub** (`spec/identity.md`): one Google sign-in for Zer0 and every agent. It keeps
+tenants (smallTech is the first), members and per-agent roles (viewer / editor / admin), signs the agents' users in
+over OpenID Connect, and sends a signed `X-Zer0-Identity` token with every agent call. The model is offered only
+the agents the asker has a role for.
+
 ## Run locally
 
 Requirements: Java 25, PostgreSQL (`createdb zer0 && createdb zer0_test`), a running tools0.
@@ -48,8 +53,17 @@ GitHub environment `production`:
 | `ZER0_ANTHROPIC_API_KEY` | secret | or `ZER0_LLM_BASE_URL` + `ZER0_LLM_MODEL` (variables) + `ZER0_LLM_API_KEY` (secret) |
 | `ZER0_MCP_TOKEN_TOOLS0` | secret | created on hosted tools0's Admin → Agents page |
 | `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0` | secret, optional | the value set as `<AGENT>_MCP_TOKEN` on that agent's Cloud Run service; an agent is added to Zer0 only when its token is set |
-| `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | comma-separated Slack user ids who may use that agent; unset = everyone who can message Zer0. An agent a person may not use is not offered to the model for their question |
-| `ZER0_ADMIN_TOKEN` | secret, optional | bearer token for the read-only `/admin` endpoints (below), e.g. `openssl rand -hex 32`; unset = they are disabled (401) |
+| `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | **bootstrap fallback**: used only while the Slack workspace's tenant has no owner yet; comma-separated Slack user ids who may use that agent, unset = everyone. Once the tenant has an owner, agent roles decide |
+| `ZER0_ADMIN_TOKEN` | secret, optional | bearer token for scripts on the read-only `/admin/turns` and `/admin/feedback/summary` (below), e.g. `openssl rand -hex 32`; unset = only an admin sign-in opens them |
+| `ZER0_PUBLIC_URL` | variable, optional | Zer0's public base URL: token issuer, links, Google redirect `<url>/auth/google/callback`. Default (deploy) the Cloud Run URL |
+| `ZER0_GOOGLE_CLIENT_ID` | variable, optional | Google OAuth client (Web application) for signing in to Zer0. Setting it turns the identity hub on and makes the next two required |
+| `ZER0_GOOGLE_CLIENT_SECRET` | secret | that client's secret |
+| `ZER0_SIGNING_KEY` | secret | PKCS#8 RSA private key (PEM, ≥ 2048 bits) that signs every token: `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`. Unset = an ephemeral key per start (development only, logged loudly) |
+| `ZER0_SIGNING_KEY_ID` | variable, optional | the key's `kid`; default its JWK thumbprint. Change it with the key |
+| `ZER0_DEFAULT_TENANT` | variable, optional | default `smalltech`: the tenant the first Slack workspace seen and the bootstrap owners belong to |
+| `ZER0_BOOTSTRAP_OWNERS` | variable, optional | comma-separated Google emails that become owners of the default tenant at their first sign-in |
+| `ZER0_OIDC_CLIENTS` | variable, optional | the agents as OIDC clients: `sales0=https://sales0.smalltech.in/auth/zer0/callback;tools0=...` (exact redirect URIs, several separated by spaces) |
+| `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`) | secret, optional | that client's secret (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
 | `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 and cloud0 use their domains, `https://sales0.smalltech.in/mcp` and `https://cloud0.smalltech.in/mcp`; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
 
@@ -58,11 +72,29 @@ One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, the
 another name and run `DOMAIN=<name> deploy/deploy.sh --apply --step domain` if a custom domain is wanted).
 Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`).
 
+## Sign-in, tenants and roles
+
+- `/login` signs in to Zer0 with Google; `/me` shows your organisations, roles and linked Slack accounts;
+  `/logout` signs out of Zer0 (each agent keeps its own session).
+- `/admin` (tenant owners and admins): members, invites, organisation roles, the person × agent role grid, the
+  Google domain for auto-join and the default agent roles. Owners of the default tenant also manage the agents'
+  OIDC clients there (redirect URIs, rotate secret, shown once).
+- Agents sign people in through `/.well-known/openid-configuration` (authorization code + PKCE). Contract and
+  implementation: `spec/identity.md`.
+
+**First rollout:** create a Google OAuth client (Web application) with the authorized redirect URI
+`https://zer0-870371939888.us-central1.run.app/auth/google/callback`, set `ZER0_GOOGLE_CLIENT_ID`,
+`ZER0_GOOGLE_CLIENT_SECRET`, `ZER0_SIGNING_KEY` and `ZER0_BOOTSTRAP_OWNERS`, deploy, sign in at `/login`, then
+grant agent roles on `/admin`. Until that first owner signs in, Slack access works as before
+(`ZER0_AGENT_USERS_<NAME>`); from then on, roles decide. Slack users are linked by profile email, which needs the
+bot scope `users:read.email` (in `slack/manifest.yml`).
+
 ## Recent turns and ratings
 
-The database is on a private network, so the owner reads the log over HTTP. Both endpoints are read-only JSON and
-need `Authorization: Bearer $ZER0_ADMIN_TOKEN`; without that setting they always answer 401. Answers contain
-people's questions and Zer0's replies, so keep the token secret.
+The database is on a private network, so the owner reads the log over HTTP. Both endpoints are read-only JSON:
+scripts send `Authorization: Bearer $ZER0_ADMIN_TOKEN`; in a browser, a Zer0 sign-in as owner or admin of the
+default tenant also works. Otherwise they answer 401. Answers contain people's questions and Zer0's replies, so
+keep the token secret.
 
 ```bash
 B=https://zer0-870371939888.us-central1.run.app; H="Authorization: Bearer $ZER0_ADMIN_TOKEN"

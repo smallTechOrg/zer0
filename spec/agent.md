@@ -9,11 +9,17 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
   minutes; exposed to the model as `<server>__<tool>`. Arguments that carry access (`audience`, `conversation`,
   `asker_slack_id`) are removed from the schema the model sees and filled in by code. Tools meant for code
   (`record_feedback`, `submit_correction`) are not offered to the model.
-- **Who may use an agent:** `ZER0_AGENT_USERS_<NAME>` lists the Slack user ids allowed to use that agent; unset means
-  everyone. The check is in code (`AgentRegistry.modelTools(askerSlackId)`): a tool of an agent the asker may not use is
-  not in the list given to the model, so it cannot be called, and the system prompt names only the allowed agents.
-  tools0 additionally filters by the conversation's audience; the other agents (sales0, cloud0, router0, chatbot0) have
-  only this per-user list.
+- **Who may use an agent:** decided by roles (spec/identity.md). The asker's Slack workspace gives the tenant, their
+  Slack profile email the Zer0 user, and `agent_role` their role per agent. An agent is offered only with at least
+  `viewer`; the check is in code (`AskerAccess.agents` → `AgentRegistry.modelToolsOf`): a tool of an agent the
+  asker may not use is not in the list given to the model, so it cannot be called, and the system prompt names only
+  the allowed agents. Someone without a linked account gets no agents, except the tenant's default roles when their
+  email is in the tenant's domain, and a private hint to sign in once. While a tenant has no owner yet, the legacy
+  lists `ZER0_AGENT_USERS_<NAME>` (unset = everyone) decide instead (bootstrap fallback). tools0 additionally filters
+  by the conversation's audience.
+- **Identity on every call:** each `tools/call` carries `X-Zer0-Identity`, a JWT minted for that call and that agent
+  (aud = agent, the asker's roles for it, tenant, sub, email, name, slack_user_id; 300 s), next to the agent's
+  bearer token. The agents verify it and enforce roles per tool (viewer for reads, editor for changes).
 - **Grounding:** the system prompt tells the model to answer company questions only from tool results, to keep
   tools0's wording of facts, to say when tools0 found nothing, and never to invent links. Sources shown to people
   come from tools0's citations, not from the model.

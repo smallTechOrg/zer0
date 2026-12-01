@@ -21,6 +21,11 @@ smallTech's team, in their Slack workspace: @mention Zer0 in a channel or DM it.
 - Every question, reply, tool call and cost is logged in Zer0's Postgres database (team prompts are logged).
 - A monthly cost cap stops new answers when reached.
 
+## Identity hub
+
+Zer0 is also where people sign in: one Google sign-in for Zer0 and every agent, tenants (smallTech first) with
+members and per-agent roles, and a signed identity on every agent call (spec/identity.md).
+
 ## Not in Phase 1
 
 Linear and Trello actions (Phase 2: move drafting from tools0 to Zer0, with confirm buttons), other agents
