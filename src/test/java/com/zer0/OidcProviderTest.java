@@ -167,7 +167,7 @@ class OidcProviderTest {
         assertThat(c.getStringClaim("nonce")).isEqualTo("n-0S6");
         assertThat(c.getStringClaim("tenant")).isEqualTo("smalltech");
         assertThat(c.getStringListClaim("roles")).containsExactly("editor");
-        assertThat(c.getStringClaim("typ")).isEqualTo("zer0-identity");
+        assertThat(c.getClaim("typ")).isNull(); // only X-Zer0-Identity tokens carry typ
         long life = (c.getExpirationTime().getTime() - c.getIssueTime().getTime()) / 1000;
         assertThat(life).isPositive().isLessThanOrEqualTo(300);
 

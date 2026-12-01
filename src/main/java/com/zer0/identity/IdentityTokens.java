@@ -13,8 +13,9 @@ import org.springframework.stereotype.Component;
 
 /**
  * The tokens of the identity contract, signed RS256 with {@link SigningKeys}: the X-Zer0-Identity JWT sent with
- * every agent tool call (section A) and the ID token of the agents' web sign-in (section B). Both carry
- * {@code typ: "zer0-identity"} and live 300 s, so one verifier on the agent side accepts both.
+ * every agent tool call (section A) and the ID token of the agents' web sign-in (section B). Both live 300 s. Only
+ * the section A token carries {@code typ: "zer0-identity"}: agents use it to keep one kind from being accepted as
+ * the other, so an ID token must not carry it.
  */
 @Component
 public class IdentityTokens {
@@ -66,6 +67,7 @@ public class IdentityTokens {
     /** Section B: the ID token for an agent's web sign-in. */
     public String idToken(String clientId, AppUser user, String tenant, String role, String nonce) {
         JWTClaimsSet.Builder b = base(clientId, user.id(), user.email(), user.name(), tenant, role)
+                .claim("typ", null) // an ID token is not an identity token (contract section B)
                 .claim("email_verified", user.signedIn());
         if (user.picture() != null) {
             b.claim("picture", user.picture());
