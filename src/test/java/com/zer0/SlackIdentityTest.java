@@ -299,6 +299,22 @@ class SlackIdentityTest {
     }
 
     @Test
+    void aLinkedPersonAnAdminRemovedGetsNoAgentsAndIsNotJoinedAgain() throws Exception {
+        roleMode();
+        String u = slackUser();
+        slack.emails.put(u, "gone@smalltech.in");
+        ask("T1", u, "first");
+        assertThat(tools0.calls).hasSize(1);
+        jdbc.sql("DELETE FROM membership WHERE user_id = (SELECT id FROM app_user WHERE email = 'gone@smalltech.in')")
+                .update();
+        ask("T1", u, "second");
+        assertThat(AskEveryAgent.offered.get(1)).isEmpty();
+        assertThat(tools0.calls).hasSize(1);
+        assertThat(jdbc.sql("SELECT count(*) FROM membership m JOIN app_user u ON u.id = m.user_id "
+                + "WHERE u.email = 'gone@smalltech.in'").query(Long.class).single()).isZero();
+    }
+
+    @Test
     void untilTheTenantHasAnOwnerTheLegacyListsDecideAndNoHintIsShown() throws Exception {
         String u = slackUser();
         ask(null, u, "question");

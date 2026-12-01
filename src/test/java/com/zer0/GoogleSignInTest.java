@@ -162,6 +162,16 @@ class GoogleSignInTest {
     }
 
     @Test
+    void someoneAnAdminRemovedIsNotJoinedAgainAtTheNextSignIn() throws Exception {
+        FakeGoogle.Person raj = new FakeGoogle.Person("g-12", "raj2@smalltech.in", true, "Raj", "smalltech.in");
+        signIn(raj, null);
+        String id = userId("raj2@smalltech.in");
+        jdbc.sql("DELETE FROM membership WHERE user_id = ?").param(id).update();
+        signIn(raj, null);
+        assertThat(memberships(id)).isEmpty();
+    }
+
+    @Test
     void anEmailOfTheDomainWithoutTheHostedDomainClaimDoesNotJoin() throws Exception {
         // A consumer Google account using a smalltech.in address has no hd claim: it does not auto-join.
         signIn(new FakeGoogle.Person("g-3", "fake@smalltech.in", true, "Fake", null), null);

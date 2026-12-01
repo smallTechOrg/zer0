@@ -65,8 +65,9 @@ public class SignInService {
         }
         directory.recordLogin(user.id(), google.sub(), email, google.name(), google.picture());
         directory.acceptInvites(user.id(), email);
+        // Domain auto-join happens at the first sign-in only, so someone an admin removed stays removed.
         String hd = Roles.lower(google.hd());
-        if (hd != null && !hd.isBlank() && Roles.lower(email).endsWith("@" + hd)) {
+        if (first && hd != null && !hd.isBlank() && Roles.lower(email).endsWith("@" + hd)) {
             for (Directory.Tenant t : directory.tenantsByDomain(hd)) {
                 if (directory.join(t.slug(), user.id(), "member")) {
                     log.info("Sign-in: user {} joined tenant {} by domain", user.id(), t.slug());

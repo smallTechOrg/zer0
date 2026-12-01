@@ -105,9 +105,8 @@ public class AskerAccess {
     private Optional<Directory.AppUser> linkedUser(String teamId, String slackUserId, String tenant) {
         Optional<String> linked = directory.linkedUser(teamId, slackUserId);
         if (linked.isPresent()) {
-            Optional<Directory.AppUser> user = directory.user(linked.get());
-            user.ifPresent(u -> joinByDomain(tenant, u, u.email()));
-            return user;
+            // Linked before: membership is whatever the admins made of it since (no re-joining by domain).
+            return directory.user(linked.get());
         }
         String key = teamId + "/" + slackUserId;
         Instant last = lookedUp.get(key);
@@ -129,7 +128,10 @@ public class AskerAccess {
             return Optional.empty();
         }
         directory.acceptInvites(user.get().id(), email);
-        joinByDomain(tenant, user.get(), email);
+        if (!user.get().signedIn()) {
+            // Not signed in with Google yet: the Slack email stands in for the first sign-in's domain auto-join.
+            joinByDomain(tenant, user.get(), email);
+        }
         directory.link(teamId, slackUserId, user.get().id());
         lookedUp.remove(key);
         log.info("Slack user {} linked to Zer0 user {}", slackUserId, user.get().id());
