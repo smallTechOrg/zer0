@@ -16,7 +16,8 @@ import java.util.function.Function;
 /** An MCP server on localhost shaped like tools0's: ask_docs, search_docs, read_document, record_feedback. */
 public final class FakeMcpServer implements AutoCloseable {
 
-    public record Call(String tool, JsonObject arguments, String authorization) {}
+    /** One tools/call: {@code identity} is the X-Zer0-Identity header, or null. */
+    public record Call(String tool, JsonObject arguments, String authorization, String identity) {}
 
     private static final Gson GSON = new Gson();
     private final HttpServer server;
@@ -54,7 +55,8 @@ public final class FakeMcpServer implements AutoCloseable {
             case "tools/call" -> {
                 JsonObject params = message.getAsJsonObject("params");
                 Call call = new Call(params.get("name").getAsString(), params.getAsJsonObject("arguments"),
-                        exchange.getRequestHeaders().getFirst("Authorization"));
+                        exchange.getRequestHeaders().getFirst("Authorization"),
+                        exchange.getRequestHeaders().getFirst("X-Zer0-Identity"));
                 calls.add(call);
                 yield results.apply(call);
             }

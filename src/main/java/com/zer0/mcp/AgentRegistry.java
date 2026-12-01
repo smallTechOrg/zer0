@@ -45,8 +45,22 @@ public class AgentRegistry {
     public record ModelTool(String qualifiedName, String server, String tool, ToolSpec spec, Set<String> injected,
             boolean readOnly) {}
 
-    /** What Zer0's code knows about the current question, injected into every call that takes it. */
-    public record CallContext(JsonObject audience, JsonObject conversation, String askerSlackId) {}
+    /**
+     * What Zer0's code knows about the current question, injected into every call that takes it. {@code agents}: the
+     * agents this person may use (null: decided by the legacy per-agent Slack lists). {@code identity}: the
+     * X-Zer0-Identity token for a call to an agent, or null (null function: none).
+     */
+    public record CallContext(JsonObject audience, JsonObject conversation, String askerSlackId, Set<String> agents,
+            java.util.function.Function<String, String> identity) {
+
+        public CallContext(JsonObject audience, JsonObject conversation, String askerSlackId) {
+            this(audience, conversation, askerSlackId, null, null);
+        }
+
+        public String identityFor(String agent) {
+            return identity == null ? null : identity.apply(agent);
+        }
+    }
 
     /** The health of one configured agent. */
     public record ServerStatus(String name, boolean up, String detail) {}
@@ -142,6 +156,11 @@ public class AgentRegistry {
         return modelTools().stream().filter(t -> allowed(t.server(), slackUserId)).toList();
     }
 
+    /** The tools of these agents only. */
+    public List<ModelTool> modelToolsOf(Set<String> agents) {
+        return modelTools().stream().filter(t -> agents.contains(t.server())).toList();
+    }
+
     /** Every tool the model may call, across all agents that answered. An agent that is down offers none. */
     public List<ModelTool> modelTools() {
         List<ModelTool> out = new ArrayList<>();
@@ -193,7 +212,8 @@ public class AgentRegistry {
 
     /** Calls a tool the model chose, with Zer0's own values in every injected argument. */
     public McpClient.Result call(ModelTool tool, Map<String, Object> modelArguments, CallContext context) {
-        return client(tool.server()).callTool(tool.tool(), finalArguments(tool, modelArguments, context));
+        return client(tool.server()).callTool(tool.tool(), finalArguments(tool, modelArguments, context),
+                context == null ? null : context.identityFor(tool.server()));
     }
 
     /**
@@ -219,7 +239,12 @@ public class AgentRegistry {
 
     /** A call made by Zer0's code (feedback, corrections), not by the model. */
     public McpClient.Result callDirect(String server, String tool, JsonObject arguments) {
-        return client(server).callTool(tool, arguments);
+        return callDirect(server, tool, arguments, null);
+    }
+
+    /** A call made by Zer0's code on someone's behalf, with their X-Zer0-Identity token (may be null). */
+    public McpClient.Result callDirect(String server, String tool, JsonObject arguments, String identity) {
+        return client(server).callTool(tool, arguments, identity);
     }
 
     public List<ServerStatus> status() {

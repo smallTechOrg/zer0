@@ -25,6 +25,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class McpClient {
 
     public static final String PROTOCOL_VERSION = "2025-06-18";
+    public static final String IDENTITY_HEADER = "X-Zer0-Identity";
     static final Duration CALL_TIMEOUT = Duration.ofSeconds(240);
     private static final Gson GSON = new GsonBuilder().serializeNulls().create();
 
@@ -105,11 +106,19 @@ public class McpClient {
     }
 
     public Result callTool(String tool, JsonObject arguments) {
+        return callTool(tool, arguments, null);
+    }
+
+    /**
+     * Calls a tool. {@code identity}, when given, is sent as {@code X-Zer0-Identity} next to the bearer token: the
+     * signed token saying who is asking (identity contract, section A). It is never logged.
+     */
+    public Result callTool(String tool, JsonObject arguments, String identity) {
         ensureInitialized();
         JsonObject params = new JsonObject();
         params.addProperty("name", tool);
         params.add("arguments", arguments == null ? new JsonObject() : arguments);
-        JsonObject result = request("tools/call", params);
+        JsonObject result = request("tools/call", params, identity);
         boolean isError = result.get("isError") != null && result.get("isError").isJsonPrimitive()
                 && result.get("isError").getAsBoolean();
         StringBuilder text = new StringBuilder();
@@ -170,6 +179,10 @@ public class McpClient {
     }
 
     private HttpRequest.Builder builder() {
+        return builder(null);
+    }
+
+    private HttpRequest.Builder builder(String identity) {
         HttpRequest.Builder b = HttpRequest.newBuilder(url)
                 .timeout(CALL_TIMEOUT)
                 .header("Content-Type", "application/json")
@@ -181,13 +194,20 @@ public class McpClient {
         if (sessionId != null) {
             b.header("Mcp-Session-Id", sessionId);
         }
+        if (identity != null && !identity.isBlank()) {
+            b.header(IDENTITY_HEADER, identity);
+        }
         return b;
     }
 
     /** One JSON-RPC request; returns its {@code result} or throws. A lost session is re-initialised once. */
     private JsonObject request(String method, JsonObject params) {
+        return request(method, params, null);
+    }
+
+    private JsonObject request(String method, JsonObject params, String identity) {
         try {
-            return send(method, params);
+            return send(method, params, identity);
         } catch (SessionExpired e) {
             synchronized (this) {
                 initialized = false;
@@ -197,7 +217,7 @@ public class McpClient {
                 throw new McpException(name + ": the server rejected the session", e);
             }
             ensureInitialized();
-            return send(method, params);
+            return send(method, params, identity);
         }
     }
 
@@ -207,7 +227,7 @@ public class McpClient {
         }
     }
 
-    private JsonObject send(String method, JsonObject params) {
+    private JsonObject send(String method, JsonObject params, String identity) {
         long id = ids.incrementAndGet();
         JsonObject message = new JsonObject();
         message.addProperty("jsonrpc", "2.0");
@@ -216,7 +236,7 @@ public class McpClient {
         message.add("params", params);
         HttpResponse<String> response;
         try {
-            response = http.send(builder().POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(message),
+            response = http.send(builder(identity).POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(message),
                     StandardCharsets.UTF_8)).build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
         } catch (IOException e) {
             throw new McpException(name + ": could not reach the MCP server (" + e.getClass().getSimpleName() + ")", e);
