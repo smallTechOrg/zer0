@@ -116,7 +116,7 @@ class IdentityUnitTest {
     /** Review finding 5: ephemeral keys only for local development and tests. */
     @Test
     void anEphemeralKeyIsRefusedForAPublicIssuer() throws Exception {
-        assertThatThrownBy(() -> new SigningKeys("", null, "https://zer0-870371939888.us-central1.run.app"))
+        assertThatThrownBy(() -> new SigningKeys("", null, "https://zer0.smalltech.in"))
                 .hasMessageContaining("ZER0_SIGNING_KEY");
         assertThat(new SigningKeys("", null, "http://localhost:8090").ephemeral()).isTrue();
         assertThat(new SigningKeys("", null, "http://127.0.0.1:8090").ephemeral()).isTrue();

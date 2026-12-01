@@ -30,7 +30,7 @@ Agents still make their own access decisions from the verified claims; Zer0 neve
 
 ### Issuer and keys
 
-- Issuer `iss` = Zer0's public base URL (`ZER0_PUBLIC_URL`), e.g. `https://zer0-870371939888.us-central1.run.app`.
+- Issuer `iss` = Zer0's public base URL (`ZER0_PUBLIC_URL`), e.g. `https://zer0.smalltech.in`.
 - Signing: **RS256**, key id `kid`. Public keys at `{iss}/.well-known/jwks.json`. OIDC discovery at
   `{iss}/.well-known/openid-configuration` (gives `authorization_endpoint`, `token_endpoint`, `jwks_uri`).
 - Agents fetch JWKS from discovery, cache it (≤ 1 h), and refetch once on an unknown `kid`.

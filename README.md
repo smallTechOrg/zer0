@@ -102,10 +102,10 @@ GitHub environment `production`:
 | `ZER0_OIDC_CLIENTS` | variable, optional | the agents as OIDC clients: `sales0=https://sales0.smalltech.in/auth/zer0/callback;tools0=...` (exact redirect URIs, several separated by spaces) |
 | `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`) | secret, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
-| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 and cloud0 use their domains, `https://sales0.smalltech.in/mcp` and `https://cloud0.smalltech.in/mcp`; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
+| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0.smalltech.in/mcp` plus each agent above whose token is set, on its own domain: `https://sales0.smalltech.in/mcp`, `https://cloud0.smalltech.in/mcp`, `https://api.router0.smalltech.in/mcp`, `https://chatbot0.smalltech.in/mcp`. Never a Cloud Run `run.app` URL |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
-`https://zer0.smalltech.in` (Cloud Run domain mapping; the Cloud Run URL `https://zer0-870371939888.us-central1.run.app` also works)
+`https://zer0.smalltech.in` (Cloud Run domain mapping; the `run.app` URL is turned off)
 (above).
 Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`). The workflow
 checks out the `web/` submodule; `deploy/deploy.sh --apply` runs `git submodule update --init --recursive` itself
