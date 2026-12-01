@@ -78,7 +78,10 @@ jobs:
       ZER0_OPERATORS: ${{ vars.ZER0_OPERATORS }}
       ZER0_OIDC_CLIENTS: ${{ vars.ZER0_OIDC_CLIENTS }}
     steps:
+      # web/ is the website (submodule smallTechOrg/zer0-frontend-web, public: no token needed); the image builds it.
       - uses: actions/checkout@v4
+        with:
+          submodules: recursive
 
       - uses: google-github-actions/auth@v2
         with:
@@ -90,6 +93,7 @@ jobs:
       - name: What is being deployed
         run: |
           echo "commit: $(git rev-parse --short HEAD) - $(git log -1 --format=%s)"
+          echo "website: zer0-frontend-web $(git -C web rev-parse --short HEAD)"
           echo "steps: $STEPS"
 
       - name: Deploy (dry run)

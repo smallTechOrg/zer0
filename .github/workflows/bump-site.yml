@@ -1,0 +1,70 @@
+name: Bump site
+
+# Points the web/ submodule (the zer0.smalltech.in website, smallTechOrg/zer0-frontend-web) at that repo's latest
+# main and opens a pull request "Bump site to <sha>". Deploying stays a separate, manual step (deploy.yml).
+#
+#   GitHub -> Actions -> Bump site -> "Run workflow", or  gh workflow run bump-site.yml
+#   From zer0-frontend-web (not set up there): a push-to-main step running
+#     gh api repos/smallTechOrg/zer0/dispatches -f event_type=site-updated
+#   with GH_TOKEN set to a fine-grained PAT or GitHub App token that has Contents: write on smallTechOrg/zer0
+#   (that repo's own GITHUB_TOKEN cannot dispatch to another repository).
+#
+# Uses this repo's GITHUB_TOKEN: the repository setting "Allow GitHub Actions to create and approve pull requests"
+# must be on, and a PR opened with it does not start other workflows.
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [site-updated]
+
+concurrency:
+  group: bump-site
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  bump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Update web/ to zer0-frontend-web main
+        id: bump
+        run: |
+          old=$(git -C web rev-parse HEAD)
+          git submodule update --remote web
+          new=$(git -C web rev-parse HEAD)
+          echo "old=$old new=$new"
+          if [ "$old" = "$new" ]; then echo "already at $new"; echo "changed=false" >> "$GITHUB_OUTPUT"; exit 0; fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          echo "old=$old" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "short=${new:0:7}" >> "$GITHUB_OUTPUT"
+
+      - name: Open the pull request
+        if: steps.bump.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD: ${{ steps.bump.outputs.old }}
+          NEW: ${{ steps.bump.outputs.new }}
+          SHORT: ${{ steps.bump.outputs.short }}
+        run: |
+          branch="bump-site/$SHORT"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then echo "branch $branch exists"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add web
+          git commit -m "Bump site to $SHORT"
+          git push origin "$branch"
+          git -C web fetch -q --unshallow origin main 2>/dev/null || git -C web fetch -q origin main || true
+          log=$( { git -C web log --oneline "$OLD..$NEW" 2>/dev/null || echo "(log not available)"; } | head -50)
+          gh pr create --base "${{ github.event.repository.default_branch }}" --head "$branch" \
+            --title "Bump site to $SHORT" \
+            --body "$(printf 'Updates `web/` (smallTechOrg/zer0-frontend-web) from %s to %s.\n\n```\n%s\n```\n\nhttps://github.com/smallTechOrg/zer0-frontend-web/compare/%s...%s\n\nDeploy after merging (Actions -> Deploy).' "${OLD:0:7}" "$SHORT" "$log" "$OLD" "$NEW")"

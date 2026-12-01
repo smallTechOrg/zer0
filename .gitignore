@@ -43,3 +43,6 @@ secrets/
 
 ### Claude Code ###
 .claude/
+
+### Website build output copied into the jar by the Docker build ###
+/src/main/resources/site/

@@ -28,7 +28,7 @@ WIF_BRANCHES="${WIF_BRANCHES:-'refs/heads/main','refs/heads/feature/zer0-slack-f
 SERVICE="${SERVICE:-zer0}"
 DB_NAME="${DB_NAME:-zer0}"
 DB_USER="${DB_USER:-zer0_app}"
-DOMAIN="${DOMAIN:-}"   # zer0.smalltech.in is the zer0 website (GitHub Pages); set DOMAIN to map another name
+DOMAIN="${DOMAIN:-}"   # e.g. zer0.smalltech.in (the website is served by this service; see the domain step)
 SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
 # tools0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
 # The other production agents are added only when their token is set: each agent's MCP endpoint is disabled
@@ -136,6 +136,11 @@ step_deploy() {
     if grep -qxF '.env' "$f" && grep -qxF '.env.*' "$f"; then note "ok: $f excludes .env and .env.*"; else
       echo "ERROR: $f does not exclude .env / .env.*; refusing to continue" >&2; exit 1; fi
   done
+  # The website (web/ = zer0-frontend-web submodule) is built inside the image, so its files must be uploaded.
+  if [ "$APPLY" -eq 1 ]; then git submodule update --init --recursive; fi
+  if [ -f web/code/package.json ]; then note "ok: website source web/code (zer0-frontend-web $(git -C web rev-parse --short HEAD 2>/dev/null || echo '?'))"
+  elif [ "$APPLY" -eq 1 ]; then echo "ERROR: web/code is missing (git submodule update --init --recursive failed?); refusing to continue" >&2; exit 1
+  else note "warning: web/code is missing; --apply runs git submodule update --init --recursive first"; fi
   note "env vars (names only): required ${REQUIRED_ENV[*]}; optional ${OPTIONAL_ENV[*]}; fixed ${FIXED_ENV[*]%%=*}"
   if [ "$APPLY" -eq 1 ]; then make_env_file; fi
   run "gcloud run deploy $SERVICE --project $PROJECT --region $REGION --source . \\
@@ -156,7 +161,7 @@ step_verify() {
 }
 
 step_domain() {
-  : "${DOMAIN:?set DOMAIN=<name>.smalltech.in (zer0.smalltech.in is taken by the zer0 website)}"
+  : "${DOMAIN:?set DOMAIN=<name>.smalltech.in, e.g. zer0.smalltech.in (then retire the zer0-frontend-web GitHub Pages site)}"
   note "step: domain: map $DOMAIN to the service, then add CNAME ${DOMAIN%%.*} -> ghs.googlehosted.com. at the DNS provider"
   run "gcloud beta run domain-mappings describe --domain $DOMAIN --region $REGION --project $PROJECT >/dev/null 2>&1 || gcloud beta run domain-mappings create --service $SERVICE --domain $DOMAIN --region $REGION --project $PROJECT"
 }
