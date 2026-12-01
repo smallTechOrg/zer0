@@ -29,12 +29,11 @@ SERVICE="${SERVICE:-zer0}"
 DB_NAME="${DB_NAME:-zer0}"
 DB_USER="${DB_USER:-zer0_app}"
 DOMAIN="${DOMAIN:-}"   # e.g. zer0.smalltech.in (the website is served by this service; see the domain step)
-SERVICE_URL="${SERVICE_URL:-https://${SERVICE}-${PROJECT_NUMBER}.${REGION}.run.app}"
-# tools0's MCP server, on its deterministic Cloud Run URL (works before DNS); override with ZER0_MCP_SERVERS.
-# The other production agents are added only when their token is set: each agent's MCP endpoint is disabled
-# without its own token, so listing one here without a token would only show it as down. "name|Cloud Run service".
-# "name|Cloud Run service[|url]": sales0 only accepts its own host (SALES0_ALLOWED_HOSTS), so it needs its domain URL.
-MCP_AGENTS=("sales0|sales0|https://sales0.smalltech.in/mcp" "cloud0|cloud0|https://cloud0.smalltech.in/mcp" "router0|router0-gateway" "chatbot0|zero-sales-agent")
+SERVICE_URL="${SERVICE_URL:-https://zer0.smalltech.in}"   # the public domain; never the Cloud Run run.app URL
+# The agents' MCP servers, always on their own domains. tools0 is always listed; the others only when their token is
+# set: each agent's MCP endpoint is disabled without its own token, so listing one without a token would only show it
+# as down. "name|url".
+MCP_AGENTS=("sales0|https://sales0.smalltech.in/mcp" "cloud0|https://cloud0.smalltech.in/mcp" "router0|https://api.router0.smalltech.in/mcp" "chatbot0|https://chatbot0.smalltech.in/mcp")
 MCP_TOKEN_ENV=()
 # ZER0_AGENT_USERS_<NAME>: bootstrap fallback, used only while the tenant has no owner (unset = everyone).
 MCP_USERS_ENV=(ZER0_AGENT_USERS_TOOLS0)
@@ -45,12 +44,10 @@ for a in "${MCP_AGENTS[@]}"; do
   MCP_TOKEN_ENV+=("ZER0_MCP_TOKEN_$up"); MCP_USERS_ENV+=("ZER0_AGENT_USERS_$up"); OIDC_SECRET_ENV+=("ZER0_OIDC_SECRET_$up")
 done
 default_mcp_servers() {
-  local list="tools0=https://tools0-${PROJECT_NUMBER}.${REGION}.run.app/mcp" a tok
+  local list="tools0=https://tools0.smalltech.in/mcp" a tok
   for a in "${MCP_AGENTS[@]}"; do
     tok="ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
-    if [ -n "${!tok:-}" ]; then
-      IFS="|" read -r an svc url <<<"$a"; list="$list,$an=${url:-https://$svc-${PROJECT_NUMBER}.${REGION}.run.app/mcp}"
-    fi
+    if [ -n "${!tok:-}" ]; then list="$list,${a%%|*}=${a#*|}"; fi
   done
   echo "$list"
 }
@@ -145,7 +142,7 @@ step_deploy() {
   if [ "$APPLY" -eq 1 ]; then make_env_file; fi
   run "gcloud run deploy $SERVICE --project $PROJECT --region $REGION --source . \\
     --service-account $SA \\
-    --allow-unauthenticated --port 8080 \\
+    --allow-unauthenticated --no-default-url --port 8080 \\
     --min-instances 0 --max-instances 1 --timeout 300 --concurrency 20 --cpu 1 --memory 1Gi --cpu-boost \\
     --network default --subnet default --vpc-egress private-ranges-only \\
     --startup-probe 'httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=10,periodSeconds=10,timeoutSeconds=5,failureThreshold=18' \\

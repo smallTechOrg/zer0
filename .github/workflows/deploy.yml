@@ -112,7 +112,7 @@ jobs:
         if: ${{ !inputs.dry_run }}
         run: |
           for i in 1 2 3 4 5 6; do
-            if curl -fsS -m 60 "https://zer0-870371939888.us-central1.run.app/health"; then echo; break; fi
+            if curl -fsS -m 60 "https://zer0.smalltech.in/health"; then echo; break; fi
             echo "not healthy yet (attempt $i)"; sleep 10
             if [ "$i" = 6 ]; then echo "health check failed"; exit 1; fi
           done
