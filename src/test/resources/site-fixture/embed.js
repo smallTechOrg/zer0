@@ -1,0 +1,1 @@
+(function(){/* fixture embed.js */})();

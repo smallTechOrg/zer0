@@ -40,14 +40,7 @@ public class AuthController {
         this.directory = directory;
     }
 
-    @GetMapping("/")
-    public ResponseEntity<String> home(HttpServletRequest request) {
-        if (sessions.current(request).isPresent()) {
-            return Html.redirect("/me");
-        }
-        return Html.page(HttpStatus.OK, "Zer0", "<p>smallTech's assistant and sign-in for the Zer0 agents.</p>"
-                + "<p><a href=\"/login\">Sign in with Google</a></p>");
-    }
+    // "/" (home) is in StaticSiteController: the website for visitors, /me for someone signed in.
 
     @GetMapping("/login")
     public ResponseEntity<String> login(@RequestParam(name = "return_to", required = false) String returnTo,

@@ -22,9 +22,13 @@ tenants (smallTech is the first), members and per-agent roles (viewer / editor /
 over OpenID Connect, and sends a signed `X-Zer0-Identity` token with every agent call. The model is offered only
 the agents the asker has a role for.
 
+Zer0 also serves the **website** at https://zer0.smalltech.in (below): one service for the site and the app.
+
 ## Run locally
 
 Requirements: Java 25, PostgreSQL (`createdb zer0 && createdb zer0_test`), a running tools0.
+Clone with `git clone --recurse-submodules` (or run `git submodule update --init` once) to get the website in `web/`;
+the app and its tests work without it.
 
 ```bash
 cp .env.example .env        # fill in the model key and tools0's MCP token (tools0 -> Admin -> Agents -> Create token)
@@ -32,6 +36,38 @@ cp .env.example .env        # fill in the model key and tools0's MCP token (tool
 ```
 
 Slack can only reach a public URL, so for Slack itself use the hosted service (below).
+
+## Website (zer0.smalltech.in)
+
+The site is a static Next.js export. Its code stays in
+[smallTechOrg/zer0-frontend-web](https://github.com/smallTechOrg/zer0-frontend-web) (Next app in `code/`) and is
+pinned here as the git submodule `web/`. The Docker build compiles it (Node 22.16.0, `npm ci`, `npx next build`) and
+puts `web/code/out` in the jar; Zer0 serves it like GitHub Pages did (`/about` → about.html, unknown paths → the
+site's 404 page with status 404). App routes (`/login`, `/me`, `/admin/**`, `/oauth2/**`, `/.well-known/**`,
+`/auth/google/callback`, `/link/slack`, `/slack/**`, `/health`) always win; `/` is the site's home, or `/me` for
+someone signed in. Details: `spec/architecture.md` (Website).
+
+```bash
+cd web/code && npm ci && npm run dev               # work on the site with hot reload: http://localhost:3000
+(cd web/code && npx next build)                     # or build it and see it through Zer0 (same routing/headers):
+ZER0_SITE_LOCATION=file:web/code/out/ ./mvnw spring-boot:run      # http://localhost:8090/
+```
+
+**Updating the site:** change it in zer0-frontend-web (PR to its main), then bump the submodule here and deploy:
+`git -C web pull origin main && git add web && git commit -m "Bump site"`, or run Actions → **Bump site**
+(`gh workflow run bump-site.yml`), which opens a PR "Bump site to <sha>". zer0-frontend-web can trigger it on push with
+`gh api repos/smallTechOrg/zer0/dispatches -f event_type=site-updated` using a token with Contents: write on this
+repo (its own `GITHUB_TOKEN` cannot; not set up yet).
+
+`NEXT_PUBLIC_API_URL` is a Docker build arg (default empty). Only the old chat widget and leads dashboard read it,
+and they moved to chatbot0; the live GitHub Pages build had no value in it. `gcloud run deploy --source .` cannot
+pass build args, so set a non-empty default in the Dockerfile if a page ever needs it again.
+
+**Cutover:** map the domain (`DOMAIN=zer0.smalltech.in deploy/deploy.sh --apply --step domain`, then the DNS CNAME
+`zer0` → `ghs.googlehosted.com.`), set `ZER0_PUBLIC_URL=https://zer0.smalltech.in` (and add
+`https://zer0.smalltech.in/auth/google/callback` to the Google OAuth client and the agents' issuer settings). Once DNS
+has moved, **zer0-frontend-web's GitHub Pages deployment is retired**: remove its Pages site/CNAME and its
+`publish.yml` so the repo is source only.
 
 ## Test
 
@@ -69,9 +105,11 @@ GitHub environment `production`:
 | `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 and cloud0 use their domains, `https://sales0.smalltech.in/mcp` and `https://cloud0.smalltech.in/mcp`; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
-`https://zer0-870371939888.us-central1.run.app` (`zer0.smalltech.in` is the zer0 website on GitHub Pages; pick
-another name and run `DOMAIN=<name> deploy/deploy.sh --apply --step domain` if a custom domain is wanted).
-Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`).
+`https://zer0-870371939888.us-central1.run.app`; `zer0.smalltech.in` moves to this service at the website cutover
+(above).
+Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`). The workflow
+checks out the `web/` submodule; `deploy/deploy.sh --apply` runs `git submodule update --init --recursive` itself
+and refuses to deploy without `web/code`.
 
 ## Sign-in, tenants and roles
 
