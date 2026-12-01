@@ -17,7 +17,7 @@ src/main/java/com/zer0/
   config/       Zer0Properties (all ZER0_* settings), DatabaseBootstrap (create the DB on first boot)
   slack/        SlackSignature, SlackApi (Web API over HTTP), SlackEventsController (/slack/events,
                 /slack/interactions, hold-open), AudienceBuilder, ReplyRenderer, SlackHandler,
-                AskerAccess (Slack user -> tenant, Zer0 user, agent roles; mints X-Zer0-Identity)
+                AskerAccess (Slack user -> tenant, linked Zer0 user, agent roles; mints X-Zer0-Identity)
   identity/     Directory (tenants, people, memberships, roles, invites, Slack links), SignInService,
                 GoogleSignIn, WebSessions (cookie sessions, CSRF, sign-in state), OidcClients, AuthCodes,
                 SigningKeys, IdentityTokens, Roles, Secrets
@@ -26,7 +26,8 @@ src/main/java/com/zer0/
   log/          ConversationLog (threads, turns and ratings in Postgres; the queries behind /admin), Budget
   web/          HealthController, AdminController (/admin/turns, /admin/feedback/summary), AuthController
                 (/login, Google callback, /logout), OidcProviderController (discovery, JWKS, authorize, token),
-                MeController (/me), AdminPagesController (/admin pages), Html, WebAuth, SecurityHeadersFilter
+                MeController (/me, invitations), SlackLinkController (/link/slack), AdminPagesController (/admin
+                pages), Html, WebAuth, SecurityHeadersFilter
 src/main/resources/db/migration/   Flyway V1..
 ```
 
@@ -38,7 +39,7 @@ src/main/resources/db/migration/   Flyway V1..
    `ZER0_SLACK_HOLD_OPEN_SECONDS`, default 280); Slack's retries of an event already in flight are dropped.
 3. `SlackHandler` resolves the asker (`AskerAccess`: workspace → tenant, Slack user → Zer0 user by profile email,
    agent roles), posts a status message in the thread, builds the audience, loads the thread's history and runs
-   `Zer0Agent`.
+   `Zer0Agent`. (Slack users are linked to Zer0 accounts only by a one-time link, `SlackLinkController`.)
 4. `Zer0Agent` offers the model the tools of the agents the asker has at least `viewer` on, minus the arguments
    Zer0 fills in itself (`audience`, `conversation`, `asker_slack_id`). It calls tools until the model writes its
    reply (max `ZER0_AGENT_MAX_STEPS`); each call carries a fresh `X-Zer0-Identity` JWT for that agent.

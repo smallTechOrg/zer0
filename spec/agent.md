@@ -10,12 +10,14 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
   `asker_slack_id`) are removed from the schema the model sees and filled in by code. Tools meant for code
   (`record_feedback`, `submit_correction`) are not offered to the model.
 - **Who may use an agent:** decided by roles (spec/identity.md). The asker's Slack workspace gives the tenant, their
-  Slack profile email the Zer0 user, and `agent_role` their role per agent. An agent is offered only with at least
+  Slack user the Zer0 user they linked (one-time link confirmed after Google sign-in; a matching email alone never
+  links), and `agent_role` their role per agent. Guests and Slack Connect users get nothing. An agent is offered only with at least
   `viewer`; the check is in code (`AskerAccess.agents` → `AgentRegistry.modelToolsOf`): a tool of an agent the
   asker may not use is not in the list given to the model, so it cannot be called, and the system prompt names only
   the allowed agents. Someone without a linked account gets no agents, except the tenant's default roles when their
-  email is in the tenant's domain, and a private hint to sign in once. While a tenant has no owner yet, the legacy
-  lists `ZER0_AGENT_USERS_<NAME>` (unset = everyone) decide instead (bootstrap fallback). tools0 additionally filters
+  Slack email is in the tenant's domain (as `slack:<team>:<user>`, `linked: false`), and a private one-time link.
+  While a tenant has never had an owner, the legacy lists `ZER0_AGENT_USERS_<NAME>` (unset = everyone) decide
+  instead (bootstrap fallback); a tenant that lost all its owners gets no agents. Confirm re-checks `editor`. tools0 additionally filters
   by the conversation's audience.
 - **Identity on every call:** each `tools/call` carries `X-Zer0-Identity`, a JWT minted for that call and that agent
   (aud = agent, the asker's roles for it, tenant, sub, email, name, slack_user_id; 300 s), next to the agent's

@@ -122,15 +122,18 @@ REQUIRE_IDENTITY false/true; and for web sign-in: state/nonce mismatch, PKCE, co
   roles below it; agents compare with the order `viewer < editor < admin`.
 - **Token response:** `access_token` (opaque, random, accepted nowhere), `token_type: Bearer`, `expires_in: 300`,
   `scope`, `id_token`. There is no userinfo endpoint: everything is in the ID token.
-- **Who has signed in.** A person can exist before their first Google sign-in: from a pending invite, or from Slack
-  when their Slack email is in the tenant's domain. Their MCP identity token then carries the **Slack profile
-  email** (Slack-verified, not Google-verified) and the same `sub` they keep after signing in. Such a person cannot
-  get an ID token (section B) until they sign in with Google.
+- **Unlinked Slack users.** A Slack email alone never makes anyone a Zer0 user. A Slack user who has not linked their
+  account (below) but whose Slack email is in the tenant's auto-join domain gets only the tenant's **default member
+  roles**, and their MCP identity token has `sub` = `slack:<team id>:<Slack user id>` (never a Zer0 user id),
+  `linked: false`, and the **Slack profile email** (Slack-verified, not Google-verified). Every MCP identity token
+  for a linked person has `linked: true`. Agents that key local data by `sub` should not create durable per-person
+  data for `linked: false` tokens. `linked` is an extra claim; the contract's claims are unchanged.
 - **Signing key:** one active RS256 key (`ZER0_SIGNING_KEY`, `kid` = `ZER0_SIGNING_KEY_ID` or the JWK thumbprint),
   published alone in the JWKS. Rotation: set a new key and kid; agents refetch on the unknown `kid`; tokens signed
   with the old key stop verifying, which is harmless because every token lives ≤ 300 s and is used at once.
-  Without the setting Zer0 generates an ephemeral key at start and logs a loud warning (development only; the
-  deploy script refuses identity without a key).
+  Without the setting Zer0 generates an ephemeral key at start and logs a loud warning, but only when
+  `ZER0_PUBLIC_URL` is localhost / 127.0.0.1: anywhere else Zer0 refuses to start, and deploy.sh
+  requires the key.
 
 ### Endpoints
 
@@ -159,23 +162,27 @@ valid 60 s, bound to client, person, tenant, redirect URI, PKCE challenge and no
 
 **Token.** Only `client_secret_basic` (form-url-encoded id and secret in the Basic header; `client_secret_post` is
 refused). Unknown client or wrong secret: 401 `invalid_client` (the comparison takes the same time either way, and
-the code is not touched). `grant_type` must be `authorization_code`. The code is marked used in the same SQL
-statement that reads it, so it is redeemed once even under concurrent requests; then it must be unexpired, issued
-to this client, for this exact `redirect_uri`, and `BASE64URL(SHA256(code_verifier))` must equal the challenge.
-Roles are read again at this moment: access removed since the code was issued gives `invalid_grant`.
+the code is not touched). `grant_type`, `code`, `code_verifier` and `redirect_uri` count only in the POST body; any
+of them in the URL query is `invalid_request`. `grant_type` must be `authorization_code`. One SQL statement checks
+everything and only then marks the code used: unused, unexpired, issued to this client, for this exact
+`redirect_uri`, and `BASE64URL(SHA256(code_verifier))` equal to the challenge. So a code is redeemed once even under
+concurrent requests, and a wrong client, redirect URI or verifier cannot burn it. Roles are read again at this
+moment: access removed since the code was issued gives `invalid_grant`. HTTPS responses carry
+`Strict-Transport-Security`.
 
 ### Tables (Flyway `V3__identity.sql`)
 
 | Table | Holds |
 |---|---|
-| `tenant` | `slug`, `name`, `google_domain` (auto-join; null = none). Seed: `smalltech` / smallTech / `smalltech.in` |
+| `tenant` | `slug`, `name`, `google_domain` (auto-join; null = none; set by operators), `had_owner` (set for good by a trigger). Seed: `smalltech` / smallTech / `smalltech.in` |
 | `tenant_default_role` | (tenant, agent, role): roles a new member gets. Seed: smalltech, tools0, viewer |
 | `app_user` | `id` (`u_` + 20 random chars), `google_sub` (unique; null until the first Google sign-in), `email` (unique, case-insensitive), `name`, `picture`, `created_at`, `last_login_at` |
 | `membership` | (tenant, user, `tenant_role` owner / admin / member) |
 | `agent_role` | (tenant, user, agent, role viewer / editor / admin); removed with the membership |
-| `invite` | (tenant, lower-case email, tenant role, invited by): applied at first sign-in or when Zer0 meets the email in Slack |
+| `invite` | (tenant, lower-case email, tenant role, invited by): applied at the first sign-in, otherwise accepted on My access |
 | `slack_workspace` | team id → tenant |
-| `slack_user_link` | (team id, Slack user id) → user |
+| `slack_user_link` | (team id, Slack user id) → user; made only by a confirmed one-time link (V4 removed earlier links) |
+| `slack_link_code` | one-time Slack link codes (hash only), team id, Slack user id, Slack email, 60 min, single use |
 | `oidc_client` | `client_id` = agent name, SHA-256 of the secret, whether it came from the environment, exact redirect URIs, optional tenant scope, `managed_by` env / admin |
 | `oidc_code` | one-time codes (hash only), 60 s |
 | `web_session` | Zer0 browser sessions (hash of the cookie value), CSRF token, 7-day expiry |
@@ -189,13 +196,16 @@ CSRF); each state works once. Google's ID token is verified against Google's JWK
 `https://accounts.google.com`, audience = `ZER0_GOOGLE_CLIENT_ID`, expiry, nonce), and `email_verified` must be true.
 Any Google account may sign in. Then:
 
-1. Find the person by Google `sub`; else by email when that row has no `sub` yet (invite or Slack); else create one.
-   An email already tied to another `sub` is refused ("ask a Zer0 admin").
-2. Pending invites for the email become memberships with the tenant's default roles.
-3. Domain auto-join: when Google's `hd` claim (Workspace accounts only) equals a tenant's `google_domain` and the
-   email is in that domain, the person joins as `member` with the default roles.
-4. `ZER0_BOOTSTRAP_OWNERS`: such an email becomes owner of `ZER0_DEFAULT_TENANT` at its first sign-in, or at any
-   sign-in while that tenant has no owner.
+1. Find the person by Google `sub`; else by email when that row has no `sub` yet (rows from before this design);
+   else create one. An email already tied to another `sub` is refused ("ask a Zer0 admin").
+2. At the **first** sign-in only, pending invites for the email become memberships with the tenant's default roles.
+   Invites that arrive later are accepted (or declined) on My access.
+3. At the first sign-in only, domain auto-join: when Google's `hd` claim (Workspace accounts only) equals a
+   tenant's `google_domain` and the email is in that domain, the person joins as `member` with the default roles.
+   Someone an admin removes stays removed.
+4. `ZER0_BOOTSTRAP_OWNERS`: such an email becomes owner of `ZER0_DEFAULT_TENANT` only while that tenant has
+   **never** had an owner (`tenant.had_owner`, set for good by a trigger the first time anyone is owner). So the
+   first listed person to sign in claims it; later owners are made by owners.
 
 The session cookie `__Host-zer0_session` is 32 random bytes (stored as SHA-256), `Secure`, `HttpOnly`,
 `SameSite=Lax`, 7 days; a new session replaces the browser's old one. Every form carries the session's CSRF token
@@ -209,41 +219,57 @@ For each Slack question (and each button click) `AskerAccess` works out:
 - **Tenant** of the workspace (`team_id`): its `slack_workspace` row; a workspace not seen before is linked to
   `ZER0_DEFAULT_TENANT` only while that tenant has no workspace yet (the first one claims it); any later unknown
   workspace belongs to no tenant and gets no agents. Events without a team id use the default tenant.
-- **Person**: the `slack_user_link`; otherwise `users.info` (bot scope `users:read.email`) gives the profile email,
-  matched case-insensitively to a Zer0 user. Someone not yet known whose email is in the tenant's domain, or who has
-  a pending invite, gets an account (not signed in) with the default roles. A lookup that finds nobody is repeated
-  after 10 minutes at the earliest.
-- **Roles** for each agent from `agent_role`.
+- **Slack profile** (`users.info`, every question and click, bot scope `users:read.email`): the user must belong to
+  the event's workspace (`team_id`) and must not be a guest (`is_restricted`, `is_ultra_restricted`), a Slack
+  Connect user of another organisation (`is_stranger`), a bot or deleted. Otherwise: no agents (legacy mode: the
+  legacy lists, but never an identity), no identity, no hint. A profile that cannot be read counts as failing.
+- **Person**: only the stored `slack_user_link` (re-checked against the event's team on every use). A link is made
+  only through a **one-time link**: Zer0 posts it privately in Slack (`<ZER0_PUBLIC_URL>/link/slack?code=…`, at
+  most once an hour per person), the code is 32 random bytes stored as SHA-256 in `slack_link_code`, valid 60
+  minutes, single use, bound to team id, Slack user id and the Slack profile email. The person opens it, signs in
+  with Google, and confirms (POST with CSRF token); it works only when their Google email equals that Slack email
+  (otherwise the code stays unused). Matching emails never link anything by themselves.
+- **Roles**: a linked person's `agent_role` rows; an unlinked person whose Slack email is in the tenant's domain gets
+  the tenant's default roles under the pseudo subject `slack:<team>:<user>`; anyone else none.
 
 The model is offered an agent's tools only when the person has at least `viewer` on it (and the system prompt
 names only those agents). Every `tools/call` to an agent, including confirmed actions, 👍/👎 forwarding and
 corrections, carries a freshly minted `X-Zer0-Identity` for that agent (new `jti`, 300 s) next to the agent's bearer
-token. No role for that agent, or no linked person: no header. Someone without a Google-signed-in account gets a
-private hint, at most every 12 hours: "sign in once at <Zer0>/login … That links your Slack account."
-tools0's audience logic is unchanged.
+token. Once roles decide (the tenant has had an owner), a call that would go without identity is not made: 👍/👎 is
+then not forwarded, a correction is not sent, and a confirmed action is refused. **Confirm re-checks the role**: the
+clicker must still have at least `editor` on that agent at the moment of the click. tools0's audience logic is
+unchanged.
 
-**Rollout fallback.** Until a tenant has its first owner, the old per-agent Slack lists
+**Rollout fallback.** Until a tenant has **ever** had an owner, the old per-agent Slack lists
 (`ZER0_AGENT_USERS_<NAME>`, unset = everyone) decide which agents are offered for that tenant, no hint is shown,
-and the identity header is sent only where the person already has a role (domain members get the default roles, so
-tools0 calls usually carry it). Once an owner exists (the first `ZER0_BOOTSTRAP_OWNERS` sign-in), roles decide and
-the lists are ignored. They can be removed after the switch.
+and the identity header is sent only where the person already has a role (unlinked domain members get the default
+roles, so tools0 calls usually carry it). Once an owner exists (the first `ZER0_BOOTSTRAP_OWNERS` sign-in), roles
+decide and the lists are ignored for good. A tenant that had owners and has none left gets **no agents at all**
+(no fallback). The lists can be removed after the switch.
 
 ### Client registry
 
 `ZER0_OIDC_CLIENTS=sales0=https://sales0.smalltech.in/auth/zer0/callback;tools0=https://…` is applied at every
 start: redirect URIs come from the setting (each an absolute `https` URL without fragment; `http` only for
-localhost). With `ZER0_OIDC_SECRET_<NAME>` set, its SHA-256 is the client's secret; without it the secret is
+localhost). With `ZER0_OIDC_SECRET_<NAME>` set (at least 32 characters; a shorter one is ignored with a warning),
+its SHA-256 is the client's secret; without it the secret is
 managed on the admin page. Clients can also be added on the admin page. A client that leaves the setting stays,
 managed on the admin page.
 
 ### Admin pages
 
-- `/admin/t/<tenant>` for owners and admins: members (organisation role, remove), invite by email (someone Zer0
-  already knows joins at once), pending invites, the person × agent role grid (none / viewer / editor / admin),
-  Google domain and default roles. Only owners make or change owners; the last owner cannot be demoted or removed.
-- `/admin/clients` for owners of the default tenant: clients, redirect URIs, secret status; "Rotate secret" shows
-  the new secret once (only its hash is kept); clients whose secret comes from the environment cannot be rotated
-  there.
+- `/admin/t/<tenant>` for owners and admins: members (organisation role, remove), invite by email (always a
+  pending invite the person accepts on My access, and the same answer whether or not the email is known),
+  pending invites, the person × agent role grid (none / viewer / editor / admin) and default roles. Only owners
+  make or change owners; the last owner cannot be demoted or removed. Membership changes run in one transaction
+  with the tenant row locked (`SELECT … FOR UPDATE`), so concurrent changes cannot leave a tenant without owners.
+- The **Google domain** (auto-join) can be changed only by **operators**: emails on `ZER0_OPERATORS`, or on
+  `ZER0_BOOTSTRAP_OWNERS` while owner of the default tenant. Otherwise a tenant admin could claim another
+  organisation's domain.
+- `/admin/clients` for operators: clients, redirect URIs, secret status; "Rotate secret" shows the new secret once
+  (only its hash is kept); clients whose secret comes from the environment cannot be rotated there.
+- `/me`: pending invitations with Accept / Decline (CSRF), organisations, roles, linked Slack accounts.
+- `GET/POST /link/slack?code=…`: confirm a Slack link (above).
 
 ### Settings
 
@@ -252,10 +278,11 @@ managed on the admin page.
 | `ZER0_PUBLIC_URL` | variable | `http://localhost:8090` (deploy: the Cloud Run URL) |
 | `ZER0_GOOGLE_CLIENT_ID` | variable | unset: sign-in disabled |
 | `ZER0_GOOGLE_CLIENT_SECRET` | secret | |
-| `ZER0_SIGNING_KEY` | secret | unset: ephemeral key (development) |
+| `ZER0_SIGNING_KEY` | secret | required unless `ZER0_PUBLIC_URL` is localhost (then an ephemeral key) |
 | `ZER0_SIGNING_KEY_ID` | variable | JWK thumbprint of the key |
 | `ZER0_DEFAULT_TENANT` | variable | `smalltech` |
 | `ZER0_BOOTSTRAP_OWNERS` | variable | none |
+| `ZER0_OPERATORS` | variable | none (bootstrap owners who own the default tenant are operators too) |
 | `ZER0_OIDC_CLIENTS` | variable | none |
 | `ZER0_OIDC_SECRET_<NAME>` | secret | none (admin page) |
 
@@ -265,10 +292,10 @@ managed on the admin page.
    URI `<ZER0_PUBLIC_URL>/auth/google/callback`. Consent screen: external (any Google account may sign in).
 2. `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048` → secret `ZER0_SIGNING_KEY`; variable
    `ZER0_SIGNING_KEY_ID` (e.g. `zer0-2026-12`).
-3. Variables `ZER0_GOOGLE_CLIENT_ID`, `ZER0_BOOTSTRAP_OWNERS`, `ZER0_OIDC_CLIENTS`; secrets
+3. Variables `ZER0_GOOGLE_CLIENT_ID`, `ZER0_BOOTSTRAP_OWNERS`, `ZER0_OPERATORS`, `ZER0_OIDC_CLIENTS`; secrets
    `ZER0_GOOGLE_CLIENT_SECRET`, `ZER0_OIDC_SECRET_<NAME>` for each agent (`openssl rand -hex 32`, the same value
    as `<AGENT>_ZER0_CLIENT_SECRET` on the agent). Deploy.
 4. The bootstrap owner signs in at `/login`; roles now decide in Slack. On `/admin/t/smalltech` give agent roles
    (the people who were on `ZER0_AGENT_USERS_<NAME>` lists first). smallTech people get the default roles on their
-   own (domain).
+   own (domain); to get their own roles in Slack each person follows the one-time link Zer0 sends them once.
 5. Agents switch on their side (`<AGENT>_ZER0_ISSUER`, …) and later `<AGENT>_REQUIRE_IDENTITY=true`.

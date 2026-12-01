@@ -75,6 +75,7 @@ jobs:
       ZER0_SIGNING_KEY_ID: ${{ vars.ZER0_SIGNING_KEY_ID }}
       ZER0_DEFAULT_TENANT: ${{ vars.ZER0_DEFAULT_TENANT }}
       ZER0_BOOTSTRAP_OWNERS: ${{ vars.ZER0_BOOTSTRAP_OWNERS }}
+      ZER0_OPERATORS: ${{ vars.ZER0_OPERATORS }}
       ZER0_OIDC_CLIENTS: ${{ vars.ZER0_OIDC_CLIENTS }}
     steps:
       - uses: actions/checkout@v4
