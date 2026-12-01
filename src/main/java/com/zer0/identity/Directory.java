@@ -178,7 +178,47 @@ public class Directory {
                 INSERT INTO agent_role (tenant, user_id, agent, role)
                 SELECT tenant, ?, agent, role FROM tenant_default_role WHERE tenant = ?
                 ON CONFLICT DO NOTHING""").param(userId).param(tenant).update();
+        // Roles an admin set for this email before the person joined win over the defaults, and are used up.
+        jdbc.sql("""
+                INSERT INTO agent_role (tenant, user_id, agent, role)
+                SELECT p.tenant, ?, p.agent, p.role FROM preassigned_role p
+                WHERE p.tenant = ? AND p.email = (SELECT lower(email) FROM app_user WHERE id = ?)
+                ON CONFLICT (tenant, user_id, agent) DO UPDATE SET role = EXCLUDED.role""")
+                .param(userId).param(tenant).param(userId).update();
+        jdbc.sql("DELETE FROM preassigned_role WHERE tenant = ? AND email = (SELECT lower(email) FROM app_user WHERE id = ?)")
+                .param(tenant).param(userId).update();
         return true;
+    }
+
+    /** Agent roles waiting for an email that is not a member yet (see {@link #preassign}). */
+    public record Preassigned(String email, Map<String, String> roles, String assignedBy) {}
+
+    /**
+     * Sets the agent roles this email gets when it joins the tenant (replacing any earlier ones; an empty map clears
+     * them). They apply in {@link #join}, over the default roles. They give no membership by themselves.
+     */
+    @Transactional
+    public void preassign(String tenant, String email, Map<String, String> roles, String assignedBy) {
+        jdbc.sql("DELETE FROM preassigned_role WHERE tenant = ? AND email = ?").param(tenant).param(Roles.lower(email))
+                .update();
+        roles.forEach((agent, role) -> jdbc.sql("""
+                INSERT INTO preassigned_role (tenant, email, agent, role, assigned_by) VALUES (?, ?, ?, ?, ?)""")
+                .param(tenant).param(Roles.lower(email)).param(agent).param(role).param(assignedBy).update());
+    }
+
+    public List<Preassigned> preassigned(String tenant) {
+        Map<String, Map<String, String>> roles = new java.util.TreeMap<>();
+        Map<String, String> by = new LinkedHashMap<>();
+        jdbc.sql("""
+                SELECT p.email, p.agent, p.role, u.email FROM preassigned_role p
+                LEFT JOIN app_user u ON u.id = p.assigned_by WHERE p.tenant = ? ORDER BY p.email, p.agent""")
+                .param(tenant).query(rs -> {
+                    roles.computeIfAbsent(rs.getString(1), k -> new LinkedHashMap<>()).put(rs.getString(2), rs.getString(3));
+                    by.put(rs.getString(1), rs.getString(4));
+                });
+        List<Preassigned> out = new ArrayList<>();
+        roles.forEach((email, r) -> out.add(new Preassigned(email, r, by.get(email))));
+        return out;
     }
 
     /** The outcome of an admin's change to a membership. */

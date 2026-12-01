@@ -183,6 +183,48 @@ class AdminPagesTest {
     }
 
     @Test
+    void preassignedRolesWaitForTheJoinAndWinOverTheDefaults() throws Exception {
+        mvc.perform(form("/admin/t/smalltech/preassign", adminBrowser, "email", "Bhavya@SmallTech.in", "pre.sales0",
+                "admin", "pre.tools0", "", "pre.chatbot0", "editor")).andExpect(status().isSeeOther());
+        assertThat(jdbc.sql("SELECT email || ':' || agent || ':' || role FROM preassigned_role ORDER BY agent")
+                .query(String.class).list()).containsExactly("bhavya@smalltech.in:chatbot0:editor",
+                        "bhavya@smalltech.in:sales0:admin");
+        assertThat(mvc.perform(get("/admin/t/smalltech").cookie(adminBrowser.cookie())).andReturn().getResponse()
+                .getContentAsString()).contains("bhavya@smalltech.in");
+        // Nothing is granted before the person joins; a member cannot set them; a bad role is refused.
+        mvc.perform(form("/admin/t/smalltech/preassign", memberBrowser, "email", "x@smalltech.in", "pre.sales0", "admin"))
+                .andExpect(status().isForbidden());
+        mvc.perform(form("/admin/t/smalltech/preassign", adminBrowser, "email", "y@smalltech.in", "pre.sales0", "god"))
+                .andExpect(status().isSeeOther());
+        assertThat(jdbc.sql("SELECT count(DISTINCT email) FROM preassigned_role").query(Long.class).single()).isEqualTo(1);
+
+        // Joining (here: an accepted invite; domain auto-join uses the same join) applies them over the defaults.
+        String bhavya = IdentityData.user(jdbc, "bhavya@smalltech.in");
+        assertThat(role(bhavya, "sales0")).isNull();
+        mvc.perform(form("/admin/t/smalltech/invites", adminBrowser, "email", "bhavya@smalltech.in", "tenant_role",
+                "member")).andExpect(status().isSeeOther());
+        IdentityData.Browser bb = IdentityData.signIn(jdbc, bhavya);
+        mvc.perform(form("/me/invites/accept", bb, "tenant", "smalltech")).andExpect(status().isSeeOther());
+        assertThat(role(bhavya, "sales0")).isEqualTo("admin");
+        assertThat(role(bhavya, "chatbot0")).isEqualTo("editor");
+        assertThat(role(bhavya, "tools0")).isEqualTo("viewer"); // the default, as none was pre-assigned
+        assertThat(jdbc.sql("SELECT count(*) FROM preassigned_role").query(Long.class).single()).isZero();
+
+        // For someone who is already a member, the form sets their roles directly.
+        mvc.perform(form("/admin/t/smalltech/preassign", adminBrowser, "email", "member@smalltech.in", "pre.sales0",
+                "editor")).andExpect(status().isSeeOther());
+        assertThat(role(member, "sales0")).isEqualTo("editor");
+        assertThat(jdbc.sql("SELECT count(*) FROM preassigned_role").query(Long.class).single()).isZero();
+
+        // Cancel.
+        mvc.perform(form("/admin/t/smalltech/preassign", adminBrowser, "email", "z@smalltech.in", "pre.sales0", "viewer"))
+                .andExpect(status().isSeeOther());
+        mvc.perform(form("/admin/t/smalltech/preassign/cancel", adminBrowser, "email", "z@smalltech.in"))
+                .andExpect(status().isSeeOther());
+        assertThat(jdbc.sql("SELECT count(*) FROM preassigned_role").query(Long.class).single()).isZero();
+    }
+
+    @Test
     void domainAndDefaultRolesAreSettable() throws Exception {
         mvc.perform(form("/admin/t/smalltech/settings", ownerBrowser, "google_domain", "SmallTech.IN",
                 "default.tools0", "viewer", "default.sales0", "editor", "default.cloud0", "")).andExpect(status().isSeeOther());
