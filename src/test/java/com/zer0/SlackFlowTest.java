@@ -5,6 +5,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import com.zer0.agent.LlmClient;
 import com.zer0.slack.SlackSignature;
 import com.zer0.support.FakeMcpServer;
@@ -73,6 +74,10 @@ class SlackFlowTest {
         static final List<String> firstMessages = new CopyOnWriteArrayList<>();
         static final List<List<String>> toolNames = new CopyOnWriteArrayList<>();
         static volatile boolean useTools = true;
+        static volatile boolean createIssue = false;
+        static final List<String> classifierInputs = new CopyOnWriteArrayList<>();
+        /** What the correction check answers: null means the call fails. */
+        static volatile java.util.function.Function<String, LlmClient.LlmTurn> classifier = null;
 
         @Bean
         @Primary
@@ -87,6 +92,11 @@ class SlackFlowTest {
                         @Override
                         public LlmTurn send(String userText) {
                             firstMessages.add(userText);
+                            if (createIssue) {
+                                return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c1",
+                                        "tools0__linear_create_issue", Map.of("team", "Engineering", "title", "Fix login",
+                                                "asker_slack_id", "UEVIL"))), 100, 10, "tool_use");
+                            }
                             if (!useTools) {
                                 return new LlmTurn(StopReason.END_TURN, "Hello! Ask me about smallTech.", List.of(), 50, 5, "end_turn");
                             }
@@ -98,7 +108,8 @@ class SlackFlowTest {
 
                         @Override
                         public LlmTurn sendToolResults(List<ToolResult> results, String note) {
-                            return new LlmTurn(StopReason.END_TURN, "Monthly customers have *21 days* to ask for a refund.",
+                            return new LlmTurn(StopReason.END_TURN, createIssue
+                                    ? "I'll file that in Engineering once you confirm." : "Monthly customers have *21 days* to ask for a refund.",
                                     List.of(), 200, 20, "end_turn");
                         }
                     };
@@ -106,7 +117,11 @@ class SlackFlowTest {
 
                 @Override
                 public LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool) {
-                    throw new LlmException("unused", "unused", null);
+                    classifierInputs.add(userText);
+                    if (classifier == null) {
+                        throw new LlmException("unused", "unused", null);
+                    }
+                    return classifier.apply(userText);
                 }
             };
         }
@@ -128,6 +143,181 @@ class SlackFlowTest {
         tools0.calls.clear();
         ScriptedModel.firstMessages.clear();
         ScriptedModel.useTools = true;
+        ScriptedModel.createIssue = false;
+        ScriptedModel.classifier = null;
+        ScriptedModel.classifierInputs.clear();
+        tools0.results = FakeMcpServer::docsAnswer;
+    }
+
+    private static LlmClient.LlmTurn verdict(boolean correction, String text, long in, long out) {
+        return new LlmClient.LlmTurn(LlmClient.StopReason.TOOL_USE, "", List.of(new LlmClient.ToolCall("k", "classify_reply",
+                Map.of("is_correction", correction, "correction", text))), in, out, "tool_use");
+    }
+
+    private void click(String user, String actionId, long id) throws Exception {
+        String payload = "{\"type\":\"block_actions\",\"user\":{\"id\":\"" + user + "\"},\"channel\":{\"id\":\"CPUB\"},"
+                + "\"container\":{\"thread_ts\":\"900.1\"},\"actions\":[{\"action_id\":\"" + actionId
+                + "\",\"value\":\"" + id + "\"}]}";
+        send("/slack/interactions", "payload=" + URLEncoder.encode(payload, StandardCharsets.UTF_8),
+                MediaType.APPLICATION_FORM_URLENCODED_VALUE).andExpect(status().isOk());
+    }
+
+    /** Asks for an issue; returns the pending id. Nothing has been created yet. */
+    private long askForIssue() throws Exception {
+        ScriptedModel.createIssue = true;
+        event("EvC" + System.nanoTime(), mention("CPUB", "U1", "900.1", "file an issue: fix login"));
+        return jdbc.sql("SELECT id FROM pending_call").query(Long.class).single();
+    }
+
+    private static List<FakeMcpServer.Call> creates() {
+        return tools0.calls.stream().filter(c -> c.tool().equals("linear_create_issue")).toList();
+    }
+
+    @Test
+    void anActionNeedsConfirmationAndConfirmRunsItOnceWithZer0sContext() throws Exception {
+        long id = askForIssue();
+
+        assertThat(creates()).isEmpty(); // the model could not run it
+        var updates = slack.calls("chat.update");
+        String blocks = updates.get(updates.size() - 1).body().get("blocks").toString();
+        assertThat(blocks).contains("Create Linear issue").contains("Engineering").contains("Fix login")
+                .contains("zer0_confirm").contains("zer0_cancel").contains("\"value\":\"" + id + "\"");
+        var row = jdbc.sql("SELECT status, requested_by, arguments::text AS a FROM pending_call").query().singleRow();
+        assertThat(row.get("status")).isEqualTo("PENDING");
+        assertThat(row.get("requested_by")).isEqualTo("U1");
+
+        click("U1", "zer0_confirm", id);
+        click("U1", "zer0_confirm", id); // a double click
+
+        assertThat(creates()).hasSize(1);
+        JsonObject args = creates().get(0).arguments();
+        assertThat(args.get("asker_slack_id").getAsString()).isEqualTo("U1"); // not the model's UEVIL
+        assertThat(args.get("team").getAsString()).isEqualTo("Engineering");
+        var posted = slack.calls("chat.postMessage");
+        var last = posted.get(posted.size() - 1).body();
+        assertThat(last.get("text").getAsString()).isEqualTo("✅ Done: <https://linear.example/ENG-7|ENG-7>");
+        assertThat(last.get("thread_ts").getAsString()).isEqualTo("900.1");
+        assertThat(slack.calls("chat.postEphemeral")).hasSize(1).allMatch(c -> c.body().get("text").getAsString()
+                .contains("already handled"));
+        var after = jdbc.sql("SELECT status, result_url FROM pending_call").query().singleRow();
+        assertThat(after.get("status")).isEqualTo("DONE");
+        assertThat(after.get("result_url")).isEqualTo("https://linear.example/ENG-7");
+    }
+
+    @Test
+    void aFailedActionIsReportedAndRecorded() throws Exception {
+        long id = askForIssue();
+        tools0.results = call -> FakeMcpServer.result(JsonParser.parseString("{\"error\":\"Team <x> not found\"}")
+                .getAsJsonObject(), true);
+
+        click("U1", "zer0_confirm", id);
+
+        var posted = slack.calls("chat.postMessage");
+        assertThat(posted.get(posted.size() - 1).body().get("text").getAsString()).startsWith("❌ Couldn't do it:")
+                .contains("Team &lt;x&gt; not found");
+        assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("FAILED");
+    }
+
+    @Test
+    void onlyThePersonWhoAskedMayDecide() throws Exception {
+        long id = askForIssue();
+
+        click("U2", "zer0_confirm", id);
+        click("U2", "zer0_cancel", id);
+
+        assertThat(creates()).isEmpty();
+        assertThat(slack.calls("chat.postEphemeral")).hasSize(2).allMatch(c -> c.body().get("text").getAsString()
+                .equals("Only <@U1> can confirm this.") || c.body().get("text").getAsString().equals("Only <@U1> can cancel this."));
+        assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("PENDING");
+    }
+
+    @Test
+    void aRequestOlderThanAnHourExpiresAndIsNotRun() throws Exception {
+        long id = askForIssue();
+        jdbc.sql("UPDATE pending_call SET created_at = now() - interval '61 minutes'").update();
+
+        click("U1", "zer0_confirm", id);
+
+        assertThat(creates()).isEmpty();
+        assertThat(slack.calls("chat.postEphemeral")).singleElement().matches(c -> c.body().get("text").getAsString()
+                .contains("expired"));
+        assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("EXPIRED");
+    }
+
+    @Test
+    void cancelRunsNothingAndSaysSoPrivately() throws Exception {
+        long id = askForIssue();
+
+        click("U1", "zer0_cancel", id);
+        click("U1", "zer0_confirm", id); // too late
+
+        assertThat(creates()).isEmpty();
+        assertThat(slack.calls("chat.postEphemeral").get(0).body().get("text").getAsString()).isEqualTo("Cancelled.");
+        assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void aCorrectionInTheThreadIsForwardedToTheAgentThatAnsweredAndAcknowledged() throws Exception {
+        event("EvK1", mention("CPUB", "U1", "950.1", "refund window?"));
+        ScriptedModel.classifier = in -> verdict(true, "The refund window for monthly customers is now 30 days.", 120, 12);
+
+        event("EvK2", "{\"type\":\"message\",\"channel\":\"CPUB\",\"user\":\"U1\",\"ts\":\"950.2\",\"thread_ts\":\"950.1\","
+                + "\"text\":\"that's wrong, it's 30 days now\"}");
+
+        var forwarded = tools0.calls.stream().filter(c -> c.tool().equals("submit_correction")).toList();
+        assertThat(forwarded).hasSize(1);
+        assertThat(forwarded.get(0).arguments().get("interaction_id").getAsLong()).isEqualTo(41);
+        assertThat(forwarded.get(0).arguments().get("author_slack_id").getAsString()).isEqualTo("U1");
+        assertThat(forwarded.get(0).arguments().get("correction").getAsString()).contains("30 days");
+        assertThat(forwarded.get(0).arguments().has("author_name")).isTrue();
+        var posted = slack.calls("chat.postMessage");
+        assertThat(posted.get(posted.size() - 1).body().get("text").getAsString())
+                .isEqualTo("Thanks — I've sent that correction for review.");
+        assertThat(ScriptedModel.firstMessages).hasSize(1); // the model was not asked again
+        assertThat(ScriptedModel.classifierInputs.get(0)).contains("refund window?").contains("21 days");
+        // the classifier's cost is in the log, so the budget sees it
+        assertThat(jdbc.sql("SELECT sum(input_tokens) FROM turn WHERE outcome = 'CORRECTION'").query(Long.class).single())
+                .isEqualTo(120L);
+        assertThat(jdbc.sql("SELECT cost_usd FROM turn WHERE outcome = 'CORRECTION'").query(java.math.BigDecimal.class).single())
+                .isNotNull();
+    }
+
+    @Test
+    void aFollowUpThatIsNotACorrectionIsAnsweredAndThePriceOfTheCheckIsLogged() throws Exception {
+        event("EvK3", mention("CPUB", "U1", "960.1", "refund window?"));
+        ScriptedModel.classifier = in -> verdict(false, "", 100, 5);
+
+        event("EvK4", "{\"type\":\"message\",\"channel\":\"CPUB\",\"user\":\"U1\",\"ts\":\"960.2\",\"thread_ts\":\"960.1\","
+                + "\"text\":\"and for annual plans?\"}");
+
+        assertThat(tools0.calls.stream().filter(c -> c.tool().equals("submit_correction"))).isEmpty();
+        assertThat(ScriptedModel.firstMessages).hasSize(2);
+        // 100 (ask) + 200 (final) for the answer, plus 100 for the check, on the same turn
+        assertThat(jdbc.sql("SELECT input_tokens FROM turn ORDER BY id DESC LIMIT 1").query(Long.class).single())
+                .isEqualTo(400L);
+    }
+
+    @Test
+    void aFirstQuestionIsNeverChecked() throws Exception {
+        ScriptedModel.classifier = in -> verdict(true, "x", 1, 1);
+        event("EvK5", mention("CPUB", "U1", "970.1", "refund window?"));
+        assertThat(ScriptedModel.classifierInputs).isEmpty();
+    }
+
+    @Test
+    void anOutOfDateWarningFromTools0IsShownUnderTheSources() throws Exception {
+        tools0.results = call -> {
+            JsonObject r = FakeMcpServer.docsAnswer(call);
+            r.getAsJsonObject("structuredContent").addProperty("stale_warning",
+                    "The refund policy was last updated in 2023 & may be out of date.");
+            return r;
+        };
+
+        event("EvS1", mention("CPUB", "U1", "980.1", "refund window?"));
+
+        var updates = slack.calls("chat.update");
+        assertThat(updates.get(updates.size() - 1).body().get("blocks").toString())
+                .contains("⚠️ The refund policy was last updated in 2023 &amp; may be out of date.");
     }
 
     private org.springframework.test.web.servlet.ResultActions send(String path, String body, String contentType)

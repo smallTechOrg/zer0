@@ -3,10 +3,14 @@ package com.zer0.slack;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.zer0.agent.CorrectionDetector;
 import com.zer0.agent.Zer0Agent;
 import com.zer0.config.Zer0Properties;
 import com.zer0.log.ConversationLog;
+import com.zer0.log.PendingCallLog;
 import com.zer0.mcp.AgentRegistry;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,9 +41,13 @@ public class SlackHandler {
     private final Zer0Agent agent;
     private final AgentRegistry agents;
     private final Zer0Properties props;
+    private final PendingCallLog pending;
+    private final CorrectionDetector corrections;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
-            AgentRegistry agents, Zer0Properties props) {
+            AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections) {
+        this.pending = pending;
+        this.corrections = corrections;
         this.slack = slack;
         this.audiences = audiences;
         this.conversations = conversations;
@@ -118,6 +126,11 @@ public class SlackHandler {
             post(q, refusal);
             return;
         }
+        // A follow-up in a thread where an agent answered may be a correction of that answer.
+        long[] classifier = {0, 0};
+        if (!q.threadKey().isEmpty() && handledAsCorrection(q, classifier)) {
+            return;
+        }
         String statusTs;
         try {
             statusTs = slack.postMessage(q.channel(), q.replyThreadTs(), THINKING, null);
@@ -138,7 +151,16 @@ public class SlackHandler {
         Zer0Agent.Reply reply = agent.answer(q.text(), conversations.history(conversation, 10), context,
                 throttled(q.channel(), statusTs));
         long turn = conversations.insert(conversation, q.user(), q.text(), reply);
-        boolean shown = reply.outcome() == Zer0Agent.Outcome.REPLIED && show(q.channel(), statusTs, reply, turn);
+        if (classifier[0] + classifier[1] > 0) {
+            conversations.addCost(turn, classifier[0], classifier[1], props.model().cost(classifier[0], classifier[1]));
+        }
+        List<ReplyRenderer.Pending> waiting = new ArrayList<>();
+        if (reply.outcome() == Zer0Agent.Outcome.REPLIED) {
+            for (Zer0Agent.Proposal p : reply.proposals()) {
+                waiting.add(new ReplyRenderer.Pending(pending.insert(turn, q.user(), p), p.summary()));
+            }
+        }
+        boolean shown = reply.outcome() == Zer0Agent.Outcome.REPLIED && show(q.channel(), statusTs, reply, turn, waiting);
         if (!shown) {
             try {
                 slack.updateMessage(q.channel(), statusTs, APOLOGY, null);
@@ -155,9 +177,55 @@ public class SlackHandler {
                 audience.members().size(), ms, reply.error());
     }
 
-    private boolean show(String channel, String ts, Zer0Agent.Reply reply, long turn) {
+    /**
+     * True when the message corrected an earlier answer and was forwarded to the agent that gave it. The classifier's
+     * tokens are put in {@code spent} (input, output) for the caller to add to the turn when it is not a correction.
+     */
+    private boolean handledAsCorrection(Question q, long[] spent) {
+        var last = conversations.latestAgentTurn(q.channel(), q.threadKey());
+        if (last.isEmpty()) {
+            return false;
+        }
+        var turn = last.get();
+        CorrectionDetector.Result verdict = corrections.check(turn.question(), turn.reply(), q.text());
+        if (verdict == null) {
+            return false;
+        }
+        spent[0] = verdict.inputTokens();
+        spent[1] = verdict.outputTokens();
+        if (verdict.correction() == null) {
+            return false;
+        }
+        var interaction = turn.interactions().get(turn.interactions().size() - 1);
+        String name = null;
         try {
-            slack.updateMessage(channel, ts, fallback(reply.text()), ReplyRenderer.render(reply.text(), reply.sources(), turn));
+            name = slack.user(q.user()).name();
+        } catch (RuntimeException e) {
+            log.debug("Correction author name not found: {}", e.getMessage());
+        }
+        JsonObject args = new JsonObject();
+        args.addProperty("interaction_id", interaction.interactionId());
+        args.addProperty("author_slack_id", q.user());
+        args.addProperty("author_name", name == null ? q.user() : name);
+        args.addProperty("correction", verdict.correction());
+        String ack = "Thanks — I've sent that correction for review.";
+        try {
+            agents.callDirect(interaction.server(), "submit_correction", args);
+        } catch (RuntimeException e) {
+            log.warn("Correction could not be forwarded to {}: {}", interaction.server(), e.getMessage());
+            ack = "Sorry, I couldn't send that correction just now. Please try again in a moment.";
+        }
+        conversations.insertCorrection(turn.conversationId(), q.user(), q.text(), ack, spent[0], spent[1],
+                props.model().cost(spent[0], spent[1]));
+        post(q, ack);
+        return true;
+    }
+
+    private boolean show(String channel, String ts, Zer0Agent.Reply reply, long turn,
+            List<ReplyRenderer.Pending> waiting) {
+        try {
+            slack.updateMessage(channel, ts, fallback(reply.text()), ReplyRenderer.render(reply.text(), reply.sources(),
+                    turn, reply.staleWarning(), waiting));
             return true;
         } catch (RuntimeException e) {
             log.warn("Reply layout rejected, sending plain text: channel={} error={}", channel, e.getMessage());
@@ -202,13 +270,17 @@ public class SlackHandler {
 
     // ---- button clicks ----
 
-    /** Handles a {@code block_actions} payload: the feedback buttons. */
+    /** Handles a {@code block_actions} payload: the feedback buttons and Confirm / Cancel. */
     public void interaction(JsonObject payload) {
         if (!"block_actions".equals(text(payload, "type")) || !(payload.get("actions") instanceof JsonArray actions)
                 || actions.isEmpty() || !(actions.get(0) instanceof JsonObject action)) {
             return;
         }
         String actionId = text(action, "action_id");
+        if (ReplyRenderer.CONFIRM.equals(actionId) || ReplyRenderer.CANCEL.equals(actionId)) {
+            decide(payload, action, ReplyRenderer.CONFIRM.equals(actionId));
+            return;
+        }
         String rating = ReplyRenderer.FEEDBACK_UP.equals(actionId) ? "up"
                 : ReplyRenderer.FEEDBACK_DOWN.equals(actionId) ? "down" : null;
         String user = payload.get("user") instanceof JsonObject u ? text(u, "id") : null;
@@ -244,6 +316,94 @@ public class SlackHandler {
             } catch (RuntimeException e) {
                 log.debug("Feedback thanks not shown: {}", e.getMessage());
             }
+        }
+    }
+
+    // ---- confirmation ----
+
+    private void decide(JsonObject payload, JsonObject action, boolean confirm) {
+        String user = payload.get("user") instanceof JsonObject u ? text(u, "id") : null;
+        String channel = payload.get("channel") instanceof JsonObject c ? text(c, "id") : null;
+        JsonObject container = payload.get("container") instanceof JsonObject c ? c : null;
+        String threadTs = text(container, "thread_ts") != null ? text(container, "thread_ts") : text(container, "message_ts");
+        long id;
+        try {
+            id = Long.parseLong(text(action, "value"));
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (user == null || channel == null) {
+            return;
+        }
+        var found = pending.find(id);
+        if (found.isEmpty()) {
+            return;
+        }
+        var call = found.get();
+        if (!call.requestedBy().equals(user)) {
+            ephemeral(channel, threadTs, user, "Only <@" + call.requestedBy() + "> can " + (confirm ? "confirm" : "cancel")
+                    + " this.");
+            return;
+        }
+        if (!pending.claim(id, confirm ? "RUNNING" : "CANCELLED")) {
+            // Not claimable: it expired, or was already decided (a double click).
+            boolean expired = pending.expire(id) || "EXPIRED".equals(pending.find(id).map(PendingCallLog.Pending::status).orElse(""));
+            ephemeral(channel, threadTs, user, expired ? "This request expired. Ask me again if you still want it done."
+                    : "This was already handled.");
+            return;
+        }
+        if (!confirm) {
+            ephemeral(channel, threadTs, user, "Cancelled.");
+            return;
+        }
+        String message;
+        try {
+            McpResultView done = view(agents.callDirect(call.server(), call.tool(), call.arguments()));
+            if (done.error() == null) {
+                pending.finish(id, true, done.url(), null);
+                message = "✅ Done: " + done.link();
+            } else {
+                pending.finish(id, false, null, done.error());
+                message = "❌ Couldn't do it: " + ReplyRenderer.escape(done.error());
+            }
+        } catch (RuntimeException e) {
+            log.warn("Confirmed call failed: pending={} error={}", id, e.getMessage());
+            pending.finish(id, false, null, call.server() + " could not be reached right now.");
+            message = "❌ Couldn't do it: " + ReplyRenderer.escape(call.server() + " could not be reached right now.");
+        }
+        try {
+            slack.postMessage(channel, threadTs, message, null);
+        } catch (RuntimeException e) {
+            log.warn("Outcome could not be posted: channel={} error={}", channel, e.getMessage());
+        }
+    }
+
+    private record McpResultView(String error, String url, String link) {}
+
+    private static McpResultView view(com.zer0.mcp.McpClient.Result result) {
+        if (result.isError()) {
+            String err = text(result.structured(), "error") != null ? text(result.structured(), "error")
+                    : text(result.structured(), "message") != null ? text(result.structured(), "message")
+                    : result.text() == null || result.text().isBlank() ? "the tool reported an error" : result.text();
+            return new McpResultView(err.length() > 300 ? err.substring(0, 299) + "…" : err, null, null);
+        }
+        JsonObject s = result.structured();
+        String url = text(s, "url");
+        String label = text(s, "identifier") != null ? text(s, "identifier") : text(s, "title");
+        if (label == null) {
+            label = "the action";
+        }
+        String safe = ReplyRenderer.escape(label).replace("|", "¦");
+        String link = url != null && url.startsWith("http")
+                ? "<" + url.replace("|", "%7C").replace(">", "%3E") + "|" + safe + ">" : safe;
+        return new McpResultView(null, url, link);
+    }
+
+    private void ephemeral(String channel, String threadTs, String user, String text) {
+        try {
+            slack.postEphemeral(channel, threadTs, user, text);
+        } catch (RuntimeException e) {
+            log.debug("Ephemeral message not shown: {}", e.getMessage());
         }
     }
 

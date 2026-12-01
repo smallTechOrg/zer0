@@ -42,7 +42,8 @@ public class AgentRegistry {
     public static final Set<String> CODE_ONLY = Set.of("record_feedback", "submit_correction");
 
     /** A tool as the model sees it, and where it really lives. */
-    public record ModelTool(String qualifiedName, String server, String tool, ToolSpec spec, Set<String> injected) {}
+    public record ModelTool(String qualifiedName, String server, String tool, ToolSpec spec, Set<String> injected,
+            boolean readOnly) {}
 
     /** What Zer0's code knows about the current question, injected into every call that takes it. */
     public record CallContext(JsonObject audience, JsonObject conversation, String askerSlackId) {}
@@ -135,7 +136,8 @@ public class AgentRegistry {
         }
         String description = "[" + server + "] " + (tool.description() == null ? "" : tool.description());
         return new ModelTool(qualified, server, tool.name(),
-                new ToolSpec(qualified, description, properties, required, false), Set.copyOf(injected));
+                new ToolSpec(qualified, description, properties, required, false), Set.copyOf(injected),
+                tool.readOnly());
     }
 
     public Optional<ModelTool> find(String qualifiedName) {
@@ -144,6 +146,14 @@ public class AgentRegistry {
 
     /** Calls a tool the model chose, with Zer0's own values in every injected argument. */
     public McpClient.Result call(ModelTool tool, Map<String, Object> modelArguments, CallContext context) {
+        return client(tool.server()).callTool(tool.tool(), finalArguments(tool, modelArguments, context));
+    }
+
+    /**
+     * The arguments a call would be sent with: the model's, minus anything it put in an injected argument, plus
+     * Zer0's own values for those. A tool that needs confirmation stores exactly this and runs it later.
+     */
+    public JsonObject finalArguments(ModelTool tool, Map<String, Object> modelArguments, CallContext context) {
         JsonObject args = modelArguments == null ? new JsonObject() : GSON.toJsonTree(modelArguments).getAsJsonObject();
         for (String key : INJECTED) {
             args.remove(key);
@@ -157,7 +167,7 @@ public class AgentRegistry {
         if (tool.injected().contains("asker_slack_id") && context.askerSlackId() != null) {
             args.addProperty("asker_slack_id", context.askerSlackId());
         }
-        return client(tool.server()).callTool(tool.tool(), args);
+        return args;
     }
 
     /** A call made by Zer0's code (feedback, corrections), not by the model. */

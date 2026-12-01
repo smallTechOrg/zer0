@@ -11,13 +11,24 @@ public final class ReplyRenderer {
 
     public static final String FEEDBACK_UP = "zer0_feedback_up";
     public static final String FEEDBACK_DOWN = "zer0_feedback_down";
+    public static final String CONFIRM = "zer0_confirm";
+    public static final String CANCEL = "zer0_cancel";
     static final int SECTION_LIMIT = 2900;
     static final int MAX_SOURCES = 8;
 
     private ReplyRenderer() {}
 
+    /** An action waiting for confirmation: its id (the buttons' value) and its summary (escaped mrkdwn). */
+    public record Pending(long id, String summary) {}
+
     /** The blocks for a reply; {@code turnId} goes into the feedback buttons. */
     public static JsonArray render(String text, List<Zer0Agent.Source> sources, long turnId) {
+        return render(text, sources, turnId, null, List.of());
+    }
+
+    /** As above, with an out-of-date warning under the sources and a Confirm/Cancel block per pending action. */
+    public static JsonArray render(String text, List<Zer0Agent.Source> sources, long turnId, String staleWarning,
+            List<Pending> pending) {
         JsonArray blocks = new JsonArray();
         for (String chunk : chunks(text, SECTION_LIMIT)) {
             blocks.add(section(chunk));
@@ -37,12 +48,25 @@ public final class ReplyRenderer {
                 line.append(s.url() != null && s.url().startsWith("http") ? "<" + s.url().replace("|", "%7C")
                         .replace(">", "%3E") + "|" + title.replace("|", "¦") + ">" : title);
             }
-            JsonObject context = new JsonObject();
-            context.addProperty("type", "context");
-            JsonArray elements = new JsonArray();
-            elements.add(mrkdwn(line.length() > 2900 ? line.substring(0, 2899) + "…" : line.toString()));
-            context.add("elements", elements);
-            blocks.add(context);
+            blocks.add(context(line.length() > 2900 ? line.substring(0, 2899) + "…" : line.toString()));
+        }
+        if (staleWarning != null && !staleWarning.isBlank()) {
+            String warning = "⚠️ " + escape(staleWarning);
+            blocks.add(context(warning.length() > 2900 ? warning.substring(0, 2899) + "…" : warning));
+        }
+        for (Pending p : pending) {
+            JsonObject confirm = new JsonObject();
+            confirm.addProperty("type", "actions");
+            confirm.addProperty("block_id", "zer0_pending_" + p.id());
+            JsonArray choices = new JsonArray();
+            JsonObject yes = button("Confirm", CONFIRM, p.id());
+            yes.addProperty("style", "primary");
+            choices.add(yes);
+            choices.add(button("Cancel", CANCEL, p.id()));
+            confirm.add("elements", choices);
+            blocks.add(section(p.summary().length() > SECTION_LIMIT ? p.summary().substring(0, SECTION_LIMIT - 1) + "…"
+                    : p.summary()));
+            blocks.add(confirm);
         }
         JsonObject actions = new JsonObject();
         actions.addProperty("type", "actions");
@@ -78,6 +102,15 @@ public final class ReplyRenderer {
             out.add(rest.isBlank() ? " " : rest);
         }
         return out.size() > 40 ? out.subList(0, 40) : out;
+    }
+
+    private static JsonObject context(String text) {
+        JsonObject context = new JsonObject();
+        context.addProperty("type", "context");
+        JsonArray elements = new JsonArray();
+        elements.add(mrkdwn(text));
+        context.add("elements", elements);
+        return context;
     }
 
     private static JsonObject section(String text) {

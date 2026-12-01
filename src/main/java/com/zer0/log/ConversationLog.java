@@ -20,7 +20,8 @@ public class ConversationLog {
     private static final Gson GSON = new Gson();
 
     /** A logged turn, for feedback. */
-    public record Turn(long id, long conversationId, List<Zer0Agent.AgentInteraction> interactions) {}
+    public record Turn(long id, long conversationId, List<Zer0Agent.AgentInteraction> interactions, String question,
+            String reply) {}
 
     private final JdbcClient jdbc;
 
@@ -96,7 +97,7 @@ public class ConversationLog {
         return jdbc.sql("SELECT id, conversation_id, agent_interactions::text AS ai FROM turn WHERE id = :id")
                 .param("id", turnId)
                 .query((rs, n) -> new Turn(rs.getLong("id"), rs.getLong("conversation_id"),
-                        List.of(GSON.fromJson(rs.getString("ai"), Zer0Agent.AgentInteraction[].class))))
+                        List.of(GSON.fromJson(rs.getString("ai"), Zer0Agent.AgentInteraction[].class)), null, null))
                 .optional();
     }
 
@@ -108,6 +109,44 @@ public class ConversationLog {
                         ON CONFLICT (turn_id, slack_user_id) DO UPDATE SET rating = EXCLUDED.rating, created_at = now()
                         """)
                 .param("t", turnId).param("u", slackUserId).param("r", rating).update() == 1;
+    }
+
+    /** The thread's newest replied turn that an agent logged an interaction for, or empty. */
+    public Optional<Turn> latestAgentTurn(String channelId, String threadTs) {
+        return jdbc.sql("""
+                        SELECT t.id, t.conversation_id, t.agent_interactions::text AS ai, t.question, t.reply
+                        FROM turn t JOIN conversation c ON c.id = t.conversation_id
+                        WHERE c.channel_id = :c AND c.thread_ts = :t AND t.outcome = 'REPLIED'
+                          AND jsonb_array_length(t.agent_interactions) > 0
+                        ORDER BY t.id DESC LIMIT 1
+                        """)
+                .param("c", channelId).param("t", threadTs)
+                .query((rs, n) -> new Turn(rs.getLong("id"), rs.getLong("conversation_id"),
+                        List.of(GSON.fromJson(rs.getString("ai"), Zer0Agent.AgentInteraction[].class)),
+                        rs.getString("question"), rs.getString("reply")))
+                .optional();
+    }
+
+    /** Adds model cost (e.g. the correction classifier's) to a turn, so the monthly budget sees it. */
+    public void addCost(long turnId, long inputTokens, long outputTokens, BigDecimal costUsd) {
+        jdbc.sql("""
+                        UPDATE turn SET input_tokens = input_tokens + :i, output_tokens = output_tokens + :o,
+                                        cost_usd = cost_usd + :c WHERE id = :id
+                        """)
+                .param("i", inputTokens).param("o", outputTokens).param("c", costUsd).param("id", turnId).update();
+    }
+
+    /** A message that was a correction of an earlier answer: logged as its own turn, carrying the classifier's cost. */
+    public long insertCorrection(long conversationId, String slackUserId, String text, String ack, long inputTokens,
+            long outputTokens, BigDecimal costUsd) {
+        return jdbc.sql("""
+                        INSERT INTO turn (conversation_id, slack_user_id, question, reply, outcome, input_tokens,
+                                          output_tokens, cost_usd)
+                        VALUES (:c, :u, :q, :r, 'CORRECTION', :i, :o, :cost) RETURNING id
+                        """)
+                .param("c", conversationId).param("u", slackUserId).param("q", text).param("r", ack)
+                .param("i", inputTokens).param("o", outputTokens).param("cost", costUsd)
+                .query(Long.class).single();
     }
 
     /** Zer0's own model spend this calendar month (UTC), in USD. */

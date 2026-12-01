@@ -57,7 +57,8 @@ public class AnthropicLlmClient implements LlmClient {
                 .outputConfig(OutputConfig.builder().effort(OutputConfig.Effort.LOW).build())
                 .system(systemPrompt)
                 .addUserMessage(userText)
-                .addTool(toTool(tool));
+                .addTool(toTool(tool))
+                .toolChoice(com.anthropic.models.messages.ToolChoiceTool.builder().name(tool.name()).build());
         Message response;
         try {
             response = client().messages().create(params.build());

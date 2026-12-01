@@ -45,11 +45,17 @@ public class Zer0Agent {
     /** One tool call, for the log. */
     public record ToolUse(String tool, boolean error, long durationMs) {}
 
+    /**
+     * An action a tool would take that waits for the person's confirmation. {@code arguments} are exactly what will be
+     * sent (injected context included); {@code summary} is Slack mrkdwn, already escaped.
+     */
+    public record Proposal(String server, String tool, JsonObject arguments, String summary) {}
+
     public enum Outcome { REPLIED, ERROR }
 
     public record Reply(Outcome outcome, String text, List<Source> sources, List<AgentInteraction> interactions,
             List<ToolUse> tools, long inputTokens, long outputTokens, BigDecimal costUsd, BigDecimal agentCostUsd,
-            int steps, String error) {}
+            int steps, String error, List<Proposal> proposals, String staleWarning) {}
 
     /** Status lines for the person waiting, e.g. "Asking tools0…". */
     public interface Progress {
@@ -114,6 +120,8 @@ public class Zer0Agent {
         private long outputTokens;
         private BigDecimal agentCost = BigDecimal.ZERO;
         private int steps;
+        private final List<Proposal> proposals = new ArrayList<>();
+        private String staleWarning;
 
         Run(CallContext context, Progress progress) {
             this.context = context;
@@ -167,6 +175,9 @@ public class Zer0Agent {
                 tools.add(new ToolUse(call.name(), true, 0));
                 return new ToolResult(call.id(), "Unknown tool " + call.name() + ".", true);
             }
+            if (!tool.get().readOnly()) {
+                return propose(call, tool.get());
+            }
             progress.onStatus(status(tool.get()));
             long t0 = System.nanoTime();
             try {
@@ -183,6 +194,19 @@ public class Zer0Agent {
                 log.warn("Agent tool {} failed: {}", call.name(), e.getMessage());
                 return new ToolResult(call.id(), tool.get().server() + " could not be reached right now.", true);
             }
+        }
+
+        /** A tool that changes something is never run by the model: it is recorded for the person to confirm. */
+        private ToolResult propose(ToolCall call, ModelTool tool) {
+            JsonObject args = agents.finalArguments(tool, call.input(), context);
+            boolean duplicate = proposals.stream().anyMatch(p -> p.server().equals(tool.server())
+                    && p.tool().equals(tool.tool()) && p.arguments().equals(args));
+            if (!duplicate) {
+                proposals.add(new Proposal(tool.server(), tool.tool(), args, ProposalSummary.of(tool.tool(), args)));
+            }
+            tools.add(new ToolUse(call.name(), false, 0));
+            return new ToolResult(call.id(), "Not done yet: the person must confirm first. A Confirm button is shown "
+                    + "under your reply; tell them briefly what will happen.", false);
         }
 
         private String status(ModelTool tool) {
@@ -202,6 +226,9 @@ public class Zer0Agent {
             }
             if (s.get("interaction_id") != null && s.get("interaction_id").isJsonPrimitive()) {
                 interactions.add(new AgentInteraction(tool.server(), s.get("interaction_id").getAsLong()));
+            }
+            if (staleWarning == null && text(s, "stale_warning") != null && !text(s, "stale_warning").isBlank()) {
+                staleWarning = text(s, "stale_warning").strip();
             }
             if (s.get("cost_usd") != null && s.get("cost_usd").isJsonPrimitive()) {
                 try {
@@ -229,7 +256,8 @@ public class Zer0Agent {
             long ms = (System.nanoTime() - started) / 1_000_000;
             BigDecimal cost = settings.cost(inputTokens, outputTokens);
             return new Reply(outcome, text, List.copyOf(sources.values()), List.copyOf(interactions),
-                    List.copyOf(tools), inputTokens, outputTokens, cost, agentCost, steps, error);
+                    List.copyOf(tools), inputTokens, outputTokens, cost, agentCost, steps, error,
+                    List.copyOf(proposals), staleWarning);
         }
     }
 
