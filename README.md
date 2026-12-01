@@ -91,7 +91,7 @@ grant agent roles on `/admin`. Until that first owner signs in, Slack access wor
 (`ZER0_AGENT_USERS_<NAME>`); from then on, roles decide. Each person links their Slack user once through the
 one-time link Zer0 sends them privately in Slack (confirmed after Google sign-in with the same email as their Slack
 profile; needs the bot scope `users:read.email`, in `slack/manifest.yml`). Until then, people of the tenant's domain
-get only the default roles.
+whom Zer0 does not know yet get only the default roles; invitations are accepted on `/me`.
 
 ## Recent turns and ratings
 

@@ -15,7 +15,8 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
   `viewer`; the check is in code (`AskerAccess.agents` → `AgentRegistry.modelToolsOf`): a tool of an agent the
   asker may not use is not in the list given to the model, so it cannot be called, and the system prompt names only
   the allowed agents. Someone without a linked account gets no agents, except the tenant's default roles when their
-  Slack email is in the tenant's domain (as `slack:<team>:<user>`, `linked: false`), and a private one-time link.
+  Slack email is in the tenant's domain and unknown to Zer0 (as `slack:<team>:<user>`, `linked: false`, no `email`),
+  and a private one-time link.
   While a tenant has never had an owner, the legacy lists `ZER0_AGENT_USERS_<NAME>` (unset = everyone) decide
   instead (bootstrap fallback); a tenant that lost all its owners gets no agents. Confirm re-checks `editor`. tools0 additionally filters
   by the conversation's audience.

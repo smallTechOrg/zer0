@@ -123,11 +123,16 @@ REQUIRE_IDENTITY false/true; and for web sign-in: state/nonce mismatch, PKCE, co
 - **Token response:** `access_token` (opaque, random, accepted nowhere), `token_type: Bearer`, `expires_in: 300`,
   `scope`, `id_token`. There is no userinfo endpoint: everything is in the ID token.
 - **Unlinked Slack users.** A Slack email alone never makes anyone a Zer0 user. A Slack user who has not linked their
-  account (below) but whose Slack email is in the tenant's auto-join domain gets only the tenant's **default member
-  roles**, and their MCP identity token has `sub` = `slack:<team id>:<Slack user id>` (never a Zer0 user id),
-  `linked: false`, and the **Slack profile email** (Slack-verified, not Google-verified). Every MCP identity token
-  for a linked person has `linked: true`. Agents that key local data by `sub` should not create durable per-person
-  data for `linked: false` tokens. `linked` is an extra claim; the contract's claims are unchanged.
+  account (below) gets the tenant's **default member roles** only when their Slack email is in the tenant's
+  auto-join domain, **no Zer0 account has that email** (otherwise that account's membership and roles decide, after
+  linking; a removed or downgraded person gets nothing meanwhile), and an admin **never removed that email** from
+  the tenant (`tenant_removed_email`). Their MCP identity token has `sub` = `slack:<team id>:<Slack user id>`
+  (never a Zer0 user id), `linked: false`, **no `email` claim**, and the unverified Slack profile email in
+  `slack_email` (for display only). Every MCP identity token for a linked person has `linked: true` and the verified
+  `email`. `linked` and `slack_email` are extra claims; the contract's claims are unchanged.
+- **Agents key people on `sub` only.** They must never match or merge people by email when `linked` is false (and
+  never by `slack_email`), and should not create durable per-person data for `linked: false` tokens. Email is only
+  meaningful for linked people.
 - **Signing key:** one active RS256 key (`ZER0_SIGNING_KEY`, `kid` = `ZER0_SIGNING_KEY_ID` or the JWK thumbprint),
   published alone in the JWKS. Rotation: set a new key and kid; agents refetch on the unknown `kid`; tokens signed
   with the old key stop verifying, which is harmless because every token lives ≤ 300 s and is used at once.
@@ -179,7 +184,8 @@ moment: access removed since the code was issued gives `invalid_grant`. HTTPS re
 | `app_user` | `id` (`u_` + 20 random chars), `google_sub` (unique; null until the first Google sign-in), `email` (unique, case-insensitive), `name`, `picture`, `created_at`, `last_login_at` |
 | `membership` | (tenant, user, `tenant_role` owner / admin / member) |
 | `agent_role` | (tenant, user, agent, role viewer / editor / admin); removed with the membership |
-| `invite` | (tenant, lower-case email, tenant role, invited by): applied at the first sign-in, otherwise accepted on My access |
+| `invite` | (tenant, lower-case email, tenant role, invited by): accepted or declined by the person on My access |
+| `tenant_removed_email` | (tenant, lower-case email) an admin removed; such an email never gets default roles through Slack (V5) |
 | `slack_workspace` | team id → tenant |
 | `slack_user_link` | (team id, Slack user id) → user; made only by a confirmed one-time link (V4 removed earlier links) |
 | `slack_link_code` | one-time Slack link codes (hash only), team id, Slack user id, Slack email, 60 min, single use |
@@ -198,8 +204,8 @@ Any Google account may sign in. Then:
 
 1. Find the person by Google `sub`; else by email when that row has no `sub` yet (rows from before this design);
    else create one. An email already tied to another `sub` is refused ("ask a Zer0 admin").
-2. At the **first** sign-in only, pending invites for the email become memberships with the tenant's default roles.
-   Invites that arrive later are accepted (or declined) on My access.
+2. Pending invites are **never** applied by signing in, not even the first time: the person accepts (or declines)
+   each one on My access, and then gets the invited role with the tenant's default roles.
 3. At the first sign-in only, domain auto-join: when Google's `hd` claim (Workspace accounts only) equals a
    tenant's `google_domain` and the email is in that domain, the person joins as `member` with the default roles.
    Someone an admin removes stays removed.
@@ -228,9 +234,13 @@ For each Slack question (and each button click) `AskerAccess` works out:
   most once an hour per person), the code is 32 random bytes stored as SHA-256 in `slack_link_code`, valid 60
   minutes, single use, bound to team id, Slack user id and the Slack profile email. The person opens it, signs in
   with Google, and confirms (POST with CSRF token); it works only when their Google email equals that Slack email
-  (otherwise the code stays unused). Matching emails never link anything by themselves.
-- **Roles**: a linked person's `agent_role` rows; an unlinked person whose Slack email is in the tenant's domain gets
-  the tenant's default roles under the pseudo subject `slack:<team>:<user>`; anyone else none.
+  (otherwise the code stays unused). The confirmation page shows the Slack display name, avatar and workspace name
+  with the warning "Only continue if you just asked Zer0 in Slack and this is your Slack account", and the Slack
+  profile is read again on the page and at confirmation: it must still be in the same workspace, have the same email
+  and not be a guest or Slack Connect user, or nothing is linked. Matching emails never link anything by themselves.
+- **Roles**: a linked person's `agent_role` rows; an unlinked person whose Slack email is in the tenant's domain,
+  unknown to Zer0 and never removed from the tenant, gets the tenant's default roles under the pseudo subject
+  `slack:<team>:<user>`; anyone else none.
 
 The model is offered an agent's tools only when the person has at least `viewer` on it (and the system prompt
 names only those agents). Every `tools/call` to an agent, including confirmed actions, 👍/👎 forwarding and
