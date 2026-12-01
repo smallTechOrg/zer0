@@ -49,7 +49,7 @@ GitHub environment `production`:
 | `ZER0_MCP_TOKEN_TOOLS0` | secret | created on hosted tools0's Admin → Agents page |
 | `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0` | secret, optional | the value set as `<AGENT>_MCP_TOKEN` on that agent's Cloud Run service; an agent is added to Zer0 only when its token is set |
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
-| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 is `https://sales0.smalltech.in/mcp`, since it only accepts its own host; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
+| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 and cloud0 use their domains, `https://sales0.smalltech.in/mcp` and `https://cloud0.smalltech.in/mcp`; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
 `https://zer0-870371939888.us-central1.run.app` (`zer0.smalltech.in` is the zer0 website on GitHub Pages; pick
