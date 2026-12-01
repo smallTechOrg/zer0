@@ -12,7 +12,14 @@
 /spec/
 /deploy/
 /slack/
-README.md
+/README.md
 src/test
 *.log
 .DS_Store
+# The website (web/ = zer0-frontend-web submodule): sources go in, local build output does not.
+/web/.git
+/web/code/node_modules/
+/web/code/.next/
+/web/code/out/
+/web/code/.env
+/src/main/resources/site/

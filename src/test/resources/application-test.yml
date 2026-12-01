@@ -8,6 +8,9 @@ spring:
       maximum-pool-size: 4
 
 zer0:
+  # No website unless a test points this at its fixture (StaticSiteTest).
+  site:
+    location: ""
   database:
     auto-create: false
   model:

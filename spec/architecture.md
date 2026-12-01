@@ -27,8 +27,10 @@ src/main/java/com/zer0/
   web/          HealthController, AdminController (/admin/turns, /admin/feedback/summary), AuthController
                 (/login, Google callback, /logout), OidcProviderController (discovery, JWKS, authorize, token),
                 MeController (/me, invitations), SlackLinkController (/link/slack), AdminPagesController (/admin
-                pages), Html, WebAuth, SecurityHeadersFilter
+                pages), Html, WebAuth, SecurityHeadersFilter, AppHeadersInterceptor, StaticSite +
+                StaticSiteController (the website)
 src/main/resources/db/migration/   Flyway V1..
+web/            git submodule smallTechOrg/zer0-frontend-web: the zer0.smalltech.in website (Next.js app in web/code)
 ```
 
 ## Request flow
@@ -50,6 +52,39 @@ src/main/resources/db/migration/   Flyway V1..
 Zer0 signs people in with Google, keeps tenants, members and per-agent roles, is the OIDC provider of the agents'
 web sign-in and sends a signed identity with every agent call. Contract, tables, endpoints, pages and rollout:
 `spec/identity.md`.
+
+## Website
+
+zer0.smalltech.in is one Cloud Run service: the Zer0 app and the website. The website's code lives in
+smallTechOrg/zer0-frontend-web and is pinned as the submodule `web/` (bumped by hand or by `bump-site.yml`). Formerly
+it was published from that repo to GitHub Pages; that deployment is retired once DNS points at Cloud Run.
+
+- **Build:** the Dockerfile's `web` stage (node:22.16.0, the version the Pages workflow used) runs `npm ci` and
+  `npx next build` in `web/code` (`output: "export"`) and fails with a clear message when the submodule is not
+  checked out. `web/code/out` is copied to `src/main/resources/site` before `mvn package`, so it is in the jar at
+  `classpath:/site/`. Build arg `NEXT_PUBLIC_API_URL` (default empty: nothing in the current site reads it). Maven
+  and the tests never need Node.
+- **Location:** `ZER0_SITE_LOCATION` (default `classpath:/site/`; e.g. `file:web/code/out/` locally). Missing or empty:
+  the app runs without pages (`/` is the short sign-in page, other unknown paths a plain 404). `StaticSite` lists the
+  files once at start; a request can only reach a listed file.
+- **Routing:** `StaticSiteController` maps `GET /**`, the least specific pattern, so every app route wins. Rules as
+  GitHub Pages for a Next export: `/` → index.html; `/x` → file `x`, else `x.html`, else 301 to `/x/` when
+  `x/index.html` exists; `/x/` → `x/index.html`, else `x.html`; anything else → 404.html, status 404. `GET /` is also
+  in `StaticSiteController`: signed in → `/me` (as before), otherwise the site's home.
+- **Paths.** Site: `/`, `/about`, `/pricing`, `/industry`, `/sales`, `/support`, `/signup`, `/embed` and `/dashboard`,
+  `/dashboard/d` (both forward to chatbot0), `/404`, the `.txt` RSC payloads, `/_next/**`, `/embed.js`,
+  `/st-analytics.js`, `/icon.svg`, `/favicon.ico`, `/apple-icon.png`, `/opengraph-image`, `/sitemap.xml`,
+  `/robots.txt`, `/logo*.svg`, `/send.svg`, `/google6770a8f1244f6a6a.html` (Search Console). App: `/login`,
+  `/logout`, `/me`, `/me/invites/*`, `/admin/**` (pages, `/admin/turns`, `/admin/feedback/summary`),
+  `/oauth2/authorize`, `/oauth2/token`, `/.well-known/openid-configuration`, `/.well-known/jwks.json`,
+  `/auth/google/callback`, `/link/slack`, `/slack/events`, `/slack/interactions`, `/health`, `/error`. No actuator.
+  The only shared path is `/` (handled as above). A GET on a POST-only app path gets the site's 404.
+- **Headers:** every response: `X-Content-Type-Options: nosniff`, HSTS on HTTPS (`SecurityHeadersFilter`). App
+  routes also get `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` (`AppHeadersInterceptor`), and their
+  HTML pages a strict CSP with `frame-ancestors 'none'` (`Html`). The website gets nothing more, as on GitHub Pages
+  (no CSP, framable). Cache: `/_next/static/**` one year, immutable (content-hashed names); pages (`.html`, `.txt`)
+  60 s; other files 10 minutes (as GitHub Pages); the 404 page `no-cache`. `Last-Modified` and 304s; gzip
+  (`server.compression`).
 
 ## Admin endpoints (read-only)
 
