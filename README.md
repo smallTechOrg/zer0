@@ -48,6 +48,7 @@ GitHub environment `production`:
 | `ZER0_ANTHROPIC_API_KEY` | secret | or `ZER0_LLM_BASE_URL` + `ZER0_LLM_MODEL` (variables) + `ZER0_LLM_API_KEY` (secret) |
 | `ZER0_MCP_TOKEN_TOOLS0` | secret | created on hosted tools0's Admin → Agents page |
 | `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0` | secret, optional | the value set as `<AGENT>_MCP_TOKEN` on that agent's Cloud Run service; an agent is added to Zer0 only when its token is set |
+| `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | comma-separated Slack user ids who may use that agent; unset = everyone who can message Zer0. An agent a person may not use is not offered to the model for their question |
 | `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
 | `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0-870371939888.us-central1.run.app/mcp` plus each agent above whose token is set, at `https://<service>-870371939888.us-central1.run.app/mcp` (sales0 is `https://sales0.smalltech.in/mcp`, since it only accepts its own host; services: `sales0`, `cloud0`, `router0-gateway`, `zero-sales-agent`) |
 

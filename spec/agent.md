@@ -9,6 +9,11 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
   minutes; exposed to the model as `<server>__<tool>`. Arguments that carry access (`audience`, `conversation`,
   `asker_slack_id`) are removed from the schema the model sees and filled in by code. Tools meant for code
   (`record_feedback`, `submit_correction`) are not offered to the model.
+- **Who may use an agent:** `ZER0_AGENT_USERS_<NAME>` lists the Slack user ids allowed to use that agent; unset means
+  everyone. The check is in code (`AgentRegistry.modelTools(askerSlackId)`): a tool of an agent the asker may not use is
+  not in the list given to the model, so it cannot be called, and the system prompt names only the allowed agents.
+  tools0 additionally filters by the conversation's audience; the other agents (sales0, cloud0, router0, chatbot0) have
+  only this per-user list.
 - **Grounding:** the system prompt tells the model to answer company questions only from tool results, to keep
   tools0's wording of facts, to say when tools0 found nothing, and never to invent links. Sources shown to people
   come from tools0's citations, not from the model.
