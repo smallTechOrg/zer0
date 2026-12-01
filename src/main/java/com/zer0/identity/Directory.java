@@ -1,0 +1,316 @@
+package com.zer0.identity;
+
+import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
+
+/** Tenants, people, memberships, agent roles, invites and Slack links in Postgres (V3__identity.sql). */
+@Repository
+public class Directory {
+
+    public record Tenant(String slug, String name, String googleDomain) {}
+
+    public record AppUser(String id, String googleSub, String email, String name, String picture,
+            OffsetDateTime lastLoginAt) {
+
+        /** True once the person has signed in with Google (rows made from an invite or Slack have no sub). */
+        public boolean signedIn() {
+            return googleSub != null;
+        }
+    }
+
+    public record Membership(String tenant, String tenantName, String tenantRole) {}
+
+    /** A member of a tenant with their agent roles (agent to role). */
+    public record Member(AppUser user, String tenantRole, Map<String, String> roles) {}
+
+    public record Invite(String email, String tenantRole, String invitedBy, OffsetDateTime createdAt) {}
+
+    public record SlackLink(String teamId, String slackUserId, String tenant) {}
+
+    private final JdbcClient jdbc;
+
+    public Directory(JdbcClient jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    // ---- tenants ----
+
+    public Optional<Tenant> tenant(String slug) {
+        return jdbc.sql("SELECT slug, name, google_domain FROM tenant WHERE slug = ?").param(slug)
+                .query((rs, i) -> new Tenant(rs.getString(1), rs.getString(2), rs.getString(3))).optional();
+    }
+
+    /** Creates the tenant when it does not exist yet (name = slug, no auto-join domain). */
+    public void ensureTenant(String slug) {
+        jdbc.sql("INSERT INTO tenant (slug, name) VALUES (?, ?) ON CONFLICT DO NOTHING").param(slug).param(slug).update();
+    }
+
+    /** Tenants whose auto-join domain is this one. */
+    public List<Tenant> tenantsByDomain(String domain) {
+        if (domain == null || domain.isBlank()) {
+            return List.of();
+        }
+        return jdbc.sql("SELECT slug, name, google_domain FROM tenant WHERE google_domain = ? ORDER BY slug")
+                .param(Roles.lower(domain))
+                .query((rs, i) -> new Tenant(rs.getString(1), rs.getString(2), rs.getString(3))).list();
+    }
+
+    public void setDomain(String tenant, String domain) {
+        jdbc.sql("UPDATE tenant SET google_domain = ? WHERE slug = ?")
+                .param(domain == null || domain.isBlank() ? null : Roles.lower(domain)).param(tenant).update();
+    }
+
+    public Map<String, String> defaultRoles(String tenant) {
+        Map<String, String> out = new LinkedHashMap<>();
+        jdbc.sql("SELECT agent, role FROM tenant_default_role WHERE tenant = ? ORDER BY agent").param(tenant)
+                .query(rs -> {
+                    out.put(rs.getString(1), rs.getString(2));
+                });
+        return out;
+    }
+
+    @Transactional
+    public void setDefaultRoles(String tenant, Map<String, String> roles) {
+        jdbc.sql("DELETE FROM tenant_default_role WHERE tenant = ?").param(tenant).update();
+        roles.forEach((agent, role) -> {
+            if (Roles.validAgentName(agent) && Roles.validAgentRole(role)) {
+                jdbc.sql("INSERT INTO tenant_default_role (tenant, agent, role) VALUES (?, ?, ?)")
+                        .param(tenant).param(agent).param(role).update();
+            }
+        });
+    }
+
+    /** True once the tenant has an owner; until then Zer0 keeps the legacy per-agent Slack lists for it. */
+    public boolean hasOwner(String tenant) {
+        return jdbc.sql("SELECT count(*) FROM membership WHERE tenant = ? AND tenant_role = 'owner'").param(tenant)
+                .query(Long.class).single() > 0;
+    }
+
+    public long ownerCount(String tenant) {
+        return jdbc.sql("SELECT count(*) FROM membership WHERE tenant = ? AND tenant_role = 'owner'").param(tenant)
+                .query(Long.class).single();
+    }
+
+    // ---- people ----
+
+    private static final String USER_COLUMNS = "id, google_sub, email, name, picture, last_login_at";
+
+    private static AppUser user(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new AppUser(rs.getString("id"), rs.getString("google_sub"), rs.getString("email"), rs.getString("name"),
+                rs.getString("picture"), rs.getObject("last_login_at", OffsetDateTime.class));
+    }
+
+    public Optional<AppUser> user(String id) {
+        return jdbc.sql("SELECT " + USER_COLUMNS + " FROM app_user WHERE id = ?").param(id)
+                .query((rs, i) -> user(rs)).optional();
+    }
+
+    public Optional<AppUser> userBySub(String sub) {
+        return jdbc.sql("SELECT " + USER_COLUMNS + " FROM app_user WHERE google_sub = ?").param(sub)
+                .query((rs, i) -> user(rs)).optional();
+    }
+
+    public Optional<AppUser> userByEmail(String email) {
+        return jdbc.sql("SELECT " + USER_COLUMNS + " FROM app_user WHERE lower(email) = ?").param(Roles.lower(email))
+                .query((rs, i) -> user(rs)).optional();
+    }
+
+    /** A new person; {@code googleSub} null for one made from an invite match or a Slack profile. */
+    public AppUser createUser(String googleSub, String email, String name, String picture) {
+        String id = Secrets.userId();
+        jdbc.sql("INSERT INTO app_user (id, google_sub, email, name, picture, last_login_at) VALUES (?, ?, ?, ?, ?, ?)")
+                .param(id).param(googleSub).param(email.strip()).param(name).param(picture)
+                .param(googleSub == null ? null : OffsetDateTime.now()).update();
+        return user(id).orElseThrow();
+    }
+
+    /** Records a Google sign-in: the sub (first time), current email, name and picture, and the time. */
+    public void recordLogin(String id, String googleSub, String email, String name, String picture) {
+        jdbc.sql("UPDATE app_user SET google_sub = ?, email = ?, name = coalesce(?, name), picture = ?, "
+                + "last_login_at = now() WHERE id = ?")
+                .param(googleSub).param(email.strip()).param(name).param(picture).param(id).update();
+    }
+
+    // ---- memberships and roles ----
+
+    public List<Membership> memberships(String userId) {
+        return jdbc.sql("""
+                SELECT m.tenant, t.name, m.tenant_role FROM membership m JOIN tenant t ON t.slug = m.tenant
+                WHERE m.user_id = ? ORDER BY m.tenant""").param(userId)
+                .query((rs, i) -> new Membership(rs.getString(1), rs.getString(2), rs.getString(3))).list();
+    }
+
+    public Optional<String> tenantRole(String tenant, String userId) {
+        return jdbc.sql("SELECT tenant_role FROM membership WHERE tenant = ? AND user_id = ?").param(tenant)
+                .param(userId).query(String.class).optional();
+    }
+
+    /**
+     * Makes the person a member when they are not one yet, with the tenant's default agent roles. Returns true when
+     * a membership was created. An existing membership is left as it is.
+     */
+    @Transactional
+    public boolean join(String tenant, String userId, String tenantRole) {
+        int added = jdbc.sql("INSERT INTO membership (tenant, user_id, tenant_role) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+                .param(tenant).param(userId).param(tenantRole).update();
+        if (added == 0) {
+            return false;
+        }
+        jdbc.sql("""
+                INSERT INTO agent_role (tenant, user_id, agent, role)
+                SELECT tenant, ?, agent, role FROM tenant_default_role WHERE tenant = ?
+                ON CONFLICT DO NOTHING""").param(userId).param(tenant).update();
+        return true;
+    }
+
+    public void setTenantRole(String tenant, String userId, String tenantRole) {
+        jdbc.sql("UPDATE membership SET tenant_role = ? WHERE tenant = ? AND user_id = ?").param(tenantRole)
+                .param(tenant).param(userId).update();
+    }
+
+    public void removeMember(String tenant, String userId) {
+        jdbc.sql("DELETE FROM membership WHERE tenant = ? AND user_id = ?").param(tenant).param(userId).update();
+    }
+
+    /** This person's roles per agent in the tenant (none when not a member). */
+    public Map<String, String> agentRoles(String tenant, String userId) {
+        Map<String, String> out = new LinkedHashMap<>();
+        jdbc.sql("SELECT agent, role FROM agent_role WHERE tenant = ? AND user_id = ? ORDER BY agent").param(tenant)
+                .param(userId).query(rs -> {
+                    out.put(rs.getString(1), rs.getString(2));
+                });
+        return out;
+    }
+
+    /** Sets (or, with a null role, removes) a person's role for an agent. The person must be a member. */
+    public void setAgentRole(String tenant, String userId, String agent, String role) {
+        if (role == null) {
+            jdbc.sql("DELETE FROM agent_role WHERE tenant = ? AND user_id = ? AND agent = ?").param(tenant)
+                    .param(userId).param(agent).update();
+        } else {
+            jdbc.sql("""
+                    INSERT INTO agent_role (tenant, user_id, agent, role) VALUES (?, ?, ?, ?)
+                    ON CONFLICT (tenant, user_id, agent) DO UPDATE SET role = EXCLUDED.role""")
+                    .param(tenant).param(userId).param(agent).param(role).update();
+        }
+    }
+
+    public List<Member> members(String tenant) {
+        List<Member> out = new ArrayList<>();
+        Map<String, Map<String, String>> roles = new LinkedHashMap<>();
+        jdbc.sql("SELECT user_id, agent, role FROM agent_role WHERE tenant = ?").param(tenant).query(rs -> {
+            roles.computeIfAbsent(rs.getString(1), k -> new LinkedHashMap<>()).put(rs.getString(2), rs.getString(3));
+        });
+        jdbc.sql("""
+                SELECT u.id, u.google_sub, u.email, u.name, u.picture, u.last_login_at, m.tenant_role
+                FROM membership m JOIN app_user u ON u.id = m.user_id WHERE m.tenant = ? ORDER BY lower(u.email)""")
+                .param(tenant).query(rs -> {
+                    AppUser u = user(rs);
+                    out.add(new Member(u, rs.getString("tenant_role"), roles.getOrDefault(u.id(), Map.of())));
+                });
+        return out;
+    }
+
+    /** Every agent named in the tenant's roles or default roles. */
+    public List<String> agentsInUse(String tenant) {
+        return jdbc.sql("""
+                SELECT agent FROM agent_role WHERE tenant = ? UNION SELECT agent FROM tenant_default_role WHERE tenant = ?
+                ORDER BY 1""").param(tenant).param(tenant).query(String.class).list();
+    }
+
+    // ---- invites ----
+
+    public void invite(String tenant, String email, String tenantRole, String invitedBy) {
+        jdbc.sql("""
+                INSERT INTO invite (tenant, email, tenant_role, invited_by) VALUES (?, ?, ?, ?)
+                ON CONFLICT (tenant, email) DO UPDATE SET tenant_role = EXCLUDED.tenant_role,
+                    invited_by = EXCLUDED.invited_by, created_at = now()""")
+                .param(tenant).param(Roles.lower(email)).param(tenantRole).param(invitedBy).update();
+    }
+
+    public List<Invite> invites(String tenant) {
+        return jdbc.sql("""
+                SELECT i.email, i.tenant_role, u.email AS by, i.created_at FROM invite i
+                LEFT JOIN app_user u ON u.id = i.invited_by WHERE i.tenant = ? ORDER BY i.email""").param(tenant)
+                .query((rs, n) -> new Invite(rs.getString(1), rs.getString(2), rs.getString(3),
+                        rs.getObject(4, OffsetDateTime.class))).list();
+    }
+
+    public void cancelInvite(String tenant, String email) {
+        jdbc.sql("DELETE FROM invite WHERE tenant = ? AND email = ?").param(tenant).param(Roles.lower(email)).update();
+    }
+
+    public boolean hasInvite(String email) {
+        return jdbc.sql("SELECT count(*) FROM invite WHERE email = ?").param(Roles.lower(email)).query(Long.class)
+                .single() > 0;
+    }
+
+    /** Turns every pending invite for this email into a membership (with default roles) and removes it. */
+    @Transactional
+    public List<String> acceptInvites(String userId, String email) {
+        record Pending(String tenant, String tenantRole) {}
+        List<Pending> pending = jdbc.sql("SELECT tenant, tenant_role FROM invite WHERE email = ? FOR UPDATE")
+                .param(Roles.lower(email)).query((rs, n) -> new Pending(rs.getString(1), rs.getString(2))).list();
+        List<String> joined = new ArrayList<>();
+        for (Pending p : pending) {
+            if (join(p.tenant(), userId, p.tenantRole())) {
+                joined.add(p.tenant());
+            }
+            jdbc.sql("DELETE FROM invite WHERE tenant = ? AND email = ?").param(p.tenant()).param(Roles.lower(email)).update();
+        }
+        return joined;
+    }
+
+    // ---- Slack ----
+
+    public Optional<String> workspaceTenant(String teamId) {
+        return jdbc.sql("SELECT tenant FROM slack_workspace WHERE team_id = ?").param(teamId).query(String.class)
+                .optional();
+    }
+
+    /**
+     * Links a workspace Zer0 has not seen before to the default tenant, but only while that tenant has no workspace:
+     * the first workspace seen claims it, any later unknown workspace stays unlinked. Returns the tenant, if linked.
+     */
+    @Transactional
+    public Optional<String> claimWorkspace(String teamId, String defaultTenant) {
+        Optional<String> known = workspaceTenant(teamId);
+        if (known.isPresent()) {
+            return known;
+        }
+        jdbc.sql("SELECT slug FROM tenant WHERE slug = ? FOR UPDATE").param(defaultTenant).query(String.class).optional();
+        long taken = jdbc.sql("SELECT count(*) FROM slack_workspace WHERE tenant = ?").param(defaultTenant)
+                .query(Long.class).single();
+        if (taken > 0 || tenant(defaultTenant).isEmpty()) {
+            return Optional.empty();
+        }
+        jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES (?, ?) ON CONFLICT DO NOTHING").param(teamId)
+                .param(defaultTenant).update();
+        return workspaceTenant(teamId);
+    }
+
+    public Optional<String> linkedUser(String teamId, String slackUserId) {
+        return jdbc.sql("SELECT user_id FROM slack_user_link WHERE team_id = ? AND slack_user_id = ?").param(teamId)
+                .param(slackUserId).query(String.class).optional();
+    }
+
+    public void link(String teamId, String slackUserId, String userId) {
+        jdbc.sql("INSERT INTO slack_user_link (team_id, slack_user_id, user_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+                .param(teamId).param(slackUserId).param(userId).update();
+    }
+
+    public List<SlackLink> links(String userId) {
+        return jdbc.sql("""
+                SELECT l.team_id, l.slack_user_id, w.tenant FROM slack_user_link l
+                LEFT JOIN slack_workspace w ON w.team_id = l.team_id WHERE l.user_id = ? ORDER BY l.team_id""")
+                .param(userId).query((rs, i) -> new SlackLink(rs.getString(1), rs.getString(2), rs.getString(3)))
+                .list();
+    }
+}

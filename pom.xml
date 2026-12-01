@@ -17,6 +17,7 @@
 	<properties>
 		<java.version>25</java.version>
 		<anthropic.version>3.9.0</anthropic.version>
+		<nimbus-jose-jwt.version>10.9.1</nimbus-jose-jwt.version>
 	</properties>
 
 	<dependencies>
@@ -44,6 +45,13 @@
 		<dependency>
 			<groupId>com.google.code.gson</groupId>
 			<artifactId>gson</artifactId>
+		</dependency>
+
+		<!-- JWT signing and verification (Zer0 as OIDC provider; Google sign-in) -->
+		<dependency>
+			<groupId>com.nimbusds</groupId>
+			<artifactId>nimbus-jose-jwt</artifactId>
+			<version>${nimbus-jose-jwt.version}</version>
 		</dependency>
 
 		<!-- LLM -->

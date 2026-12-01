@@ -42,6 +42,7 @@ class AdminControllerTest {
     @BeforeEach
     void reset() {
         jdbc.sql("TRUNCATE feedback, turn, conversation RESTART IDENTITY CASCADE").update();
+        com.zer0.support.IdentityData.reset(jdbc);
     }
 
     @Test

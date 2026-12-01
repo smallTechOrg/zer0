@@ -7,7 +7,8 @@ import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /** Every Zer0 setting, bound from {@code zer0.*} (environment variables ZER0_*). */
 @ConfigurationProperties(prefix = "zer0")
-public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken) {
+public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
+        Identity identity) {
 
     public record Model(String anthropicApiKey, String anthropicModel, String baseUrl, String model, String apiKey,
             BigDecimal inputPricePerMtok, BigDecimal outputPricePerMtok, int maxSteps) {
@@ -45,6 +46,57 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
     }
 
     public record Mcp(String servers) {}
+
+    /**
+     * Zer0 as the identity hub (spec/identity.md). {@code publicUrl} is the issuer and the base of every link Zer0
+     * gives out; {@code signingKey} a PKCS#8 RSA private key in PEM (an ephemeral one is generated when empty).
+     */
+    public record Identity(String publicUrl, String defaultTenant, String bootstrapOwners, String signingKey,
+            String signingKeyId, String oidcClients, Google google) {
+
+        /** The issuer: the public URL without a trailing slash. */
+        public String issuer() {
+            String url = hasText(publicUrl) ? publicUrl.strip() : "http://localhost:8090";
+            while (url.endsWith("/")) {
+                url = url.substring(0, url.length() - 1);
+            }
+            return url;
+        }
+
+        public String tenant() {
+            return hasText(defaultTenant) ? defaultTenant.strip().toLowerCase(java.util.Locale.ROOT) : "smalltech";
+        }
+
+        /** ZER0_BOOTSTRAP_OWNERS as lower-case emails. */
+        public java.util.Set<String> bootstrapOwnerEmails() {
+            java.util.Set<String> out = new java.util.LinkedHashSet<>();
+            if (bootstrapOwners != null) {
+                for (String e : bootstrapOwners.split(",")) {
+                    if (!e.isBlank()) {
+                        out.add(e.strip().toLowerCase(java.util.Locale.ROOT));
+                    }
+                }
+            }
+            return out;
+        }
+
+        public boolean googleConfigured() {
+            return google != null && google.configured();
+        }
+    }
+
+    /** Google as Zer0's own sign-in. The endpoints default to Google's and are overridden only in tests. */
+    public record Google(String clientId, String clientSecret, String issuer, String authorizationUri,
+            String tokenUri, String jwksUri) {
+
+        public boolean configured() {
+            return hasText(clientId) && hasText(clientSecret);
+        }
+    }
+
+    public Identity identity() {
+        return identity != null ? identity : new Identity(null, null, null, null, null, null, null);
+    }
 
     /** True when ZER0_ADMIN_TOKEN is set; without it the /admin endpoints answer 401 to everyone. */
     public boolean adminEnabled() {
