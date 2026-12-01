@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Zer0 hosted deploy: Cloud Run service `zer0` (scale to zero, Slack events over HTTP) and a database role on the
+# Zer0 hosted deploy: Cloud Run service `zer0` (one instance always on: every agent sign-in goes through it; Slack events over HTTP) and a database role on the
 # EXISTING Cloud SQL instance (the app creates its database `zer0` at first boot).
 #
 #   deploy/deploy.sh                 DRY RUN (default): prints every command, executes nothing
@@ -128,7 +128,7 @@ step_db_user() {
 }
 
 step_deploy() {
-  note "step: deploy (Cloud Build from ./Dockerfile, then Cloud Run; scale to zero, request-based CPU, Slack requests held open)"
+  note "step: deploy (Cloud Build from ./Dockerfile, then Cloud Run; one warm instance, request-based CPU, Slack requests held open)"
   for f in .gcloudignore .dockerignore; do
     if grep -qxF '.env' "$f" && grep -qxF '.env.*' "$f"; then note "ok: $f excludes .env and .env.*"; else
       echo "ERROR: $f does not exclude .env / .env.*; refusing to continue" >&2; exit 1; fi
@@ -143,7 +143,7 @@ step_deploy() {
   run "gcloud run deploy $SERVICE --project $PROJECT --region $REGION --source . \\
     --service-account $SA \\
     --allow-unauthenticated --no-default-url --port 8080 \\
-    --min-instances 0 --max-instances 1 --timeout 300 --concurrency 20 --cpu 1 --memory 1Gi --cpu-boost \\
+    --min-instances 1 --max-instances 1 --timeout 300 --concurrency 20 --cpu 1 --memory 1Gi --cpu-boost \\
     --network default --subnet default --vpc-egress private-ranges-only \\
     --startup-probe 'httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=10,periodSeconds=10,timeoutSeconds=5,failureThreshold=18' \\
     --env-vars-file \"\$ENVFILE\""
