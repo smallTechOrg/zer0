@@ -22,9 +22,9 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * Read-only views of the log for the owner: recent turns with their ratings, and rating counts per agent. The
- * answers contain people's questions and Zer0's replies, so every request needs
- * {@code Authorization: Bearer <ZER0_ADMIN_TOKEN>}; when that setting is empty the endpoints are disabled (401 for
- * everyone). The token is never logged.
+ * answers contain people's questions and Zer0's replies, so every request needs either
+ * {@code Authorization: Bearer <ZER0_ADMIN_TOKEN>} (scripts; an empty setting disables this path) or a Zer0
+ * sign-in as owner or admin of the default tenant (browsers). Otherwise 401. The token is never logged.
  */
 @RestController
 public class AdminController {
@@ -36,18 +36,21 @@ public class AdminController {
 
     private final Zer0Properties props;
     private final ConversationLog conversations;
+    private final WebAuth auth;
 
-    public AdminController(Zer0Properties props, ConversationLog conversations) {
+    public AdminController(Zer0Properties props, ConversationLog conversations, WebAuth auth) {
         this.props = props;
         this.conversations = conversations;
+        this.auth = auth;
     }
 
     @GetMapping("/admin/turns")
-    public ResponseEntity<?> turns(@RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String auth,
+    public ResponseEntity<?> turns(@RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String header,
+            jakarta.servlet.http.HttpServletRequest request,
             @RequestParam(name = "limit", required = false) String limit,
             @RequestParam(name = "rating", required = false) String rating,
             @RequestParam(name = "since", required = false) String since) {
-        if (!authorized(auth)) {
+        if (!authorized(header) && !signedInAdmin(request)) {
             return unauthorized();
         }
         int max = DEFAULT_LIMIT;
@@ -77,8 +80,9 @@ public class AdminController {
 
     @GetMapping("/admin/feedback/summary")
     public ResponseEntity<?> feedbackSummary(
-            @RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String auth) {
-        if (!authorized(auth)) {
+            @RequestHeader(name = HttpHeaders.AUTHORIZATION, required = false) String header,
+            jakarta.servlet.http.HttpServletRequest request) {
+        if (!authorized(header) && !signedInAdmin(request)) {
             return unauthorized();
         }
         Map<String, Object> out = new LinkedHashMap<>();
@@ -93,6 +97,11 @@ public class AdminController {
             return LocalDate.parse(since).atStartOfDay().atOffset(ZoneOffset.UTC);
         }
         return OffsetDateTime.parse(since);
+    }
+
+    /** A browser signed in to Zer0 as an owner or admin of the default tenant (the workspace whose turns these are). */
+    private boolean signedInAdmin(jakarta.servlet.http.HttpServletRequest request) {
+        return auth.session(request).map(s -> auth.managesTenant(s, auth.defaultTenant())).orElse(false);
     }
 
     /** True only when a token is configured and the request carries exactly it. */

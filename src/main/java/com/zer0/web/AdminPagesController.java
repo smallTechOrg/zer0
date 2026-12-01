@@ -1,0 +1,528 @@
+package com.zer0.web;
+
+import com.zer0.identity.Directory;
+import com.zer0.identity.OidcClients;
+import com.zer0.identity.Roles;
+import com.zer0.identity.WebSessions;
+import com.zer0.mcp.AgentRegistry;
+import jakarta.servlet.http.HttpServletRequest;
+import java.util.Arrays;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeSet;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
+
+/**
+ * Admin pages for tenant owners and admins: members, invites, tenant roles, the per-agent role grid, domain
+ * auto-join with default roles; and, for owners of the default tenant, the agents' OIDC clients. Every POST needs
+ * the session's CSRF token; every change is logged by id (never a secret).
+ */
+@RestController
+public class AdminPagesController {
+
+    private static final Logger log = LoggerFactory.getLogger(AdminPagesController.class);
+    private static final Map<String, String> MESSAGES = Map.ofEntries(
+            Map.entry("saved", "Saved."),
+            Map.entry("invited", "Invitation saved. It applies when that email signs in (or is already applied)."),
+            Map.entry("removed", "Removed."),
+            Map.entry("last-owner", "An organisation needs at least one owner."),
+            Map.entry("owners-only", "Only an owner can change owners."),
+            Map.entry("bad-email", "That is not an email address."),
+            Map.entry("bad-input", "Some values were not valid and were skipped."),
+            Map.entry("exists", "A client with that name already exists."),
+            Map.entry("env-managed", "This client is configured by the environment (ZER0_OIDC_CLIENTS / ZER0_OIDC_SECRET_*)."));
+
+    private final WebAuth auth;
+    private final Directory directory;
+    private final OidcClients clients;
+    private final AgentRegistry agents;
+    private final String issuer;
+
+    public AdminPagesController(WebAuth auth, Directory directory, OidcClients clients, AgentRegistry agents,
+            com.zer0.config.Zer0Properties props) {
+        this.issuer = props.identity().issuer();
+        this.auth = auth;
+        this.directory = directory;
+        this.clients = clients;
+        this.agents = agents;
+    }
+
+    // ---- access checks ----
+
+    private sealed interface Gate permits Allowed, Refused {}
+
+    private record Allowed(WebSessions.Session session) implements Gate {}
+
+    private record Refused(ResponseEntity<String> response) implements Gate {}
+
+    /** GET: sign in first, then owner/admin of the tenant (or operator when tenant is null). */
+    private Gate gateGet(HttpServletRequest request, String tenant) {
+        var session = auth.session(request);
+        if (session.isEmpty()) {
+            return new Refused(Html.redirect(WebAuth.loginFor(request)));
+        }
+        return check(session.get(), tenant);
+    }
+
+    /** POST: a session, its CSRF token, and owner/admin of the tenant (or operator). Never a redirect to sign in. */
+    private Gate gatePost(HttpServletRequest request, String tenant, String csrf) {
+        var session = auth.session(request);
+        if (session.isEmpty() || !WebSessions.csrfValid(session.get(), csrf)) {
+            return new Refused(Html.page(HttpStatus.FORBIDDEN, "Not allowed",
+                    "<p class=\"err\">Your session or this form has expired. Go back, reload and try again.</p>"));
+        }
+        return check(session.get(), tenant);
+    }
+
+    private Gate check(WebSessions.Session session, String tenant) {
+        boolean ok = tenant == null ? auth.operator(session)
+                : Roles.validSlug(tenant) && auth.managesTenant(session, tenant);
+        if (!ok) {
+            return new Refused(Html.page(HttpStatus.FORBIDDEN, "Not allowed",
+                    "<p>You are not an admin here.</p>", Html.nav(auth.managesAny(session))));
+        }
+        return new Allowed(session);
+    }
+
+    private static String message(String key) {
+        String text = key == null ? null : MESSAGES.get(key);
+        return text == null ? "" : "<p class=\"note\"><b>" + Html.e(text) + "</b></p>";
+    }
+
+    // ---- index ----
+
+    @GetMapping("/admin")
+    public ResponseEntity<String> index(HttpServletRequest request) {
+        var session = auth.session(request);
+        if (session.isEmpty()) {
+            return Html.redirect(WebAuth.loginFor(request));
+        }
+        var managed = directory.memberships(session.get().user().id()).stream()
+                .filter(m -> Roles.manages(m.tenantRole())).toList();
+        boolean operator = auth.operator(session.get());
+        if (managed.isEmpty()) {
+            return Html.page(HttpStatus.FORBIDDEN, "Not allowed", "<p>You are not an admin of any organisation.</p>",
+                    Html.nav(false));
+        }
+        StringBuilder body = new StringBuilder("<h2>Organisations</h2><ul>");
+        for (var m : managed) {
+            body.append("<li><a href=\"/admin/t/").append(Html.e(m.tenant())).append("\">").append(Html.e(m.tenantName()))
+                    .append("</a> <span class=\"note\">(").append(Html.e(m.tenantRole())).append(")</span></li>");
+        }
+        body.append("</ul>");
+        if (operator) {
+            body.append("<h2>Zer0</h2><ul><li><a href=\"/admin/clients\">Agents' sign-in (OIDC clients)</a></li>")
+                    .append("<li><a href=\"/admin/turns?limit=50\">Recent turns (JSON)</a></li>")
+                    .append("<li><a href=\"/admin/feedback/summary\">Ratings summary (JSON)</a></li></ul>");
+        }
+        return Html.page(HttpStatus.OK, "Admin", body.toString(), Html.nav(true));
+    }
+
+    // ---- one tenant ----
+
+    /** The agents an admin can give roles for: configured MCP agents, OIDC clients and any already in use. */
+    private List<String> agentNames(String tenant) {
+        TreeSet<String> names = new TreeSet<>(agents.servers());
+        clients.all().forEach(c -> names.add(c.clientId()));
+        names.addAll(directory.agentsInUse(tenant));
+        return List.copyOf(names);
+    }
+
+    @GetMapping("/admin/t/{tenant}")
+    public ResponseEntity<String> tenant(@PathVariable String tenant, @RequestParam(name = "msg", required = false) String msg,
+            HttpServletRequest request) {
+        Gate gate = gateGet(request, tenant);
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        Directory.Tenant t = directory.tenant(tenant).orElseThrow();
+        boolean owner = auth.ownsTenant(session, tenant);
+        List<Directory.Member> members = directory.members(tenant);
+        List<String> agentList = agentNames(tenant);
+        String base = "/admin/t/" + Html.e(tenant);
+        StringBuilder b = new StringBuilder(message(msg));
+
+        b.append("<h2>Members</h2><table><tr><th>Person</th><th>Signed in</th><th>Organisation role</th><th></th></tr>");
+        for (Directory.Member m : members) {
+            boolean editable = owner || !"owner".equals(m.tenantRole());
+            b.append("<tr><td>").append(Html.e(m.user().email()))
+                    .append(m.user().name() == null ? "" : "<br><span class=\"note\">" + Html.e(m.user().name()) + "</span>")
+                    .append("</td><td>").append(m.user().signedIn() ? "yes" : "not yet").append("</td><td>");
+            if (editable) {
+                b.append("<form class=\"inline\" method=\"post\" action=\"").append(base).append("/members/role\">")
+                        .append(Html.csrf(session)).append("<input type=\"hidden\" name=\"user\" value=\"")
+                        .append(Html.e(m.user().id())).append("\">")
+                        .append(select("tenant_role", owner ? Roles.TENANT_ROLES : List.of("member", "admin"),
+                                m.tenantRole(), false))
+                        .append(" <button>Change</button></form>");
+            } else {
+                b.append(Html.e(m.tenantRole()));
+            }
+            b.append("</td><td>");
+            if (editable) {
+                b.append("<form class=\"inline\" method=\"post\" action=\"").append(base).append("/members/remove\">")
+                        .append(Html.csrf(session)).append("<input type=\"hidden\" name=\"user\" value=\"")
+                        .append(Html.e(m.user().id())).append("\"><button>Remove</button></form>");
+            }
+            b.append("</td></tr>");
+        }
+        b.append("</table>");
+
+        b.append("<h2>Invite</h2><form method=\"post\" action=\"").append(base).append("/invites\">")
+                .append(Html.csrf(session))
+                .append("<input type=\"email\" name=\"email\" required placeholder=\"name@example.com\" size=\"32\"> ")
+                .append(select("tenant_role", owner ? Roles.TENANT_ROLES : List.of("member", "admin"), "member", false))
+                .append(" <button>Invite</button></form><p class=\"note\">The person joins at their first Google "
+                        + "sign-in (or when Zer0 sees their email in Slack) with the default agent roles below.</p>");
+        var invites = directory.invites(tenant);
+        if (!invites.isEmpty()) {
+            b.append("<table><tr><th>Pending invite</th><th>Role</th><th>By</th><th></th></tr>");
+            for (Directory.Invite i : invites) {
+                b.append("<tr><td>").append(Html.e(i.email())).append("</td><td>").append(Html.e(i.tenantRole()))
+                        .append("</td><td>").append(Html.e(i.invitedBy() == null ? "-" : i.invitedBy()))
+                        .append("</td><td><form class=\"inline\" method=\"post\" action=\"").append(base)
+                        .append("/invites/cancel\">").append(Html.csrf(session))
+                        .append("<input type=\"hidden\" name=\"email\" value=\"").append(Html.e(i.email()))
+                        .append("\"><button>Cancel</button></form></td></tr>");
+            }
+            b.append("</table>");
+        }
+
+        b.append("<h2>Agent roles</h2>");
+        if (members.isEmpty() || agentList.isEmpty()) {
+            b.append("<p>No members or no agents yet.</p>");
+        } else {
+            b.append("<form method=\"post\" action=\"").append(base).append("/roles\">").append(Html.csrf(session))
+                    .append("<table><tr><th>Person</th>");
+            agentList.forEach(a -> b.append("<th>").append(Html.e(a)).append("</th>"));
+            b.append("</tr>");
+            for (Directory.Member m : members) {
+                b.append("<tr><td>").append(Html.e(m.user().email())).append("</td>");
+                for (String a : agentList) {
+                    b.append("<td>").append(select("role." + m.user().id() + "." + a, Roles.AGENT_ROLES,
+                            m.roles().get(a), true)).append("</td>");
+                }
+                b.append("</tr>");
+            }
+            b.append("</table><button>Save roles</button></form>");
+        }
+
+        b.append("<h2>Auto-join and default roles</h2><form method=\"post\" action=\"").append(base)
+                .append("/settings\">").append(Html.csrf(session))
+                .append("<p>Google domain <input name=\"google_domain\" value=\"").append(Html.e(t.googleDomain()))
+                .append("\" placeholder=\"example.com\"> <span class=\"note\">Google Workspace accounts of this "
+                        + "domain join as members at first sign-in; empty = nobody joins by themselves.</span></p>"
+                        + "<table><tr><th>Agent</th><th>Default role for new members</th></tr>");
+        Map<String, String> defaults = directory.defaultRoles(tenant);
+        for (String a : agentList) {
+            b.append("<tr><td>").append(Html.e(a)).append("</td><td>")
+                    .append(select("default." + a, Roles.AGENT_ROLES, defaults.get(a), true)).append("</td></tr>");
+        }
+        b.append("</table><button>Save</button></form>");
+        return Html.page(HttpStatus.OK, t.name() + " · Admin", b.toString(), Html.nav(true));
+    }
+
+    private static String select(String name, List<String> options, String selected, boolean allowNone) {
+        StringBuilder s = new StringBuilder("<select name=\"").append(Html.e(name)).append("\">");
+        if (allowNone) {
+            s.append("<option value=\"\"").append(selected == null ? " selected" : "").append(">none</option>");
+        }
+        for (String o : options) {
+            s.append("<option value=\"").append(Html.e(o)).append("\"").append(o.equals(selected) ? " selected" : "")
+                    .append(">").append(Html.e(o)).append("</option>");
+        }
+        return s.append("</select>").toString();
+    }
+
+    private static ResponseEntity<String> back(String tenant, String msg) {
+        return ResponseEntity.status(HttpStatus.SEE_OTHER)
+                .location(java.net.URI.create("/admin/t/" + tenant + "?msg=" + msg)).body("");
+    }
+
+    @PostMapping("/admin/t/{tenant}/members/role")
+    public ResponseEntity<String> setTenantRole(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        String user = form.get("user");
+        String role = form.get("tenant_role");
+        Optional<String> current = user == null ? Optional.empty() : directory.tenantRole(tenant, user);
+        if (current.isEmpty() || !Roles.validTenantRole(role)) {
+            return back(tenant, "bad-input");
+        }
+        boolean owner = auth.ownsTenant(session, tenant);
+        if (!owner && ("owner".equals(role) || "owner".equals(current.get()))) {
+            return back(tenant, "owners-only");
+        }
+        if ("owner".equals(current.get()) && !"owner".equals(role) && directory.ownerCount(tenant) <= 1) {
+            return back(tenant, "last-owner");
+        }
+        directory.setTenantRole(tenant, user, role);
+        log.info("Admin {} set tenant role of {} in {} to {}", session.user().id(), user, tenant, role);
+        return back(tenant, "saved");
+    }
+
+    @PostMapping("/admin/t/{tenant}/members/remove")
+    public ResponseEntity<String> removeMember(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        String user = form.get("user");
+        Optional<String> current = user == null ? Optional.empty() : directory.tenantRole(tenant, user);
+        if (current.isEmpty()) {
+            return back(tenant, "bad-input");
+        }
+        if ("owner".equals(current.get())) {
+            if (!auth.ownsTenant(session, tenant)) {
+                return back(tenant, "owners-only");
+            }
+            if (directory.ownerCount(tenant) <= 1) {
+                return back(tenant, "last-owner");
+            }
+        }
+        directory.removeMember(tenant, user);
+        log.info("Admin {} removed {} from {}", session.user().id(), user, tenant);
+        return back(tenant, "removed");
+    }
+
+    @PostMapping("/admin/t/{tenant}/invites")
+    public ResponseEntity<String> invite(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        String email = Roles.lower(form.get("email"));
+        String role = form.getOrDefault("tenant_role", "member");
+        if (email == null || !email.matches("[^@\\s]+@[^@\\s]+\\.[^@\\s]+") || email.length() > 254) {
+            return back(tenant, "bad-email");
+        }
+        if (!Roles.validTenantRole(role)) {
+            return back(tenant, "bad-input");
+        }
+        if ("owner".equals(role) && !auth.ownsTenant(session, tenant)) {
+            return back(tenant, "owners-only");
+        }
+        // Someone Zer0 already knows joins now; anyone else when they first sign in.
+        Optional<Directory.AppUser> known = directory.userByEmail(email);
+        if (known.isPresent()) {
+            directory.join(tenant, known.get().id(), role);
+        } else {
+            directory.invite(tenant, email, role, session.user().id());
+        }
+        log.info("Admin {} invited a person to {} as {}", session.user().id(), tenant, role);
+        return back(tenant, "invited");
+    }
+
+    @PostMapping("/admin/t/{tenant}/invites/cancel")
+    public ResponseEntity<String> cancelInvite(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        if (form.get("email") != null) {
+            directory.cancelInvite(tenant, form.get("email"));
+        }
+        return back(tenant, "removed");
+    }
+
+    /** The grid: fields {@code role.<user id>.<agent>} = viewer | editor | admin | "" (none). */
+    @PostMapping("/admin/t/{tenant}/roles")
+    public ResponseEntity<String> roles(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        boolean skipped = false;
+        for (var e : form.entrySet()) {
+            if (!e.getKey().startsWith("role.")) {
+                continue;
+            }
+            String rest = e.getKey().substring(5);
+            int dot = rest.lastIndexOf('.');
+            String user = dot > 0 ? rest.substring(0, dot) : null;
+            String agent = dot > 0 ? rest.substring(dot + 1) : null;
+            String role = e.getValue() == null || e.getValue().isBlank() ? null : e.getValue();
+            if (user == null || !Roles.validAgentName(agent) || (role != null && !Roles.validAgentRole(role))
+                    || directory.tenantRole(tenant, user).isEmpty()) {
+                skipped = true;
+                continue;
+            }
+            String before = directory.agentRoles(tenant, user).get(agent);
+            if (!java.util.Objects.equals(before, role)) {
+                directory.setAgentRole(tenant, user, agent, role);
+                log.info("Admin {} set role of {} for {} in {} to {}", session.user().id(), user, agent, tenant,
+                        role == null ? "none" : role);
+            }
+        }
+        return back(tenant, skipped ? "bad-input" : "saved");
+    }
+
+    @PostMapping("/admin/t/{tenant}/settings")
+    public ResponseEntity<String> settings(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        String domain = Roles.lower(form.get("google_domain"));
+        boolean bad = false;
+        if (domain != null && !domain.isEmpty() && !domain.matches("[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+")) {
+            bad = true;
+        } else {
+            directory.setDomain(tenant, domain);
+        }
+        Map<String, String> defaults = new LinkedHashMap<>();
+        for (var e : form.entrySet()) {
+            if (e.getKey().startsWith("default.") && e.getValue() != null && !e.getValue().isBlank()) {
+                String agent = e.getKey().substring(8);
+                if (Roles.validAgentName(agent) && Roles.validAgentRole(e.getValue())) {
+                    defaults.put(agent, e.getValue());
+                } else {
+                    bad = true;
+                }
+            }
+        }
+        directory.setDefaultRoles(tenant, defaults);
+        log.info("Admin {} changed auto-join settings of {}: domain={} defaults={}", session.user().id(), tenant,
+                domain, defaults);
+        return back(tenant, bad ? "bad-input" : "saved");
+    }
+
+    // ---- OIDC clients (operators) ----
+
+    @GetMapping("/admin/clients")
+    public ResponseEntity<String> clientsPage(@RequestParam(name = "msg", required = false) String msg,
+            HttpServletRequest request) {
+        Gate gate = gateGet(request, null);
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        return clientsPage(((Allowed) gate).session(), message(msg), null);
+    }
+
+    private ResponseEntity<String> clientsPage(WebSessions.Session session, String note, String shownSecret) {
+        StringBuilder b = new StringBuilder(note);
+        if (shownSecret != null) {
+            b.append(shownSecret);
+        }
+        b.append("<p class=\"note\">Each agent signs people in through Zer0 as an OIDC client (client_id = agent "
+                + "name). Discovery: <code>").append(Html.e(issuer))
+                .append("/.well-known/openid-configuration</code>.</p>");
+        b.append("<table><tr><th>Client</th><th>Redirect URIs (exact)</th><th>Secret</th><th></th></tr>");
+        for (OidcClients.Client c : clients.all()) {
+            b.append("<tr><td>").append(Html.e(c.clientId())).append(c.fromEnv() ? "<br><span class=\"note\">from "
+                    + "ZER0_OIDC_CLIENTS</span>" : "").append("</td><td>");
+            if (c.fromEnv()) {
+                c.redirectUris().forEach(u -> b.append(Html.e(u)).append("<br>"));
+            } else {
+                b.append("<form method=\"post\" action=\"/admin/clients/").append(Html.e(c.clientId()))
+                        .append("/uris\">").append(Html.csrf(session)).append("<textarea name=\"redirect_uris\" rows=\"3\" cols=\"50\">")
+                        .append(Html.e(String.join("\n", c.redirectUris()))).append("</textarea><br><button>Save URIs</button></form>");
+            }
+            b.append("</td><td>").append(!c.hasSecret() ? "not set" : c.secretFromEnv() ? "from ZER0_OIDC_SECRET_*"
+                    : "set" + (c.secretSetAt() == null ? "" : " " + Html.e(c.secretSetAt().toLocalDate().toString())))
+                    .append("</td><td>");
+            if (!c.secretFromEnv()) {
+                b.append("<form class=\"inline\" method=\"post\" action=\"/admin/clients/").append(Html.e(c.clientId()))
+                        .append("/rotate\">").append(Html.csrf(session)).append("<button>")
+                        .append(c.hasSecret() ? "Rotate secret" : "Create secret").append("</button></form>");
+            }
+            b.append("</td></tr>");
+        }
+        b.append("</table><h2>Add a client</h2><form method=\"post\" action=\"/admin/clients\">").append(Html.csrf(session))
+                .append("<p>Agent name <input name=\"client_id\" required pattern=\"[a-z0-9][a-z0-9_-]{0,30}\"></p>")
+                .append("<p>Redirect URIs, one per line<br><textarea name=\"redirect_uris\" rows=\"3\" cols=\"50\" "
+                        + "required></textarea></p><button>Add</button></form>");
+        return Html.page(HttpStatus.OK, "Agents' sign-in", b.toString(), Html.nav(true));
+    }
+
+    private static List<String> uris(String text) {
+        return text == null ? List.of() : Arrays.stream(text.split("[\\s]+")).filter(s -> !s.isBlank()).map(String::strip)
+                .distinct().toList();
+    }
+
+    @PostMapping("/admin/clients")
+    public ResponseEntity<String> createClient(@RequestParam Map<String, String> form, HttpServletRequest request) {
+        Gate gate = gatePost(request, null, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        String id = Roles.lower(form.get("client_id"));
+        List<String> uris = uris(form.get("redirect_uris"));
+        if (!Roles.validAgentName(id) || uris.isEmpty() || !uris.stream().allMatch(OidcClients::validRedirectUri)) {
+            return clientsBack("bad-input");
+        }
+        if (clients.find(id).isPresent()) {
+            return clientsBack("exists");
+        }
+        clients.create(id, uris);
+        log.info("Admin {} added OIDC client {}", ((Allowed) gate).session().user().id(), id);
+        return clientsBack("saved");
+    }
+
+    @PostMapping("/admin/clients/{client}/uris")
+    public ResponseEntity<String> clientUris(@PathVariable String client, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, null, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        List<String> uris = uris(form.get("redirect_uris"));
+        if (uris.isEmpty() || !uris.stream().allMatch(OidcClients::validRedirectUri)) {
+            return clientsBack("bad-input");
+        }
+        if (!clients.setRedirectUris(client, uris)) {
+            return clientsBack("env-managed");
+        }
+        log.info("Admin {} changed redirect URIs of {}", ((Allowed) gate).session().user().id(), client);
+        return clientsBack("saved");
+    }
+
+    /** A new secret, shown once on this response and never again. */
+    @PostMapping("/admin/clients/{client}/rotate")
+    public ResponseEntity<String> rotate(@PathVariable String client, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, null, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        Optional<String> secret = clients.find(client).flatMap(c -> clients.rotate(c.clientId()));
+        if (secret.isEmpty()) {
+            return clientsBack("env-managed");
+        }
+        log.info("Admin {} rotated the secret of {}", session.user().id(), client);
+        String shown = "<p><b>New secret for " + Html.e(client) + "</b> (shown once; set it as <code>"
+                + Html.e(client.toUpperCase(java.util.Locale.ROOT).replace('-', '_')) + "_ZER0_CLIENT_SECRET</code> on "
+                + "the agent; the old one stops working now):</p><p class=\"secret\">" + Html.e(secret.get()) + "</p>";
+        return clientsPage(session, "", shown);
+    }
+
+    private static ResponseEntity<String> clientsBack(String msg) {
+        return ResponseEntity.status(HttpStatus.SEE_OTHER).location(java.net.URI.create("/admin/clients?msg=" + msg))
+                .body("");
+    }
+}
