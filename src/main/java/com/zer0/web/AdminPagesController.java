@@ -33,7 +33,7 @@ public class AdminPagesController {
     private static final Logger log = LoggerFactory.getLogger(AdminPagesController.class);
     private static final Map<String, String> MESSAGES = Map.ofEntries(
             Map.entry("saved", "Saved."),
-            Map.entry("invited", "Invitation saved. The person accepts it on My access (or joins at their first sign-in)."),
+            Map.entry("invited", "Invitation saved. The person accepts it on My access after signing in."),
             Map.entry("removed", "Removed."),
             Map.entry("last-owner", "An organisation needs at least one owner."),
             Map.entry("owners-only", "Only an owner can change owners."),
@@ -185,8 +185,8 @@ public class AdminPagesController {
                 .append(Html.csrf(session))
                 .append("<input type=\"email\" name=\"email\" required placeholder=\"name@example.com\" size=\"32\"> ")
                 .append(select("tenant_role", owner ? Roles.TENANT_ROLES : List.of("member", "admin"), "member", false))
-                .append(" <button>Invite</button></form><p class=\"note\">The person joins at their first Google "
-                        + "sign-in (or when Zer0 sees their email in Slack) with the default agent roles below.</p>");
+                .append(" <button>Invite</button></form><p class=\"note\">The person joins when they accept it on "
+                        + "My access (after signing in with Google), with the default agent roles below.</p>");
         var invites = directory.invites(tenant);
         if (!invites.isEmpty()) {
             b.append("<table><tr><th>Pending invite</th><th>Role</th><th>By</th><th></th></tr>");

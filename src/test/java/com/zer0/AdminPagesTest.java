@@ -308,4 +308,49 @@ class AdminPagesTest {
         mvc.perform(post("/me/invites/accept").cookie(ownerBrowser.cookie()).param("tenant", "acme"))
                 .andExpect(status().isForbidden());
     }
+
+    /** Re-review: the four-way variant (demote and remove from both sides at once) also leaves an owner. */
+    @Test
+    void fourConcurrentOwnerChangesLeaveAnOwner() throws Exception {
+        int zero = 0;
+        for (int i = 0; i < 30; i++) {
+            jdbc.sql("UPDATE membership SET tenant_role = 'owner' WHERE user_id IN (?, ?)").param(owner).param(admin).update();
+            var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+            var latch = new java.util.concurrent.CountDownLatch(1);
+            List<java.util.concurrent.Future<?>> all = List.of(
+                    pool.submit(() -> {
+                        latch.await();
+                        return mvc.perform(form("/admin/t/smalltech/members/role", ownerBrowser, "user", admin,
+                                "tenant_role", "member")).andReturn();
+                    }),
+                    pool.submit(() -> {
+                        latch.await();
+                        return mvc.perform(form("/admin/t/smalltech/members/role", adminBrowser, "user", owner,
+                                "tenant_role", "member")).andReturn();
+                    }),
+                    pool.submit(() -> {
+                        latch.await();
+                        return mvc.perform(form("/admin/t/smalltech/members/remove", ownerBrowser, "user", admin)).andReturn();
+                    }),
+                    pool.submit(() -> {
+                        latch.await();
+                        return mvc.perform(form("/admin/t/smalltech/members/remove", adminBrowser, "user", owner)).andReturn();
+                    }));
+            latch.countDown();
+            for (var f : all) {
+                f.get();
+            }
+            pool.shutdown();
+            long owners = jdbc.sql("SELECT count(*) FROM membership WHERE tenant = 'smalltech' AND tenant_role = 'owner'")
+                    .query(Long.class).single();
+            if (owners == 0) {
+                zero++;
+            }
+            for (String u : List.of(owner, admin)) {
+                jdbc.sql("INSERT INTO membership (tenant, user_id, tenant_role) VALUES ('smalltech', ?, 'owner') "
+                        + "ON CONFLICT DO NOTHING").param(u).update();
+            }
+        }
+        assertThat(zero).isZero();
+    }
 }

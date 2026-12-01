@@ -307,6 +307,9 @@ class SlackIdentityTest {
         assertThat(c.getSubject()).isEqualTo("slack:T1:" + u);
         assertThat(c.getBooleanClaim("linked")).isFalse();
         assertThat(c.getStringClaim("tenant")).isEqualTo("smalltech");
+        // Re-review 2: the Slack email is not a verified identity, so it is not in "email".
+        assertThat(c.getClaims()).doesNotContainKey("email");
+        assertThat(c.getStringClaim("slack_email")).isEqualTo("newbie@smalltech.in");
         // The hint is shown once, not on every question.
         assertThat(hints()).hasSize(1);
     }
@@ -339,14 +342,10 @@ class SlackIdentityTest {
         slack.emails.put(attacker, "ceo@smalltech.in");
         ask("T1", attacker, "hi");
 
-        // Only the tenant's default member roles (the email is in the auto-join domain), as nobody in particular.
-        assertThat(AskEveryAgent.offered.get(0)).contains("tools0__ask_docs").noneMatch(n -> n.startsWith("sales0__"));
+        // A Zer0 account with that email exists: nothing until the Slack user links (then its roles decide).
+        assertThat(AskEveryAgent.offered.get(0)).isEmpty();
         assertThat(sales0.calls).isEmpty();
-        JWTClaimsSet c = verified(tools0.calls.get(0).identity());
-        assertThat(c.getSubject()).isEqualTo("slack:T1:" + attacker).isNotEqualTo(victim);
-        assertThat(c.getBooleanClaim("linked")).isFalse();
-        assertThat(c.getStringListClaim("roles")).containsExactly("viewer");
-        assertThat(c.getStringClaim("email")).isEqualTo("ceo@smalltech.in");
+        assertThat(tools0.calls).isEmpty();
         assertThat(jdbc.sql("SELECT count(*) FROM slack_user_link").query(Long.class).single()).isZero();
         // They are told how to link, with a one-time link.
         assertThat(hints()).hasSize(1);
@@ -389,7 +388,9 @@ class SlackIdentityTest {
         String page = mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/link/slack")
                 .param("code", code).cookie(a.cookie())).andExpect(status().isOk()).andReturn().getResponse()
                 .getContentAsString();
-        assertThat(page).contains(u).contains("T1").contains("name=\"_csrf\"");
+        assertThat(page).contains(u).contains("T1").contains("name=\"_csrf\"").contains(u.toLowerCase())
+                .contains("https://avatars.example/" + u + ".png").contains("smallTech HQ")
+                .contains("Only continue if you just asked Zer0 in Slack and this is your Slack account");
         mvc.perform(post("/link/slack").cookie(a.cookie()).param("_csrf", a.csrf()).param("code", code))
                 .andExpect(status().isOk());
         assertThat(jdbc.sql("SELECT user_id FROM slack_user_link WHERE slack_user_id = ?").param(u).query(String.class)
@@ -408,6 +409,67 @@ class SlackIdentityTest {
         ask("T1", u, "from elsewhere");
         assertThat(AskEveryAgent.offered.get(2)).isEmpty();
     }
+
+    /** Re-review 1: someone Zer0 knows (removed or downgraded) gets no default roles through Slack. */
+    @Test
+    void aKnownEmailGetsNoDefaultRolesUntilLinked() throws Exception {
+        roleMode();
+        jdbc.sql("UPDATE tenant_default_role SET role = 'editor' WHERE agent = 'tools0'").update();
+        String raj = IdentityData.user(jdbc, "raj5@smalltech.in"); // was a member; an admin removed him
+        String u = slackUser();
+        slack.emails.put(u, "raj5@smalltech.in");
+        ask("T1", u, "still here?");
+        assertThat(AskEveryAgent.offered.get(0)).isEmpty();
+        assertThat(tools0.calls).isEmpty();
+
+        // Downgraded: a member without a tools0 role does not get the default one through Slack either.
+        IdentityData.member(jdbc, "smalltech", raj, "member");
+        ask("T1", u, "and now?");
+        assertThat(AskEveryAgent.offered.get(1)).isEmpty();
+    }
+
+    @Test
+    void anEmailAnAdminRemovedNeverGetsDefaultRolesThroughSlack(@Autowired com.zer0.identity.Directory directory)
+            throws Exception {
+        roleMode();
+        String boss = jdbc.sql("SELECT user_id FROM membership WHERE tenant_role = 'owner'").query(String.class).single();
+        String gone = IdentityData.user(jdbc, "gone6@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", gone, "member");
+        assertThat(directory.changeMembership("smalltech", boss, gone, null))
+                .isEqualTo(com.zer0.identity.Directory.Change.DONE);
+        jdbc.sql("DELETE FROM app_user WHERE id = ?").param(gone).update(); // even without the account any more
+        String u = slackUser();
+        slack.emails.put(u, "Gone6@smalltech.in");
+        ask("T1", u, "hi");
+        assertThat(AskEveryAgent.offered.get(0)).isEmpty();
+        assertThat(tools0.calls).isEmpty();
+    }
+
+    /** Re-review 3: the Slack profile is fetched again when the link is confirmed. */
+    @Test
+    void theLinkIsRefusedWhenTheSlackProfileChangedSinceTheHint() throws Exception {
+        roleMode();
+        String ana = IdentityData.user(jdbc, "ana7@smalltech.in");
+        for (String change : List.of("email", "guest", "team")) {
+            String u = slackUser();
+            slack.emails.put(u, "ana7@smalltech.in");
+            hintsBefore = hints().size();
+            ask("T1", u, "hi");
+            String code = linkCode(hints().get(hintsBefore));
+            switch (change) {
+                case "email" -> slack.emails.put(u, "someone@smalltech.in");
+                case "guest" -> slack.flags.put(u, "is_stranger");
+                default -> slack.teams.put(u, "T9");
+            }
+            IdentityData.Browser a = IdentityData.signIn(jdbc, ana);
+            int status = mvc.perform(post("/link/slack").cookie(a.cookie()).param("_csrf", a.csrf()).param("code", code))
+                    .andReturn().getResponse().getStatus();
+            assertThat(status).as(change).isEqualTo(403);
+            assertThat(jdbc.sql("SELECT count(*) FROM slack_user_link").query(Long.class).single()).as(change).isZero();
+        }
+    }
+
+    int hintsBefore;
 
     @Test
     void anExpiredLinkCodeIsRefused() throws Exception {
@@ -528,6 +590,7 @@ class SlackIdentityTest {
         IdentityData.member(jdbc, "smalltech", ana, "member");
         IdentityData.role(jdbc, "smalltech", ana, "tools0", "admin");
         slack.emails.put(u, "ana2@smalltech.in");
+        link(u, ana);
         ask("T1", u, "claim the tenant");
         assertThat(tools0.calls).hasSize(1);
 

@@ -172,6 +172,8 @@ public class Directory {
         if (added == 0) {
             return false;
         }
+        jdbc.sql("DELETE FROM tenant_removed_email WHERE tenant = ? AND email = (SELECT lower(email) FROM app_user WHERE id = ?)")
+                .param(tenant).param(userId).update();
         jdbc.sql("""
                 INSERT INTO agent_role (tenant, user_id, agent, role)
                 SELECT tenant, ?, agent, role FROM tenant_default_role WHERE tenant = ?
@@ -218,8 +220,19 @@ public class Directory {
                 .param(tenant).param(userId).update();
     }
 
+    /** Removes the member and remembers their email as removed from this tenant (see {@link #removedEmail}). */
+    @Transactional
     public void removeMember(String tenant, String userId) {
         jdbc.sql("DELETE FROM membership WHERE tenant = ? AND user_id = ?").param(tenant).param(userId).update();
+        jdbc.sql("""
+                INSERT INTO tenant_removed_email (tenant, email) SELECT ?, lower(email) FROM app_user WHERE id = ?
+                ON CONFLICT (tenant, email) DO UPDATE SET removed_at = now()""").param(tenant).param(userId).update();
+    }
+
+    /** True when an admin removed this email from the tenant (and it has not joined again since). */
+    public boolean removedEmail(String tenant, String email) {
+        return email != null && jdbc.sql("SELECT count(*) FROM tenant_removed_email WHERE tenant = ? AND email = ?")
+                .param(tenant).param(Roles.lower(email)).query(Long.class).single() > 0;
     }
 
     /** This person's roles per agent in the tenant (none when not a member). */
@@ -310,22 +323,6 @@ public class Directory {
     public boolean hasInvite(String email) {
         return jdbc.sql("SELECT count(*) FROM invite WHERE email = ?").param(Roles.lower(email)).query(Long.class)
                 .single() > 0;
-    }
-
-    /** Turns every pending invite for this email into a membership (with default roles) and removes it. */
-    @Transactional
-    public List<String> acceptInvites(String userId, String email) {
-        record Pending(String tenant, String tenantRole) {}
-        List<Pending> pending = jdbc.sql("SELECT tenant, tenant_role FROM invite WHERE email = ? FOR UPDATE")
-                .param(Roles.lower(email)).query((rs, n) -> new Pending(rs.getString(1), rs.getString(2))).list();
-        List<String> joined = new ArrayList<>();
-        for (Pending p : pending) {
-            if (join(p.tenant(), userId, p.tenantRole())) {
-                joined.add(p.tenant());
-            }
-            jdbc.sql("DELETE FROM invite WHERE tenant = ? AND email = ?").param(p.tenant()).param(Roles.lower(email)).update();
-        }
-        return joined;
     }
 
     // ---- Slack ----

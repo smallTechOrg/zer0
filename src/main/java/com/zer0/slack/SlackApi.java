@@ -35,10 +35,10 @@ public class SlackApi {
      * from another organisation (is_stranger).
      */
     public record User(String id, String email, String name, boolean bot, boolean deleted, String teamId,
-            boolean guest) {
+            boolean guest, String image) {
 
         public User(String id, String email, String name, boolean bot, boolean deleted) {
-            this(id, email, name, bot, deleted, null, false);
+            this(id, email, name, bot, deleted, null, false, null);
         }
     }
 
@@ -154,7 +154,14 @@ public class SlackApi {
                 string(u, "name"), userId);
         return new User(userId, string(profile, "email"), name, bool(u, "is_bot") || "USLACKBOT".equals(userId),
                 bool(u, "deleted"), string(u, "team_id"),
-                bool(u, "is_restricted") || bool(u, "is_ultra_restricted") || bool(u, "is_stranger"));
+                bool(u, "is_restricted") || bool(u, "is_ultra_restricted") || bool(u, "is_stranger"),
+                firstText(string(profile, "image_72"), string(profile, "image_48")));
+    }
+
+    /** The name of the bot's own workspace (auth.test) when it is {@code teamId}, else null. */
+    public String workspaceName(String teamId) {
+        JsonObject auth = call("auth.test", new JsonObject());
+        return teamId != null && teamId.equals(string(auth, "team_id")) ? string(auth, "team") : null;
     }
 
     public String botUserId() {

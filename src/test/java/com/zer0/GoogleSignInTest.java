@@ -179,10 +179,19 @@ class GoogleSignInTest {
     }
 
     @Test
-    void aPendingInviteIsAppliedAtFirstSignIn() throws Exception {
+    void aPendingInviteWaitsForTheNewUserToAcceptIt() throws Exception {
         IdentityData.tenant(jdbc, "acme", "Acme");
         jdbc.sql("INSERT INTO invite (tenant, email, tenant_role) VALUES ('acme', 'guest@gmail.com', 'admin')").update();
-        signIn(new FakeGoogle.Person("g-4", "Guest@gmail.com", true, "Guest", null), null);
+        MockHttpServletResponse r = signIn(new FakeGoogle.Person("g-4", "Guest@gmail.com", true, "Guest", null), null);
+        // Re-review 4: not applied by signing in, even the first time.
+        assertThat(memberships(userId("guest@gmail.com"))).isEmpty();
+        Cookie session = r.getCookie("__Host-zer0_session");
+        String me = mvc.perform(get("/me").cookie(session)).andReturn().getResponse().getContentAsString();
+        assertThat(me).contains("Acme").contains("/me/invites/accept");
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("name=\"_csrf\" value=\"([^\"]+)\"").matcher(me);
+        assertThat(m.find()).isTrue();
+        mvc.perform(post("/me/invites/accept").cookie(session).param("_csrf", m.group(1)).param("tenant", "acme"))
+                .andExpect(status().isSeeOther());
         assertThat(memberships(userId("guest@gmail.com"))).containsExactly("acme:admin");
         assertThat(jdbc.sql("SELECT count(*) FROM invite").query(Long.class).single()).isZero();
     }

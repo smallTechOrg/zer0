@@ -52,7 +52,7 @@ public final class FakeSlackServer implements AutoCloseable {
 
     private String answer(String method, JsonObject body) {
         return switch (method) {
-            case "auth.test" -> "{\"ok\":true,\"user_id\":\"" + BOT + "\"}";
+            case "auth.test" -> "{\"ok\":true,\"user_id\":\"" + BOT + "\",\"team_id\":\"T1\",\"team\":\"smallTech HQ\"}";
             case "chat.postMessage" -> "{\"ok\":true,\"ts\":\"" + ts.incrementAndGet() + ".000\"}";
             case "chat.update", "chat.postEphemeral" -> "{\"ok\":true}";
             case "conversations.info" -> {
@@ -70,7 +70,8 @@ public final class FakeSlackServer implements AutoCloseable {
                 yield "{\"ok\":true,\"user\":{\"id\":\"" + u + "\",\"team_id\":\"" + teams.getOrDefault(u, "T1")
                         + "\"," + (flags.containsKey(u) ? "\"" + flags.get(u) + "\":true," : "")
                         + "\"name\":\"" + u.toLowerCase() + "\",\"is_bot\":"
-                        + bots.getOrDefault(u, u.equals(BOT)) + ",\"profile\":{"
+                        + bots.getOrDefault(u, u.equals(BOT)) + ",\"profile\":{\"image_72\":\"https://avatars.example/"
+                        + u + ".png\"" + (email == null ? "" : ",")
                         + (email == null ? "" : "\"email\":\"" + email + "\"") + "}}}";
             }
             default -> "{\"ok\":false,\"error\":\"unknown_method\"}";

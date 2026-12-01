@@ -19,7 +19,7 @@ public final class IdentityData {
      */
     public static void reset(JdbcClient jdbc) {
         jdbc.sql("TRUNCATE app_user, invite, slack_workspace, slack_user_link, oidc_code, web_session, login_state, "
-                + "membership, agent_role, slack_link_code CASCADE").update();
+                + "membership, agent_role, slack_link_code, tenant_removed_email CASCADE").update();
         jdbc.sql("DELETE FROM oidc_client WHERE managed_by = 'admin'").update();
         jdbc.sql("DELETE FROM tenant WHERE slug <> 'smalltech'").update();
         jdbc.sql("UPDATE tenant SET name = 'smallTech', google_domain = 'smalltech.in', had_owner = false WHERE slug = 'smalltech'").update();

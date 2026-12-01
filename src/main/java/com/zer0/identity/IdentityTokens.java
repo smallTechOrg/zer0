@@ -54,12 +54,13 @@ public class IdentityTokens {
     /**
      * Section A for a Slack user not linked to a Zer0 account yet, who gets the tenant's default member roles because
      * their Slack email is in the tenant's domain: {@code sub} is {@code slack:<team>:<user>} (never anyone's Zer0
-     * id), {@code linked: false}, and the email is the Slack profile email.
+     * id), {@code linked: false}, no {@code email} (the Slack profile email is not a verified identity; it is in
+     * {@code slack_email} for display only).
      */
     public String forUnlinkedSlackUser(String agent, String teamId, String slackUserId, String email, String name,
             String tenant, String role) {
-        return keys.sign(base(agent, "slack:" + teamId + ":" + slackUserId, email, name, tenant, role)
-                .claim("linked", false).claim("slack_user_id", slackUserId).build());
+        return keys.sign(base(agent, "slack:" + teamId + ":" + slackUserId, null, name, tenant, role)
+                .claim("linked", false).claim("slack_user_id", slackUserId).claim("slack_email", email).build());
     }
 
     /** Section B: the ID token for an agent's web sign-in. */
@@ -82,7 +83,7 @@ public class IdentityTokens {
                 .issuer(issuer)
                 .audience(audience)
                 .subject(subject)
-                .claim("email", email)
+                .claim("email", email) // null (unlinked Slack user) leaves the claim out
                 .claim("tenant", tenant)
                 .claim("roles", role == null ? List.of() : List.of(role))
                 .claim("typ", TYP)

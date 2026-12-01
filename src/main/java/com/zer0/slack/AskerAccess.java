@@ -25,8 +25,8 @@ import org.springframework.stereotype.Component;
  *
  * <p>Every question checks the Slack profile (users.info): the user must belong to the event's workspace and must
  * not be a guest or a Slack Connect user from another organisation, or they get nothing. A Slack email alone never
- * makes anyone a Zer0 user: an unlinked user whose email is in the tenant's domain gets only the tenant's default
- * member roles, under a pseudo subject {@code slack:<team>:<user>}.
+ * makes anyone a Zer0 user: an unlinked user whose email is in the tenant's domain, unknown to Zer0 and never removed
+ * from the tenant, gets only the tenant's default member roles, under a pseudo subject {@code slack:<team>:<user>}.
  *
  * <p>Modes per tenant: LEGACY until it has ever had an owner (the per-agent Slack lists ZER0_AGENT_USERS_&lt;NAME&gt;
  * decide; identity only where a role exists), ROLES while it has an owner, LOCKED when it had owners and has none
@@ -118,7 +118,11 @@ public class AskerAccess {
             return new Asker(team, slackUserId, tenant, mode, user, email, profile.name(), false, true,
                     directory.agentRoles(tenant, user.id()));
         }
-        boolean domainMember = inDomain(tenant, email);
+        // Default roles only for an email Zer0 has never seen: if a Zer0 account has it, that account's membership
+        // decides once the Slack user links (a removed or downgraded person gets nothing here), and an email an
+        // admin removed from the tenant never gets them back this way.
+        boolean domainMember = inDomain(tenant, email) && directory.userByEmail(email).isEmpty()
+                && !directory.removedEmail(tenant, email);
         return new Asker(team, slackUserId, tenant, mode, null, email, profile.name(), domainMember, true,
                 domainMember ? directory.defaultRoles(tenant) : Map.of());
     }

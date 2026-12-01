@@ -64,10 +64,7 @@ public class SignInService {
             first = true;
         }
         directory.recordLogin(user.id(), google.sub(), email, google.name(), google.picture());
-        if (first) {
-            // At the first sign-in pending invites apply; later ones are accepted on My access.
-            directory.acceptInvites(user.id(), email);
-        }
+        // Pending invites are never applied by signing in: the person accepts (or declines) each one on My access.
         // Domain auto-join happens at the first sign-in only, so someone an admin removed stays removed.
         String hd = Roles.lower(google.hd());
         if (first && hd != null && !hd.isBlank() && Roles.lower(email).endsWith("@" + hd)) {
