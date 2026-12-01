@@ -47,8 +47,11 @@ done
 default_mcp_servers() {
   local list="tools0=https://tools0.smalltech.in/mcp" a tok
   for a in "${MCP_AGENTS[@]}"; do
+    # An agent is listed when its token exists: in Secret Manager (zer0-mcp-token-<name>), or in this environment.
     tok="ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
-    if [ -n "${!tok:-}" ]; then list="$list,${a%%|*}=${a#*|}"; fi
+    if [ -n "${!tok:-}" ] || gcloud secrets describe "zer0-mcp-token-${a%%|*}" --project "$PROJECT" >/dev/null 2>&1; then
+      list="$list,${a%%|*}=${a#*|}"
+    fi
   done
   echo "$list"
 }
