@@ -7,13 +7,14 @@
 #   deploy/deploy.sh --step deploy   only one step (repeatable): wif | db-user | deploy | verify | domain
 #
 # Default steps: db-user deploy verify. `wif` (one-time GitHub Actions trust) and `domain` only run when asked.
-# No Secret Manager: every setting is a plain Cloud Run environment variable taken from THIS process's environment
-# (GitHub Actions fills it from the `production` environment). Values go into a private temporary file for
-# --env-vars-file and are never printed.
-# Required (apply only): ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0,
-#   and ZER0_ANTHROPIC_API_KEY unless ZER0_LLM_BASE_URL + ZER0_LLM_MODEL are set.
-#   ZER0_SIGNING_KEY is always required: Zer0 refuses to start on a non-localhost ZER0_PUBLIC_URL without it.
-#   Identity hub (spec/identity.md): once ZER0_GOOGLE_CLIENT_ID is set, ZER0_GOOGLE_CLIENT_SECRET is required too.
+# Secrets live in Secret Manager (SECRET_ENV below: env name ZER0_FOO_BAR <- secret zer0-foo-bar, mounted with
+# --set-secrets) and the service runs as zer0-run, which can read only those (infra repo, SMA-118). Rotate a value by
+# adding a secret version and redeploying. Other settings are plain env vars from THIS process's environment (GitHub
+# Actions fills them from the `production` environment), written to a private temporary file and never printed.
+# Required secrets: zer0-slack-bot-token zer0-slack-signing-secret zer0-database-password zer0-mcp-token-tools0
+#   zer0-signing-key (Zer0 refuses to start on a non-localhost ZER0_PUBLIC_URL without it), and zer0-anthropic-api-key
+#   unless ZER0_LLM_BASE_URL + ZER0_LLM_MODEL are set. Identity hub: zer0-google-client-secret once
+#   ZER0_GOOGLE_CLIENT_ID is set.
 set -euo pipefail
 
 PROJECT="${PROJECT:-ai-agent-boilerplate0}"
@@ -21,7 +22,7 @@ PROJECT_NUMBER="${PROJECT_NUMBER:-870371939888}"
 REGION="${REGION:-us-central1}"
 INSTANCE="${INSTANCE:-ai-agent-db}"
 DB_HOST="${DB_HOST:-10.110.112.7}"
-SA="${SA:-870371939888-compute@developer.gserviceaccount.com}"
+SA="${SA:-zer0-run@ai-agent-boilerplate0.iam.gserviceaccount.com}"   # reads only its own secrets
 DEPLOYER_SA="${DEPLOYER_SA:-github-actions-deployer@ai-agent-boilerplate0.iam.gserviceaccount.com}"
 GITHUB_REPO="${GITHUB_REPO:-smallTechOrg/zer0}"
 WIF_BRANCHES="${WIF_BRANCHES:-'refs/heads/main','refs/heads/feature/zer0-slack-front-door-20261201-0031-v0.1'}"
@@ -82,19 +83,43 @@ OPTIONAL_ENV=(ZER0_ANTHROPIC_API_KEY ZER0_ANTHROPIC_MODEL ZER0_LLM_BASE_URL ZER0
   ZER0_DEFAULT_TENANT ZER0_BOOTSTRAP_OWNERS ZER0_OPERATORS ZER0_OIDC_CLIENTS "${OIDC_SECRET_ENV[@]}")
 FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"
   "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_MCP_SERVERS=$MCP_SERVERS")
+# Taken from Secret Manager (secret = lower-case name with dashes), never from this process's environment.
+SECRET_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY ZER0_ANTHROPIC_API_KEY
+  ZER0_ADMIN_TOKEN ZER0_GOOGLE_CLIENT_SECRET "${MCP_TOKEN_ENV[@]}" "${OIDC_SECRET_ENV[@]}")
+REQUIRED_SECRETS=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0 ZER0_SIGNING_KEY)
+secret_name() { echo "$1" | tr '[:upper:]_' '[:lower:]-'; }
 DEFAULT_ENV=("ZER0_ANTHROPIC_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
   "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3" "ZER0_PUBLIC_URL=$SERVICE_URL" "ZER0_DEFAULT_TENANT=smalltech")
 
 ENVFILE="<env-file>"
+SECRETS_FLAG="<secrets>"
+# --set-secrets for every SECRET_ENV whose secret exists (names only are printed); the required ones must exist.
+make_secrets_flag() {
+  local missing=() pairs=() v s
+  for v in "${SECRET_ENV[@]}"; do
+    s="$(secret_name "$v")"
+    if gcloud secrets describe "$s" --project "$PROJECT" >/dev/null 2>&1; then pairs+=("$v=$s:latest"); fi
+  done
+  for v in "${REQUIRED_SECRETS[@]}"; do
+    [[ " ${pairs[*]} " == *" $v="* ]] || missing+=("$(secret_name "$v")")
+  done
+  if [[ " ${pairs[*]} " != *" ZER0_ANTHROPIC_API_KEY="* ]] && { [ -z "${ZER0_LLM_BASE_URL:-}" ] || [ -z "${ZER0_LLM_MODEL:-}" ]; }; then
+    missing+=("zer0-anthropic-api-key (or set ZER0_LLM_BASE_URL + ZER0_LLM_MODEL)")
+  fi
+  if [ -n "${ZER0_GOOGLE_CLIENT_ID:-}" ] && [[ " ${pairs[*]} " != *" ZER0_GOOGLE_CLIENT_SECRET="* ]]; then
+    missing+=("zer0-google-client-secret (identity is on: ZER0_GOOGLE_CLIENT_ID is set)")
+  fi
+  if [ ${#missing[@]} -gt 0 ]; then echo "ERROR: create these Secret Manager secrets first: ${missing[*]}" >&2; exit 1; fi
+  SECRETS_FLAG="$(IFS=,; echo "${pairs[*]}")"
+  note "secrets (names only): ${SECRETS_FLAG}"
+}
 make_env_file() {
   local missing=() v
-  for v in "${REQUIRED_ENV[@]}"; do [ -n "${!v:-}" ] || missing+=("$v"); done
-  if [ -z "${ZER0_ANTHROPIC_API_KEY:-}" ] && { [ -z "${ZER0_LLM_BASE_URL:-}" ] || [ -z "${ZER0_LLM_MODEL:-}" ]; }; then
-    missing+=("ZER0_ANTHROPIC_API_KEY (or ZER0_LLM_BASE_URL + ZER0_LLM_MODEL)")
-  fi
-  if [ -n "${ZER0_GOOGLE_CLIENT_ID:-}" ]; then
-    [ -n "${ZER0_GOOGLE_CLIENT_SECRET:-}" ] || missing+=("ZER0_GOOGLE_CLIENT_SECRET (identity is on: ZER0_GOOGLE_CLIENT_ID is set)")
-  else
+  for v in "${REQUIRED_ENV[@]}"; do
+    [[ " ${SECRET_ENV[*]} " == *" $v "* ]] && continue
+    [ -n "${!v:-}" ] || missing+=("$v")
+  done
+  if [ -z "${ZER0_GOOGLE_CLIENT_ID:-}" ]; then
     note "identity hub off: ZER0_GOOGLE_CLIENT_ID is not set (no Google sign-in; agents' OIDC sign-in cannot complete)"
   fi
   if [ ${#missing[@]} -gt 0 ]; then echo "ERROR: set these environment variables first: ${missing[*]}" >&2; exit 1; fi
@@ -106,8 +131,9 @@ env = {}
 for pair in pairs[:ndefaults]:
     k, v = pair.split("=", 1); env[k] = v
 names = os.environ.get("REQUIRED_NAMES", "").split() + os.environ.get("OPTIONAL_NAMES", "").split()
+secret = set(os.environ.get("SECRET_NAMES", "").split())  # from Secret Manager, never written here
 for k in names:
-    if os.environ.get(k, ""):
+    if k not in secret and os.environ.get(k, ""):
         env[k] = os.environ[k]
 for pair in pairs[ndefaults:]:
     k, v = pair.split("=", 1); env[k] = v
@@ -123,7 +149,11 @@ step_wif() {
 
 step_db_user() {
   note "step: db-user (role only; the app creates database '$DB_NAME' on first boot and owns it); password never printed"
-  if [ "$APPLY" -eq 1 ]; then : "${ZER0_DATABASE_PASSWORD:?set ZER0_DATABASE_PASSWORD}"; fi
+  if [ -z "${ZER0_DATABASE_PASSWORD:-}" ]; then
+    note "skipped: the password lives in Secret Manager (zer0-database-password). To rotate it: add a version there, run"
+    note "  ZER0_DATABASE_PASSWORD=<new value> deploy/deploy.sh --apply --step db-user, then deploy"
+    return 0
+  fi
   run "if gcloud sql users list --instance $INSTANCE --project $PROJECT --format='value(name)' | grep -qx $DB_USER; then gcloud sql users set-password $DB_USER --instance $INSTANCE --project $PROJECT --password \"\$ZER0_DATABASE_PASSWORD\"; else gcloud sql users create $DB_USER --instance $INSTANCE --project $PROJECT --password \"\$ZER0_DATABASE_PASSWORD\"; fi"
 }
 
@@ -139,14 +169,14 @@ step_deploy() {
   elif [ "$APPLY" -eq 1 ]; then echo "ERROR: web/code is missing (git submodule update --init --recursive failed?); refusing to continue" >&2; exit 1
   else note "warning: web/code is missing; --apply runs git submodule update --init --recursive first"; fi
   note "env vars (names only): required ${REQUIRED_ENV[*]}; optional ${OPTIONAL_ENV[*]}; fixed ${FIXED_ENV[*]%%=*}"
-  if [ "$APPLY" -eq 1 ]; then make_env_file; fi
+  if [ "$APPLY" -eq 1 ]; then make_secrets_flag; make_env_file; fi
   run "gcloud run deploy $SERVICE --project $PROJECT --region $REGION --source . \\
     --service-account $SA \\
     --allow-unauthenticated --no-default-url --port 8080 \\
     --min-instances 1 --max-instances 1 --timeout 300 --concurrency 20 --cpu 1 --memory 1Gi --cpu-boost \\
     --network default --subnet default --vpc-egress private-ranges-only \\
     --startup-probe 'httpGet.path=/health,httpGet.port=8080,initialDelaySeconds=10,periodSeconds=10,timeoutSeconds=5,failureThreshold=18' \\
-    --env-vars-file \"\$ENVFILE\""
+    --env-vars-file \"\$ENVFILE\" --set-secrets \"\$SECRETS_FLAG\""
 }
 
 step_verify() {
@@ -163,7 +193,7 @@ step_domain() {
   run "gcloud beta run domain-mappings describe --domain $DOMAIN --region $REGION --project $PROJECT >/dev/null 2>&1 || gcloud beta run domain-mappings create --service $SERVICE --domain $DOMAIN --region $REGION --project $PROJECT"
 }
 
-export REQUIRED_NAMES="${REQUIRED_ENV[*]}" OPTIONAL_NAMES="${OPTIONAL_ENV[*]}"
+export REQUIRED_NAMES="${REQUIRED_ENV[*]}" OPTIONAL_NAMES="${OPTIONAL_ENV[*]}" SECRET_NAMES="${SECRET_ENV[*]}"
 for s in "${STEPS[@]}"; do
   case "$s" in
     wif) step_wif ;; db-user) step_db_user ;; deploy) step_deploy ;; verify) step_verify ;; domain) step_domain ;;

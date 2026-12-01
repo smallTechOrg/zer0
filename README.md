@@ -79,29 +79,31 @@ set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # re
 ## Deploy (Cloud Run, via GitHub Actions)
 
 Same pattern as tools0: Cloud Run service `zer0` in `ai-agent-boilerplate0`, one instance always on (it is every agent's sign-in), database `zer0` on the
-shared Cloud SQL instance `ai-agent-db` (created by the app on first boot as role `zer0_app`), configuration in the
-GitHub environment `production`:
+shared Cloud SQL instance `ai-agent-db` (created by the app on first boot as role `zer0_app`). It runs as
+`zer0-run`, which can read only its own secrets. Secrets live in **Secret Manager**, named after the setting in lower case
+with dashes (`ZER0_SLACK_BOT_TOKEN` -> `zer0-slack-bot-token`); rotate one by adding a version and redeploying. Other
+settings are variables of the GitHub environment `production`:
 
 | Name | Kind | What |
 |---|---|---|
-| `ZER0_SLACK_BOT_TOKEN` | secret | the Zer0 Slack app's bot token (`xoxb-`) |
-| `ZER0_SLACK_SIGNING_SECRET` | secret | Slack app → Basic Information → Signing Secret |
-| `ZER0_ANTHROPIC_API_KEY` | secret | or `ZER0_LLM_BASE_URL` + `ZER0_LLM_MODEL` (variables) + `ZER0_LLM_API_KEY` (secret) |
-| `ZER0_MCP_TOKEN_TOOLS0` | secret | created on hosted tools0's Admin → Agents page |
-| `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0` | secret, optional | the value set as `<AGENT>_MCP_TOKEN` on that agent's Cloud Run service; an agent is added to Zer0 only when its token is set |
+| `ZER0_SLACK_BOT_TOKEN` | Secret Manager | the Zer0 Slack app's bot token (`xoxb-`) |
+| `ZER0_SLACK_SIGNING_SECRET` | Secret Manager | Slack app → Basic Information → Signing Secret |
+| `ZER0_ANTHROPIC_API_KEY` | Secret Manager | or `ZER0_LLM_BASE_URL` + `ZER0_LLM_MODEL` (variables) + `ZER0_LLM_API_KEY` (GitHub secret) |
+| `ZER0_MCP_TOKEN_TOOLS0` | Secret Manager | created on hosted tools0's Admin → Agents page |
+| `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0` | Secret Manager, optional | the value set as `<AGENT>_MCP_TOKEN` on that agent's Cloud Run service; an agent is added to Zer0 only when its token is set |
 | `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | **bootstrap fallback**: used only while the Slack workspace's tenant has no owner yet; comma-separated Slack user ids who may use that agent, unset = everyone. Once the tenant has an owner, agent roles decide |
-| `ZER0_ADMIN_TOKEN` | secret, optional | bearer token for scripts on the read-only `/admin/turns` and `/admin/feedback/summary` (below), e.g. `openssl rand -hex 32`; unset = only an admin sign-in opens them |
+| `ZER0_ADMIN_TOKEN` | Secret Manager, optional | bearer token for scripts on the read-only `/admin/turns` and `/admin/feedback/summary` (below), e.g. `openssl rand -hex 32`; unset = only an admin sign-in opens them |
 | `ZER0_PUBLIC_URL` | variable, optional | Zer0's public base URL: token issuer, links, Google redirect `<url>/auth/google/callback`. Default (deploy) the Cloud Run URL |
 | `ZER0_GOOGLE_CLIENT_ID` | variable, optional | Google OAuth client (Web application) for signing in to Zer0. Setting it turns Google sign-in on and makes the next one required |
-| `ZER0_GOOGLE_CLIENT_SECRET` | secret | that client's secret |
-| `ZER0_SIGNING_KEY` | secret, **required** | PKCS#8 RSA private key (PEM, ≥ 2048 bits) that signs every token: `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`. Unset = an ephemeral key per start, allowed only when `ZER0_PUBLIC_URL` is localhost (else Zer0 does not start) |
+| `ZER0_GOOGLE_CLIENT_SECRET` | Secret Manager | that client's secret |
+| `ZER0_SIGNING_KEY` | Secret Manager, **required** | PKCS#8 RSA private key (PEM, ≥ 2048 bits) that signs every token: `openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048`. Unset = an ephemeral key per start, allowed only when `ZER0_PUBLIC_URL` is localhost (else Zer0 does not start) |
 | `ZER0_SIGNING_KEY_ID` | variable, optional | the key's `kid`; default its JWK thumbprint. Change it with the key |
 | `ZER0_DEFAULT_TENANT` | variable, optional | default `smalltech`: the tenant the first Slack workspace seen and the bootstrap owners belong to |
 | `ZER0_BOOTSTRAP_OWNERS` | variable, optional | comma-separated Google emails; the first to sign in becomes owner of the default tenant, only while it has never had an owner |
 | `ZER0_OPERATORS` | variable, optional | comma-separated Google emails of Zer0's operators: they set tenants' auto-join domains and manage OIDC clients (bootstrap owners who own the default tenant are operators too) |
 | `ZER0_OIDC_CLIENTS` | variable, optional | the agents as OIDC clients: `sales0=https://sales0.smalltech.in/auth/zer0/callback;tools0=...` (exact redirect URIs, several separated by spaces) |
-| `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`) | secret, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent); unset = generated on Zer0's admin page (shown once) |
-| `ZER0_DATABASE_PASSWORD` | secret | generated once; `deploy.sh --step db-user` sets it on the role |
+| `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent); unset = generated on Zer0's admin page (shown once) |
+| `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
 | `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0.smalltech.in/mcp` plus each agent above whose token is set, on its own domain: `https://sales0.smalltech.in/mcp`, `https://cloud0.smalltech.in/mcp`, `https://api.router0.smalltech.in/mcp`, `https://chatbot0.smalltech.in/mcp`. Never a Cloud Run `run.app` URL |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at

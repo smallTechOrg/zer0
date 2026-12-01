@@ -38,16 +38,7 @@ jobs:
     timeout-minutes: 30
     environment: production
     env:
-      ZER0_SLACK_BOT_TOKEN: ${{ secrets.ZER0_SLACK_BOT_TOKEN }}
-      ZER0_SLACK_SIGNING_SECRET: ${{ secrets.ZER0_SLACK_SIGNING_SECRET }}
-      ZER0_DATABASE_PASSWORD: ${{ secrets.ZER0_DATABASE_PASSWORD }}
-      ZER0_MCP_TOKEN_TOOLS0: ${{ secrets.ZER0_MCP_TOKEN_TOOLS0 }}
-      ZER0_MCP_TOKEN_SALES0: ${{ secrets.ZER0_MCP_TOKEN_SALES0 }}
-      ZER0_MCP_TOKEN_CLOUD0: ${{ secrets.ZER0_MCP_TOKEN_CLOUD0 }}
-      ZER0_MCP_TOKEN_ROUTER0: ${{ secrets.ZER0_MCP_TOKEN_ROUTER0 }}
-      ZER0_MCP_TOKEN_CHATBOT0: ${{ secrets.ZER0_MCP_TOKEN_CHATBOT0 }}
-      ZER0_ADMIN_TOKEN: ${{ secrets.ZER0_ADMIN_TOKEN }}
-      ZER0_ANTHROPIC_API_KEY: ${{ secrets.ZER0_ANTHROPIC_API_KEY }}
+      # Secrets come from Secret Manager (deploy/deploy.sh SECRET_ENV), not from GitHub.
       ZER0_LLM_API_KEY: ${{ secrets.ZER0_LLM_API_KEY }}
       ZER0_LLM_BASE_URL: ${{ vars.ZER0_LLM_BASE_URL }}
       ZER0_LLM_MODEL: ${{ vars.ZER0_LLM_MODEL }}
@@ -63,13 +54,6 @@ jobs:
       ZER0_AGENT_USERS_ROUTER0: ${{ vars.ZER0_AGENT_USERS_ROUTER0 }}
       ZER0_AGENT_USERS_CHATBOT0: ${{ vars.ZER0_AGENT_USERS_CHATBOT0 }}
       # Identity hub (spec/identity.md)
-      ZER0_GOOGLE_CLIENT_SECRET: ${{ secrets.ZER0_GOOGLE_CLIENT_SECRET }}
-      ZER0_SIGNING_KEY: ${{ secrets.ZER0_SIGNING_KEY }}
-      ZER0_OIDC_SECRET_TOOLS0: ${{ secrets.ZER0_OIDC_SECRET_TOOLS0 }}
-      ZER0_OIDC_SECRET_SALES0: ${{ secrets.ZER0_OIDC_SECRET_SALES0 }}
-      ZER0_OIDC_SECRET_CLOUD0: ${{ secrets.ZER0_OIDC_SECRET_CLOUD0 }}
-      ZER0_OIDC_SECRET_ROUTER0: ${{ secrets.ZER0_OIDC_SECRET_ROUTER0 }}
-      ZER0_OIDC_SECRET_CHATBOT0: ${{ secrets.ZER0_OIDC_SECRET_CHATBOT0 }}
       ZER0_PUBLIC_URL: ${{ vars.ZER0_PUBLIC_URL }}
       ZER0_GOOGLE_CLIENT_ID: ${{ vars.ZER0_GOOGLE_CLIENT_ID }}
       ZER0_SIGNING_KEY_ID: ${{ vars.ZER0_SIGNING_KEY_ID }}
