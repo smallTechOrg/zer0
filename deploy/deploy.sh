@@ -40,6 +40,9 @@ MCP_TOKEN_ENV=()
 MCP_USERS_ENV=(ZER0_AGENT_USERS_TOOLS0)
 # ZER0_OIDC_SECRET_<NAME>: each agent's OIDC client secret (optional; else managed on Zer0's admin page).
 OIDC_SECRET_ENV=(ZER0_OIDC_SECRET_TOOLS0)
+# Agents that sign people in through Zer0 but have no MCP server for Zer0 (yet): only their OIDC client secret.
+OIDC_ONLY_AGENTS=(scraper0)
+for a in "${OIDC_ONLY_AGENTS[@]}"; do OIDC_SECRET_ENV+=("ZER0_OIDC_SECRET_$(echo "$a" | tr '[:lower:]' '[:upper:]')"); done
 for a in "${MCP_AGENTS[@]}"; do
   up="$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
   MCP_TOKEN_ENV+=("ZER0_MCP_TOKEN_$up"); MCP_USERS_ENV+=("ZER0_AGENT_USERS_$up"); OIDC_SECRET_ENV+=("ZER0_OIDC_SECRET_$up")
