@@ -34,7 +34,10 @@ public final class FakeSlackServer implements AutoCloseable {
         server.createContext("/api/", exchange -> {
             String method = exchange.getRequestURI().getPath().substring("/api/".length());
             String raw = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-            JsonObject body = raw.isBlank() ? new JsonObject() : JsonParser.parseString(raw).getAsJsonObject();
+            String type = exchange.getRequestHeaders().getFirst("Content-Type");
+            JsonObject body = raw.isBlank() ? new JsonObject()
+                    : type != null && type.startsWith("application/x-www-form-urlencoded") ? form(raw)
+                    : JsonParser.parseString(raw).getAsJsonObject();
             calls.add(new Call(method, body));
             String reply = answer(method, body);
             byte[] bytes = reply.getBytes(StandardCharsets.UTF_8);
@@ -48,6 +51,22 @@ public final class FakeSlackServer implements AutoCloseable {
 
     public String apiBase() {
         return "http://127.0.0.1:" + server.getAddress().getPort() + "/api/";
+    }
+
+    /** Like Slack: form fields become strings; a field holding JSON text (an array or object) is parsed back. */
+    private static JsonObject form(String raw) {
+        JsonObject body = new JsonObject();
+        for (String pair : raw.split("&")) {
+            int eq = pair.indexOf('=');
+            String key = java.net.URLDecoder.decode(eq < 0 ? pair : pair.substring(0, eq), StandardCharsets.UTF_8);
+            String value = eq < 0 ? "" : java.net.URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+            if (value.startsWith("[") || value.startsWith("{")) {
+                body.add(key, JsonParser.parseString(value));
+            } else {
+                body.addProperty(key, value);
+            }
+        }
+        return body;
     }
 
     private String answer(String method, JsonObject body) {

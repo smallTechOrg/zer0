@@ -8,6 +8,7 @@ import com.google.gson.JsonParser;
 import com.zer0.config.Zer0Properties;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -25,6 +26,12 @@ public class SlackApi {
     static final int MAX_RETRIES = 3;
     static final long MAX_RETRY_AFTER_SECONDS = 20;
     private static final Gson GSON = new Gson();
+    /**
+     * Methods that accept a JSON body. Slack's read methods (users.info, conversations.info, conversations.members,
+     * auth.test, ...) ignore JSON bodies, so a JSON {"user": ...} reads as a missing argument (users.info then answers
+     * user_not_found). Every other method is sent form-encoded.
+     */
+    static final Set<String> JSON_METHODS = Set.of("chat.postMessage", "chat.update", "chat.postEphemeral");
 
     /** Who can read a channel: everyone in the workspace, or only its members (private channel, DM, group DM). */
     public enum Privacy { PUBLIC, PRIVATE }
@@ -174,6 +181,32 @@ public class SlackApi {
     }
 
     /** One Web API call with a JSON body. Returns the parsed response when {@code ok} is true, else throws. */
+    static String contentType(String method) {
+        return JSON_METHODS.contains(method) ? "application/json; charset=utf-8"
+                : "application/x-www-form-urlencoded; charset=utf-8";
+    }
+
+    /** The request body: JSON for {@link #JSON_METHODS}, otherwise form fields (non-string values as JSON text). */
+    static String encode(String method, JsonObject body) {
+        if (JSON_METHODS.contains(method)) {
+            return GSON.toJson(body);
+        }
+        StringBuilder form = new StringBuilder();
+        for (var entry : body.entrySet()) {
+            JsonElement v = entry.getValue();
+            if (v == null || v.isJsonNull()) {
+                continue;
+            }
+            String value = v.isJsonPrimitive() ? v.getAsString() : GSON.toJson(v);
+            if (form.length() > 0) {
+                form.append('&');
+            }
+            form.append(URLEncoder.encode(entry.getKey(), StandardCharsets.UTF_8)).append('=')
+                    .append(URLEncoder.encode(value, StandardCharsets.UTF_8));
+        }
+        return form.toString();
+    }
+
     JsonObject call(String method, JsonObject body) {
         if (token == null || token.isBlank()) {
             throw new SlackException(method, "no_bot_token");
@@ -184,8 +217,8 @@ public class SlackApi {
                 response = http.send(HttpRequest.newBuilder(URI.create(base + method))
                                 .timeout(Duration.ofSeconds(20))
                                 .header("Authorization", "Bearer " + token)
-                                .header("Content-Type", "application/json; charset=utf-8")
-                                .POST(HttpRequest.BodyPublishers.ofString(GSON.toJson(body), StandardCharsets.UTF_8))
+                                .header("Content-Type", contentType(method))
+                                .POST(HttpRequest.BodyPublishers.ofString(encode(method, body), StandardCharsets.UTF_8))
                                 .build(),
                         HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
             } catch (IOException e) {
