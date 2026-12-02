@@ -266,7 +266,9 @@ decide and the lists are ignored for good. A tenant that had owners and has none
 start: redirect URIs come from the setting (each an absolute `https` URL without fragment; `http` only for
 localhost). With `ZER0_OIDC_SECRET_<NAME>` set (at least 32 characters; a shorter one is ignored with a warning),
 its SHA-256 is the client's secret; without it the secret is
-managed on the admin page. Clients can also be added on the admin page. A client that leaves the setting stays,
+managed on the admin page. Clients can also be added on the admin page. `deploy/deploy.sh` mounts `ZER0_OIDC_SECRET_<NAME>` from Secret Manager
+(`zer0-oidc-secret-<name>`) for every MCP agent and for the agents that only sign people in through Zer0
+(`OIDC_ONLY_AGENTS`: scraper0, whose one client serves staging and production with two redirect URIs). A client that leaves the setting stays,
 managed on the admin page.
 
 ### Admin pages
