@@ -27,6 +27,8 @@ public final class FakeSlackServer implements AutoCloseable {
     /** A user's home workspace (default T1) and guest / Slack Connect flags, as users.info reports them. */
     public final Map<String, String> teams = new ConcurrentHashMap<>();
     public final Map<String, String> flags = new ConcurrentHashMap<>();
+    /** The users users.list reports, in order (each described as users.info would). */
+    public final List<String> workspace = new CopyOnWriteArrayList<>();
     private final AtomicInteger ts = new AtomicInteger(1000);
 
     public FakeSlackServer() throws IOException {
@@ -83,18 +85,21 @@ public final class FakeSlackServer implements AutoCloseable {
                 List<String> m = members.getOrDefault(body.get("channel").getAsString(), List.of());
                 yield "{\"ok\":true,\"members\":[" + String.join(",", m.stream().map(s -> "\"" + s + "\"").toList()) + "]}";
             }
-            case "users.info" -> {
-                String u = body.get("user").getAsString();
-                String email = emails.get(u);
-                yield "{\"ok\":true,\"user\":{\"id\":\"" + u + "\",\"team_id\":\"" + teams.getOrDefault(u, "T1")
-                        + "\"," + (flags.containsKey(u) ? "\"" + flags.get(u) + "\":true," : "")
-                        + "\"name\":\"" + u.toLowerCase() + "\",\"is_bot\":"
-                        + bots.getOrDefault(u, u.equals(BOT)) + ",\"profile\":{\"image_72\":\"https://avatars.example/"
-                        + u + ".png\"" + (email == null ? "" : ",")
-                        + (email == null ? "" : "\"email\":\"" + email + "\"") + "}}}";
-            }
+            case "users.info" -> "{\"ok\":true,\"user\":" + user(body.get("user").getAsString()) + "}";
+            case "users.list" -> "{\"ok\":true,\"members\":[" + String.join(",", workspace.stream().map(this::user).toList())
+                    + "],\"response_metadata\":{\"next_cursor\":\"\"}}";
             default -> "{\"ok\":false,\"error\":\"unknown_method\"}";
         };
+    }
+
+    private String user(String u) {
+        String email = emails.get(u);
+        return "{\"id\":\"" + u + "\",\"team_id\":\"" + teams.getOrDefault(u, "T1")
+                + "\"," + (flags.containsKey(u) ? "\"" + flags.get(u) + "\":true," : "")
+                + "\"name\":\"" + u.toLowerCase() + "\",\"is_bot\":"
+                + bots.getOrDefault(u, u.equals(BOT)) + ",\"profile\":{\"image_72\":\"https://avatars.example/"
+                + u + ".png\"" + (email == null ? "" : ",")
+                + (email == null ? "" : "\"email\":\"" + email + "\"") + "}}";
     }
 
     public List<Call> calls(String method) {

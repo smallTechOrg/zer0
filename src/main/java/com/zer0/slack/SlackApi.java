@@ -14,7 +14,9 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Set;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
@@ -156,6 +158,37 @@ public class SlackApi {
         if (u == null) {
             throw new SlackException("users.info", "user_not_found");
         }
+        return user(u, userId);
+    }
+
+    /** Everyone users.list reports for the bot's workspace (bots, deleted users and guests included). */
+    public List<User> workspaceUsers() {
+        List<User> users = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < 100; page++) {
+            JsonObject body = new JsonObject();
+            body.addProperty("limit", 200);
+            if (cursor != null) {
+                body.addProperty("cursor", cursor);
+            }
+            JsonObject response = call("users.list", body);
+            if (response.get("members") instanceof JsonArray array) {
+                for (JsonElement e : array) {
+                    if (e instanceof JsonObject u && string(u, "id") != null) {
+                        users.add(user(u, string(u, "id")));
+                    }
+                }
+            }
+            cursor = response.get("response_metadata") instanceof JsonObject meta ? string(meta, "next_cursor") : null;
+            if (cursor == null || cursor.isEmpty()) {
+                break;
+            }
+        }
+        return users;
+    }
+
+    /** A users.info / users.list user object as a {@link User}. */
+    private static User user(JsonObject u, String userId) {
         JsonObject profile = u.get("profile") instanceof JsonObject p ? p : new JsonObject();
         String name = firstText(string(profile, "display_name"), string(u, "real_name"), string(profile, "real_name"),
                 string(u, "name"), userId);
@@ -163,6 +196,11 @@ public class SlackApi {
                 bool(u, "deleted"), string(u, "team_id"),
                 bool(u, "is_restricted") || bool(u, "is_ultra_restricted") || bool(u, "is_stranger"),
                 firstText(string(profile, "image_72"), string(profile, "image_48")));
+    }
+
+    /** The bot's own workspace id (auth.test). */
+    public String botTeamId() {
+        return string(call("auth.test", new JsonObject()), "team_id");
     }
 
     /** The name of the bot's own workspace (auth.test) when it is {@code teamId}, else null. */

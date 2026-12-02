@@ -19,8 +19,9 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
- * Who is asking in Slack, as Zer0 sees it: the workspace's tenant, the Zer0 user the Slack user has linked (only
- * through the one-time link Zer0 sends, confirmed after a Google sign-in with the same email), and their role per
+ * Who is asking in Slack, as Zer0 sees it: the workspace's tenant, the Zer0 user the Slack user has linked (through
+ * the one-time link Zer0 sends, confirmed after a Google sign-in with the same email, or by an owner's
+ * {@link SlackMembers} run), and their role per
  * agent. Decides which agents are offered to the model and mints the X-Zer0-Identity token for each agent call.
  *
  * <p>Every question checks the Slack profile (users.info): the user must belong to the event's workspace and must

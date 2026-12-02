@@ -188,7 +188,7 @@ moment: access removed since the code was issued gives `invalid_grant`. HTTPS re
 | `preassigned_role` | (tenant, lower-case email, agent, role, assigned by): agent roles for an email that is not a member yet; applied over the default roles when the person joins (domain auto-join or accepted invite), then deleted. No access by themselves |
 | `tenant_removed_email` | (tenant, lower-case email) an admin removed; such an email never gets default roles through Slack (V5) |
 | `slack_workspace` | team id → tenant |
-| `slack_user_link` | (team id, Slack user id) → user; made only by a confirmed one-time link (V4 removed earlier links) |
+| `slack_user_link` | (team id, Slack user id) → user; made by a confirmed one-time link, or by an owner's "Link all Slack workspace members" (V4 removed earlier links) |
 | `slack_link_code` | one-time Slack link codes (hash only), team id, Slack user id, Slack email, 60 min, single use |
 | `oidc_client` | `client_id` = agent name, SHA-256 of the secret, whether it came from the environment, exact redirect URIs, optional tenant scope, `managed_by` env / admin |
 | `oidc_code` | one-time codes (hash only), 60 s |
@@ -240,7 +240,13 @@ For each Slack question (and each button click) `AskerAccess` works out:
   (otherwise the code stays unused). The confirmation page shows the Slack display name, avatar and workspace name
   with the warning "Only continue if you just asked Zer0 in Slack and this is your Slack account", and the Slack
   profile is read again on the page and at confirmation: it must still be in the same workspace, have the same email
-  and not be a guest or Slack Connect user, or nothing is linked. Matching emails never link anything by themselves.
+  and not be a guest or Slack Connect user, or nothing is linked. Matching emails never link anything by themselves,
+  except when a tenant **owner** runs **Link all Slack workspace members** (`POST /admin/t/<tenant>/slack/link-members`,
+  CSRF, `SlackMembers`): Zer0 reads `users.list` of its own workspace (which must be the tenant's) and links every
+  member that passes the profile checks above and whose Slack email is in the tenant's domain and not removed from
+  it, to the Zer0 account with that email (a new one, not signed in yet, when there is none). A person who is not a
+  member yet joins as `member` with the default roles (and pre-assigned ones); members keep their roles; existing
+  links are never changed. Safe to run again when people join.
 - **Roles**: a linked person's `agent_role` rows; an unlinked person whose Slack email is in the tenant's domain,
   unknown to Zer0 and never removed from the tenant, gets the tenant's default roles under the pseudo subject
   `slack:<team>:<user>`; anyone else none.
@@ -312,5 +318,6 @@ managed on the admin page.
    as `<AGENT>_ZER0_CLIENT_SECRET` on the agent). Deploy.
 4. The bootstrap owner signs in at `/login`; roles now decide in Slack. On `/admin/t/smalltech` give agent roles
    (the people who were on `ZER0_AGENT_USERS_<NAME>` lists first). smallTech people get the default roles on their
-   own (domain); to get their own roles in Slack each person follows the one-time link Zer0 sends them once.
+   own (domain); to get their own roles in Slack each person follows the one-time link Zer0 sends them once, or an
+   owner links everyone at once with "Link all Slack workspace members" on `/admin/t/smalltech`.
 5. Agents switch on their side (`<AGENT>_ZER0_ISSUER`, …) and later `<AGENT>_REQUIRE_IDENTITY=true`.

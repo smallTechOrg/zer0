@@ -130,7 +130,9 @@ and refuses to deploy without `web/code`.
 grant agent roles on `/admin`. Until that first owner signs in, Slack access works as before
 (`ZER0_AGENT_USERS_<NAME>`); from then on, roles decide. Each person links their Slack user once through the
 one-time link Zer0 sends them privately in Slack (confirmed after Google sign-in with the same email as their Slack
-profile; needs the bot scope `users:read.email`, in `slack/manifest.yml`). Until then, people of the tenant's domain
+profile; needs the bot scope `users:read.email`, in `slack/manifest.yml`), or an owner links every member of the
+workspace in the organisation's domain at once with "Link all Slack workspace members" on `/admin/t/<tenant>`
+(re-run it when people join). Until then, people of the tenant's domain
 whom Zer0 does not know yet get only the default roles; invitations are accepted on `/me`.
 
 ## Recent turns and ratings

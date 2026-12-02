@@ -445,6 +445,16 @@ public class Directory {
         return used;
     }
 
+    /**
+     * Links the Slack user to {@code userId} unless they are linked already (an existing link is never changed
+     * here). Returns the Zer0 user they are linked to afterwards.
+     */
+    public String linkSlackUser(String teamId, String slackUserId, String userId) {
+        jdbc.sql("INSERT INTO slack_user_link (team_id, slack_user_id, user_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING")
+                .param(teamId).param(slackUserId).param(userId).update();
+        return linkedUser(teamId, slackUserId).orElseThrow();
+    }
+
     public List<SlackLink> links(String userId) {
         return jdbc.sql("""
                 SELECT l.team_id, l.slack_user_id, w.tenant FROM slack_user_link l
