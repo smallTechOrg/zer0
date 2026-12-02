@@ -41,7 +41,8 @@ web/            git submodule smallTechOrg/zer0-frontend-web: the zer0.smalltech
    `ZER0_SLACK_HOLD_OPEN_SECONDS`, default 280); Slack's retries of an event already in flight are dropped.
 3. `SlackHandler` resolves the asker (`AskerAccess`: workspace → tenant, Slack user → Zer0 user by profile email,
    agent roles), posts a status message in the thread, builds the audience, loads the thread's history and runs
-   `Zer0Agent`. (Slack users are linked to Zer0 accounts only by a one-time link, `SlackLinkController`.)
+   `Zer0Agent`. (Slack users are linked to Zer0 accounts by a one-time link, `SlackLinkController`, or all at once by an owner,
+   `SlackMembers`.)
 4. `Zer0Agent` offers the model the tools of the agents the asker has at least `viewer` on, minus the arguments
    Zer0 fills in itself (`audience`, `conversation`, `asker_slack_id`). It calls tools until the model writes its
    reply (max `ZER0_AGENT_MAX_STEPS`); each call carries a fresh `X-Zer0-Identity` JWT for that agent.

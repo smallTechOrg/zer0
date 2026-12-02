@@ -5,6 +5,7 @@ import com.zer0.identity.OidcClients;
 import com.zer0.identity.Roles;
 import com.zer0.identity.WebSessions;
 import com.zer0.mcp.AgentRegistry;
+import com.zer0.slack.SlackMembers;
 import jakarta.servlet.http.HttpServletRequest;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -50,11 +51,13 @@ public class AdminPagesController {
     private final Directory directory;
     private final OidcClients clients;
     private final AgentRegistry agents;
+    private final SlackMembers slackMembers;
     private final String issuer;
 
     public AdminPagesController(WebAuth auth, Directory directory, OidcClients clients, AgentRegistry agents,
-            com.zer0.config.Zer0Properties props) {
+            SlackMembers slackMembers, com.zer0.config.Zer0Properties props) {
         this.issuer = props.identity().issuer();
+        this.slackMembers = slackMembers;
         this.auth = auth;
         this.directory = directory;
         this.clients = clients;
@@ -269,6 +272,17 @@ public class AdminPagesController {
                     .append(select("default." + a, Roles.AGENT_ROLES, defaults.get(a), true)).append("</td></tr>");
         }
         b.append("</table><button>Save</button></form>");
+
+        if (owner) {
+            b.append("<h2>Slack</h2><form method=\"post\" action=\"").append(base).append("/slack/link-members\">")
+                    .append(Html.csrf(session))
+                    .append("<button>Link all Slack workspace members</button></form><p class=\"note\">Owners only. "
+                            + "Links every member of Zer0's Slack workspace whose Slack email is in the domain above "
+                            + "to the Zer0 account with that email, so Zer0's agents work for them in Slack right "
+                            + "away. People who are not members yet join with the default roles; members keep "
+                            + "their roles. Skips bots, guests, Slack Connect users, deactivated accounts, emails "
+                            + "outside the domain and people an admin removed. Run it again when people join.</p>");
+        }
         return Html.page(HttpStatus.OK, t.name() + " · Admin", b.toString(), Html.nav(true));
     }
 
@@ -328,6 +342,45 @@ public class AdminPagesController {
             log.info("Admin {} removed {} from {}", session.user().id(), user, tenant);
         }
         return back(tenant, message(result, "removed"));
+    }
+
+    /** Owners only: links every eligible member of the tenant's Slack workspace (see {@link SlackMembers}). */
+    @PostMapping("/admin/t/{tenant}/slack/link-members")
+    public ResponseEntity<String> linkSlackMembers(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        WebSessions.Session session = ((Allowed) gate).session();
+        if (!auth.ownsTenant(session, tenant)) {
+            return Html.page(HttpStatus.FORBIDDEN, "Not allowed", "<p>Only an owner can link the Slack workspace's "
+                    + "members.</p>", Html.nav(true));
+        }
+        SlackMembers.Report report;
+        try {
+            report = slackMembers.linkAll(tenant);
+        } catch (SlackMembers.NotPossible e) {
+            return Html.page(HttpStatus.CONFLICT, "Slack members", "<p class=\"err\">" + Html.e(e.getMessage())
+                    + "</p><p><a href=\"/admin/t/" + Html.e(tenant) + "\">Back</a></p>", Html.nav(true));
+        }
+        log.info("Owner {} linked the Slack members of {} to {}: {}", session.user().id(), report.teamId(), tenant,
+                report.counts());
+        StringBuilder b = new StringBuilder("<p>Workspace <code>").append(Html.e(report.teamId())).append("</code>: ");
+        b.append(String.join(", ", report.counts().entrySet().stream()
+                .map(e -> e.getValue() + " " + Html.e(e.getKey().text())).toList()));
+        b.append(".</p><table><tr><th>Slack user</th><th>Email</th><th>Result</th></tr>");
+        for (SlackMembers.Outcome o : report.outcomes()) {
+            if (o.result() == SlackMembers.Result.BOT) {
+                continue;
+            }
+            b.append("<tr><td>").append(Html.e(o.name())).append(" <span class=\"note\">")
+                    .append(Html.e(o.slackUserId())).append("</span></td><td>")
+                    .append(Html.e(o.email() == null ? "-" : o.email())).append("</td><td>")
+                    .append(Html.e(o.result().text())).append("</td></tr>");
+        }
+        b.append("</table><p><a href=\"/admin/t/").append(Html.e(tenant)).append("\">Back</a></p>");
+        return Html.page(HttpStatus.OK, "Slack members", b.toString(), Html.nav(true));
     }
 
     private static String message(Directory.Change result, String done) {
