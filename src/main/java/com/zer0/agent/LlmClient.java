@@ -14,8 +14,9 @@ public interface LlmClient {
 
     /**
      * One small model call outside any conversation: a system prompt, one user message and one
-     * tool the model is asked to call. Cheap settings (low effort, short output). Throws
-     * {@link LlmException} when the call fails.
+     * tool the model is asked to call. Cheap settings (low effort, short output). The call is not
+     * forced (Claude Sonnet/Opus 5.5 reject a forced tool_choice), so the turn may carry no tool
+     * call; callers treat that as their default answer. Throws {@link LlmException} when the call fails.
      */
     LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool);
 

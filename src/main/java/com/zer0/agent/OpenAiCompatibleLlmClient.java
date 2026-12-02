@@ -61,12 +61,9 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         messages.add(message("system", systemPrompt));
         messages.add(message("user", userText));
         JsonObject body = request(messages, List.of(tool), ONE_SHOT_MAX_TOKENS);
-        JsonObject choice = new JsonObject();
-        choice.addProperty("type", "function");
-        JsonObject fn = new JsonObject();
-        fn.addProperty("name", tool.name());
-        choice.add("function", fn);
-        body.add("tool_choice", choice);
+        // Not a forced call: Claude Sonnet/Opus 5.5 reject tool_choice "required" or a named function with HTTP 400.
+        // The system prompt asks for the tool; the caller treats "no tool call" as its default answer.
+        body.addProperty("tool_choice", "auto");
         return toTurn(call(body)).turn();
     }
 
@@ -95,6 +92,9 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
         function.addProperty("name", spec.name());
         function.addProperty("description", spec.description());
         function.add("parameters", parameters);
+        if (spec.strict()) {
+            function.addProperty("strict", true);
+        }
         JsonObject tool = new JsonObject();
         tool.addProperty("type", "function");
         tool.add("function", function);
