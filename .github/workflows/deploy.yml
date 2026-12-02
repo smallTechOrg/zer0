@@ -30,7 +30,7 @@ permissions:
 
 env:
   WORKLOAD_IDENTITY_PROVIDER: projects/870371939888/locations/global/workloadIdentityPools/github/providers/zer0-github
-  DEPLOY_SERVICE_ACCOUNT: github-actions-deployer@ai-agent-boilerplate0.iam.gserviceaccount.com
+  DEPLOY_SERVICE_ACCOUNT: zer0-deployer@ai-agent-boilerplate0.iam.gserviceaccount.com
   STEPS: ${{ inputs.steps || 'deploy verify' }}
 
 jobs:
