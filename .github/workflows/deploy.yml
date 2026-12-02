@@ -40,10 +40,8 @@ jobs:
     environment: production
     env:
       # Secrets come from Secret Manager (deploy/deploy.sh SECRET_ENV), not from GitHub.
-      ZER0_LLM_API_KEY: ${{ secrets.ZER0_LLM_API_KEY }}
       ZER0_LLM_BASE_URL: ${{ vars.ZER0_LLM_BASE_URL }}
       ZER0_LLM_MODEL: ${{ vars.ZER0_LLM_MODEL }}
-      ZER0_ANTHROPIC_MODEL: ${{ vars.ZER0_ANTHROPIC_MODEL }}
       ZER0_INPUT_PRICE: ${{ vars.ZER0_INPUT_PRICE }}
       ZER0_OUTPUT_PRICE: ${{ vars.ZER0_OUTPUT_PRICE }}
       ZER0_MONTHLY_BUDGET_USD: ${{ vars.ZER0_MONTHLY_BUDGET_USD }}

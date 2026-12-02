@@ -12,8 +12,9 @@
 # adding a secret version and redeploying. Other settings are plain env vars from THIS process's environment (GitHub
 # Actions fills them from the `production` environment), written to a private temporary file and never printed.
 # Required secrets: zer0-slack-bot-token zer0-slack-signing-secret zer0-database-password zer0-mcp-token-tools0
-#   zer0-signing-key (Zer0 refuses to start on a non-localhost ZER0_PUBLIC_URL without it), and zer0-anthropic-api-key
-#   unless ZER0_LLM_BASE_URL + ZER0_LLM_MODEL are set. Identity hub: zer0-google-client-secret once
+#   zer0-signing-key (Zer0 refuses to start on a non-localhost ZER0_PUBLIC_URL without it), and zer0-router0-api-key
+#   (Zer0's router0 token, mounted as ZER0_LLM_API_KEY; the model is called only through router0). Identity hub:
+#   zer0-google-client-secret once
 #   ZER0_GOOGLE_CLIENT_ID is set.
 set -euo pipefail
 
@@ -82,7 +83,7 @@ run() { echo "\$ $*"; if [ "$APPLY" -eq 1 ]; then eval "$*"; fi; }
 note() { echo "# $*"; }
 
 REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0 ZER0_SIGNING_KEY)
-OPTIONAL_ENV=(ZER0_ANTHROPIC_API_KEY ZER0_ANTHROPIC_MODEL ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
+OPTIONAL_ENV=(ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
   ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX ZER0_ADMIN_TOKEN
   "${MCP_TOKEN_ENV[@]}" "${MCP_USERS_ENV[@]}"
   ZER0_PUBLIC_URL ZER0_GOOGLE_CLIENT_ID ZER0_GOOGLE_CLIENT_SECRET ZER0_SIGNING_KEY_ID
@@ -90,11 +91,12 @@ OPTIONAL_ENV=(ZER0_ANTHROPIC_API_KEY ZER0_ANTHROPIC_MODEL ZER0_LLM_BASE_URL ZER0
 FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"
   "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_MCP_SERVERS=$MCP_SERVERS")
 # Taken from Secret Manager (secret = lower-case name with dashes), never from this process's environment.
-SECRET_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY ZER0_ANTHROPIC_API_KEY
+SECRET_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY ZER0_LLM_API_KEY
   ZER0_ADMIN_TOKEN ZER0_GOOGLE_CLIENT_SECRET ZER0_MCP_TOKEN_TOOLS0 "${MCP_TOKEN_ENV[@]}" "${OIDC_SECRET_ENV[@]}")
-REQUIRED_SECRETS=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0 ZER0_SIGNING_KEY)
-secret_name() { echo "$1" | tr '[:upper:]_' '[:lower:]-'; }
-DEFAULT_ENV=("ZER0_ANTHROPIC_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
+REQUIRED_SECRETS=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_MCP_TOKEN_TOOLS0 ZER0_SIGNING_KEY ZER0_LLM_API_KEY)
+# ZER0_LLM_API_KEY is Zer0's router0 service token (secret zer0-router0-api-key); every other secret is the lower-case name.
+secret_name() { if [ "$1" = ZER0_LLM_API_KEY ]; then echo zer0-router0-api-key; else echo "$1" | tr '[:upper:]_' '[:lower:]-'; fi; }
+DEFAULT_ENV=("ZER0_LLM_BASE_URL=https://api.router0.smalltech.in/v1" "ZER0_LLM_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
   "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3" "ZER0_PUBLIC_URL=$SERVICE_URL" "ZER0_DEFAULT_TENANT=smalltech")
 
 ENVFILE="<env-file>"
@@ -109,9 +111,6 @@ make_secrets_flag() {
   for v in "${REQUIRED_SECRETS[@]}"; do
     [[ " ${pairs[*]} " == *" $v="* ]] || missing+=("$(secret_name "$v")")
   done
-  if [[ " ${pairs[*]} " != *" ZER0_ANTHROPIC_API_KEY="* ]] && { [ -z "${ZER0_LLM_BASE_URL:-}" ] || [ -z "${ZER0_LLM_MODEL:-}" ]; }; then
-    missing+=("zer0-anthropic-api-key (or set ZER0_LLM_BASE_URL + ZER0_LLM_MODEL)")
-  fi
   if [ -n "${ZER0_GOOGLE_CLIENT_ID:-}" ] && [[ " ${pairs[*]} " != *" ZER0_GOOGLE_CLIENT_SECRET="* ]]; then
     missing+=("zer0-google-client-secret (identity is on: ZER0_GOOGLE_CLIENT_ID is set)")
   fi
