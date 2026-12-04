@@ -1,0 +1,456 @@
+package com.zer0;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonNull;
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.zer0.identity.OidcClients;
+import com.zer0.support.FakeSlackServer;
+import com.zer0.support.IdentityData;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import java.util.function.Consumer;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
+import org.springframework.http.MediaType;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.mock.web.MockHttpServletResponse;
+import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+
+/**
+ * POST /api/agents/notify: client authentication as at the token endpoint, agent and tenant scope, recipient checks,
+ * the Slack DM (plain text, no injected markup, link buttons, deadline in local time), dedupe and body validation.
+ */
+@SpringBootTest
+@ActiveProfiles("test")
+@AutoConfigureMockMvc
+class AgentNotifyTest {
+
+    static final String PATH = "/api/agents/notify";
+    /** Characters that must be form-url-encoded in the Basic header (as code0 does with quote(safe='')). */
+    static final String CODE0_SECRET = "c0:secret%with+special/chars-0123456789abcdef";
+    static final String SALES0_SECRET = "s0-oidc-secret-1234567890-abcdefghijkl";
+    static final FakeSlackServer slack;
+
+    static {
+        try {
+            slack = new FakeSlackServer();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @AfterAll
+    static void stop() {
+        slack.close();
+    }
+
+    @DynamicPropertySource
+    static void wire(DynamicPropertyRegistry registry) {
+        registry.add("zer0.slack.bot-token", () -> "xoxb-test");
+        registry.add("zer0.slack.api-base", slack::apiBase);
+        registry.add("zer0.identity.oidc-clients", () -> "code0=https://code0.smalltech.in/auth/zer0/callback;"
+                + "sales0=https://sales0.smalltech.in/auth/zer0/callback");
+        registry.add("ZER0_OIDC_SECRET_CODE0", () -> CODE0_SECRET);
+        registry.add("ZER0_OIDC_SECRET_SALES0", () -> SALES0_SECRET);
+    }
+
+    @Autowired
+    MockMvc mvc;
+
+    @Autowired
+    JdbcClient jdbc;
+
+    @Autowired
+    OidcClients clients;
+
+    String ana;
+    String owner;
+
+    @BeforeEach
+    void reset() {
+        IdentityData.reset(jdbc);
+        clients.syncFromEnvironment();
+        slack.calls.clear();
+        slack.emails.clear();
+        slack.flags.clear();
+        slack.teams.clear();
+        slack.failingChannels.clear();
+        jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T1', 'smalltech')").update();
+        owner = IdentityData.user(jdbc, "owner@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", owner, "owner");
+        ana = IdentityData.user(jdbc, "ana@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", ana, "member");
+        IdentityData.role(jdbc, "smalltech", ana, "code0", "viewer");
+        link("T1", "UANA", ana);
+    }
+
+    void link(String team, String slackUser, String userId) {
+        jdbc.sql("INSERT INTO slack_user_link (team_id, slack_user_id, user_id) VALUES (?, ?, ?)").param(team)
+                .param(slackUser).param(userId).update();
+    }
+
+    static String basic(String id, String secret) {
+        String raw = URLEncoder.encode(id, StandardCharsets.UTF_8) + ":" + URLEncoder.encode(secret, StandardCharsets.UTF_8);
+        return "Basic " + Base64.getEncoder().encodeToString(raw.getBytes(StandardCharsets.UTF_8));
+    }
+
+    JsonObject body(String recipient) {
+        JsonObject b = new JsonObject();
+        b.addProperty("v", 1);
+        b.addProperty("agent", "code0");
+        b.addProperty("tenant", "smalltech");
+        b.addProperty("recipient_sub", recipient);
+        b.addProperty("kind", "succeeded");
+        b.addProperty("title", "Your build is ready");
+        b.addProperty("text", "The habit tracker passed its checks.\nOpen the demo to try it.");
+        b.addProperty("url", "https://code0.smalltech.in/b/b_123");
+        b.addProperty("demo_url", "https://code0.smalltech.in/apps/b_123/");
+        b.add("deadline_at", JsonNull.INSTANCE);
+        b.addProperty("dedupe_key", "code0:b_123:" + System.nanoTime());
+        return b;
+    }
+
+    JsonObject body(String recipient, Consumer<JsonObject> change) {
+        JsonObject b = body(recipient);
+        change.accept(b);
+        return b;
+    }
+
+    MockHttpServletResponse send(String auth, String json) throws Exception {
+        var b = post(PATH).contentType(MediaType.APPLICATION_JSON).content(json);
+        if (auth != null) {
+            b.header("Authorization", auth);
+        }
+        return mvc.perform(b).andReturn().getResponse();
+    }
+
+    MockHttpServletResponse send(JsonObject body) throws Exception {
+        return send(basic("code0", CODE0_SECRET), body.toString());
+    }
+
+    static JsonObject json(MockHttpServletResponse r) throws Exception {
+        return JsonParser.parseString(r.getContentAsString()).getAsJsonObject();
+    }
+
+    static void assertNotDelivered(MockHttpServletResponse r, String reason) throws Exception {
+        assertThat(r.getStatus()).isEqualTo(200);
+        assertThat(json(r).get("delivered").getAsBoolean()).isFalse();
+        assertThat(json(r).get("reason").getAsString()).isEqualTo(reason);
+    }
+
+    static void assertDelivered(MockHttpServletResponse r) throws Exception {
+        assertThat(r.getStatus()).isEqualTo(202);
+        assertThat(json(r).get("delivered").getAsBoolean()).isTrue();
+    }
+
+    List<FakeSlackServer.Call> posts() {
+        return slack.calls("chat.postMessage");
+    }
+
+    // ---- authentication and scope ----
+
+    @Test
+    void clientAuthenticationFailsWithInvalidClient() throws Exception {
+        String json = body(ana).toString();
+        for (String auth : new String[] {null, basic("code0", "wrong"), basic("code0", CODE0_SECRET + "x"),
+                basic("nobody", CODE0_SECRET), basic("sales0", CODE0_SECRET), "Bearer " + CODE0_SECRET, "Basic !!!",
+                "Basic " + Base64.getEncoder().encodeToString(("code0:" + CODE0_SECRET).getBytes(StandardCharsets.UTF_8))}) {
+            MockHttpServletResponse r = send(auth, json);
+            assertThat(r.getStatus()).as(String.valueOf(auth)).isEqualTo(401);
+            assertThat(json(r).get("error").getAsString()).isEqualTo("invalid_client");
+            assertThat(r.getHeader("WWW-Authenticate")).startsWith("Basic");
+        }
+        assertThat(slack.calls).isEmpty();
+        assertThat(jdbc.sql("SELECT count(*) FROM agent_notification").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void anAuthenticatedClientIsDeliveredToTheLinkedSlackAccount() throws Exception {
+        MockHttpServletResponse r = send(body(ana));
+        assertDelivered(r);
+        assertThat(r.getHeader("Cache-Control")).contains("no-store");
+        assertThat(slack.calls("conversations.open")).hasSize(1);
+        assertThat(slack.calls("conversations.open").get(0).body().get("users").getAsString()).isEqualTo("UANA");
+        assertThat(posts()).hasSize(1);
+        JsonObject message = posts().get(0).body();
+        assertThat(message.get("channel").getAsString()).isEqualTo("DUANA");
+        assertThat(message.get("text").getAsString()).isEqualTo("✅ Done: Your build is ready");
+        JsonArray blocks = message.getAsJsonArray("blocks");
+        JsonObject header = blocks.get(0).getAsJsonObject();
+        assertThat(header.get("type").getAsString()).isEqualTo("header");
+        assertThat(header.getAsJsonObject("text").get("type").getAsString()).isEqualTo("plain_text");
+        assertThat(header.getAsJsonObject("text").get("text").getAsString()).isEqualTo("Your build is ready");
+        JsonObject text = blocks.get(1).getAsJsonObject().getAsJsonObject("text");
+        assertThat(text.get("type").getAsString()).isEqualTo("plain_text");
+        assertThat(text.get("text").getAsString()).isEqualTo("The habit tracker passed its checks.\nOpen the demo to try it.");
+        JsonArray buttons = blocks.get(3).getAsJsonObject().getAsJsonArray("elements");
+        assertThat(buttons).hasSize(2);
+        assertThat(buttons.get(0).getAsJsonObject().get("url").getAsString()).isEqualTo("https://code0.smalltech.in/b/b_123");
+        assertThat(buttons.get(1).getAsJsonObject().get("url").getAsString())
+                .isEqualTo("https://code0.smalltech.in/apps/b_123/");
+        assertThat(jdbc.sql("SELECT outcome FROM agent_notification").query(String.class).single()).isEqualTo("delivered");
+    }
+
+    @Test
+    void everyLinkedSlackAccountInTheTenantsWorkspaceGetsTheDm() throws Exception {
+        link("T1", "UANA2", ana);
+        IdentityData.tenant(jdbc, "acme", "Acme");
+        jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T9', 'acme')").update();
+        link("T9", "UANAACME", ana);
+        assertDelivered(send(body(ana)));
+        assertThat(posts()).extracting(c -> c.body().get("channel").getAsString())
+                .containsExactlyInAnyOrder("DUANA", "DUANA2");
+    }
+
+    @Test
+    void theAgentMustBeTheAuthenticatedClient() throws Exception {
+        MockHttpServletResponse r = send(body(ana, b -> b.addProperty("agent", "sales0")));
+        assertThat(r.getStatus()).isEqualTo(403);
+        assertThat(json(r).get("error").getAsString()).isEqualTo("forbidden");
+        // sales0's own credentials cannot speak for code0 either.
+        assertThat(send(basic("sales0", SALES0_SECRET), body(ana).toString()).getStatus()).isEqualTo(403);
+        assertThat(slack.calls).isEmpty();
+    }
+
+    @Test
+    void theTenantMustBeInTheClientsScope() throws Exception {
+        IdentityData.tenant(jdbc, "acme", "Acme");
+        jdbc.sql("UPDATE oidc_client SET tenant = 'smalltech' WHERE client_id = 'code0'").update();
+        assertThat(send(body(ana, b -> b.addProperty("tenant", "acme"))).getStatus()).isEqualTo(403);
+        assertThat(send(body(ana, b -> b.addProperty("tenant", "nowhere"))).getStatus()).isEqualTo(403);
+        assertThat(send(body(ana, b -> b.addProperty("tenant", "Not A Slug"))).getStatus()).isEqualTo(403);
+        assertDelivered(send(body(ana)));
+        // A client without a tenant scope may notify in any existing tenant (as it may sign people in to any).
+        jdbc.sql("UPDATE oidc_client SET tenant = NULL WHERE client_id = 'code0'").update();
+        assertNotDelivered(send(body(ana, b -> b.addProperty("tenant", "acme"))), "unknown_recipient");
+        assertThat(send(body(ana, b -> b.addProperty("tenant", "nowhere"))).getStatus()).isEqualTo(403);
+    }
+
+    // ---- recipients ----
+
+    @Test
+    void anUnknownRecipientIsNotDelivered() throws Exception {
+        assertNotDelivered(send(body("u_nobodyatall0000000000")), "unknown_recipient");
+        String stranger = IdentityData.user(jdbc, "stranger@elsewhere.com");
+        link("T1", "USTRANGER", stranger);
+        assertNotDelivered(send(body(stranger)), "unknown_recipient");
+        // A Slack user of a workspace that is not the tenant's, or a guest of the tenant's workspace.
+        assertNotDelivered(send(body("slack:T9:UANA")), "unknown_recipient");
+        slack.flags.put("UGUEST", "is_restricted");
+        slack.emails.put("UGUEST", "guest@smalltech.in");
+        assertNotDelivered(send(body("slack:T1:UGUEST")), "unknown_recipient");
+        assertThat(posts()).isEmpty();
+    }
+
+    @Test
+    void aMemberWithoutViewerOnTheAgentHasNoAccess() throws Exception {
+        String bo = IdentityData.user(jdbc, "bo@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", bo, "admin");
+        IdentityData.role(jdbc, "smalltech", bo, "sales0", "admin");
+        link("T1", "UBO", bo);
+        assertNotDelivered(send(body(bo)), "no_access");
+        // A linked Slack sub follows the linked account's roles.
+        slack.emails.put("UBO", "bo@smalltech.in");
+        assertNotDelivered(send(body("slack:T1:UBO")), "no_access");
+        // An unlinked Slack user outside the tenant's domain gets no roles.
+        slack.emails.put("UGMAIL", "someone@gmail.com");
+        assertNotDelivered(send(body("slack:T1:UGMAIL")), "no_access");
+        assertThat(posts()).isEmpty();
+    }
+
+    @Test
+    void aRecipientWithoutASlackLinkInTheTenantIsNotDelivered() throws Exception {
+        String cy = IdentityData.user(jdbc, "cy@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", cy, "member");
+        IdentityData.role(jdbc, "smalltech", cy, "code0", "editor");
+        assertNotDelivered(send(body(cy)), "no_slack_link");
+        // A link in another tenant's workspace does not count.
+        IdentityData.tenant(jdbc, "acme", "Acme");
+        jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T9', 'acme')").update();
+        link("T9", "UCY", cy);
+        assertNotDelivered(send(body(cy)), "no_slack_link");
+        assertThat(posts()).isEmpty();
+    }
+
+    @Test
+    void aSlackSubIsDeliveredToThatSlackUser() throws Exception {
+        link("T1", "UANA2", ana);
+        slack.emails.put("UANA2", "ana@smalltech.in");
+        assertDelivered(send(body("slack:T1:UANA2")));
+        assertThat(posts()).extracting(c -> c.body().get("channel").getAsString()).containsExactly("DUANA2");
+        // An unlinked member of the tenant's domain gets the default roles; with code0 among them, a DM.
+        jdbc.sql("INSERT INTO tenant_default_role (tenant, agent, role) VALUES ('smalltech', 'code0', 'viewer')").update();
+        slack.emails.put("UNEW", "new@smalltech.in");
+        assertDelivered(send(body("slack:T1:UNEW")));
+        assertThat(posts()).extracting(c -> c.body().get("channel").getAsString()).containsExactly("DUANA2", "DUNEW");
+    }
+
+    // ---- dedupe ----
+
+    @Test
+    void aDedupeKeySeenInTheLast24HoursIsAnsweredAsTheFirstAndNotSentAgain() throws Exception {
+        JsonObject first = body(ana, b -> b.addProperty("dedupe_key", "code0:b_1:7"));
+        assertDelivered(send(first));
+        assertDelivered(send(first));
+        assertDelivered(send(body(ana, b -> {
+            b.addProperty("dedupe_key", "code0:b_1:7");
+            b.addProperty("title", "Something else");
+        })));
+        assertThat(posts()).hasSize(1);
+
+        // A first answer "not delivered" is repeated too.
+        JsonObject unknown = body("u_nobodyatall0000000000", b -> b.addProperty("dedupe_key", "code0:b_2:1"));
+        assertNotDelivered(send(unknown), "unknown_recipient");
+        assertNotDelivered(send(unknown), "unknown_recipient");
+
+        // The same key from another agent is another notification.
+        IdentityData.role(jdbc, "smalltech", ana, "sales0", "viewer");
+        assertDelivered(send(basic("sales0", SALES0_SECRET), body(ana, b -> {
+            b.addProperty("agent", "sales0");
+            b.addProperty("dedupe_key", "code0:b_1:7");
+        }).toString()));
+        assertThat(posts()).hasSize(2);
+
+        // After 24 hours the key is new again.
+        jdbc.sql("UPDATE agent_notification SET created_at = now() - interval '25 hours' WHERE agent = 'code0'").update();
+        assertDelivered(send(first));
+        assertThat(posts()).hasSize(3);
+    }
+
+    @Test
+    void aFailedSlackDeliveryIsRetryableAndNotRemembered() throws Exception {
+        slack.failingChannels.add("DUANA");
+        JsonObject b = body(ana, x -> x.addProperty("dedupe_key", "code0:b_9:3"));
+        MockHttpServletResponse r = send(b);
+        assertThat(r.getStatus()).isEqualTo(503);
+        assertThat(json(r).get("delivered").getAsBoolean()).isFalse();
+        assertThat(jdbc.sql("SELECT count(*) FROM agent_notification").query(Long.class).single()).isZero();
+        slack.failingChannels.clear();
+        assertDelivered(send(b));
+        assertThat(slack.calls("chat.postMessage")).hasSize(2);
+    }
+
+    // ---- rendering ----
+
+    @Test
+    void theAgentCannotInjectSlackMarkupOrMentions() throws Exception {
+        String title = "<!channel> *urgent* <@U999> <https://evil.example|click> & more";
+        String text = "Hi <!here>, see <https://evil.example|this> _now_ `x` ‮gnp.exe\u0007\nline two";
+        assertDelivered(send(body(ana, b -> {
+            b.addProperty("title", title);
+            b.addProperty("text", text);
+        })));
+        JsonObject message = posts().get(0).body();
+        assertThat(message.get("text").getAsString())
+                .isEqualTo("✅ Done: &lt;!channel&gt; *urgent* &lt;@U999&gt; &lt;https://evil.example|click&gt; &amp; more");
+        JsonArray blocks = message.getAsJsonArray("blocks");
+        // The agent's words are only ever plain_text, which Slack never parses for mentions, links or formatting.
+        assertThat(blocks.get(0).getAsJsonObject().getAsJsonObject("text").get("type").getAsString())
+                .isEqualTo("plain_text");
+        assertThat(blocks.get(0).getAsJsonObject().getAsJsonObject("text").get("text").getAsString()).isEqualTo(title);
+        JsonObject section = blocks.get(1).getAsJsonObject().getAsJsonObject("text");
+        assertThat(section.get("type").getAsString()).isEqualTo("plain_text");
+        assertThat(section.get("text").getAsString())
+                .isEqualTo("Hi <!here>, see <https://evil.example|this> _now_ `x`  gnp.exe \nline two");
+        for (String mrkdwn : mrkdwnTexts(blocks)) {
+            assertThat(mrkdwn).doesNotContain("<!channel>", "<!here>", "<@U999>", "evil.example");
+        }
+        // Newlines cannot break the title out of its header.
+        assertDelivered(send(body(ana, b -> b.addProperty("title", "one\ntwo\r\nthree"))));
+        assertThat(posts().get(1).body().getAsJsonArray("blocks").get(0).getAsJsonObject().getAsJsonObject("text")
+                .get("text").getAsString()).isEqualTo("one two three");
+    }
+
+    static List<String> mrkdwnTexts(JsonElement e) {
+        List<String> out = new ArrayList<>();
+        if (e instanceof JsonObject o) {
+            if (o.has("type") && "mrkdwn".equals(o.get("type").getAsString())) {
+                out.add(o.get("text").getAsString());
+            }
+            o.entrySet().forEach(x -> out.addAll(mrkdwnTexts(x.getValue())));
+        } else if (e instanceof JsonArray a) {
+            a.forEach(x -> out.addAll(mrkdwnTexts(x)));
+        }
+        return out;
+    }
+
+    @Test
+    void aNeedsYouDeadlineIsShownInTheReadersLocalTime() throws Exception {
+        assertDelivered(send(body(ana, b -> {
+            b.addProperty("kind", "needs_you");
+            b.addProperty("deadline_at", "2026-12-04T15:10:00Z");
+            b.add("demo_url", JsonNull.INSTANCE);
+        })));
+        JsonArray blocks = posts().get(0).body().getAsJsonArray("blocks");
+        long epoch = Instant.parse("2026-12-04T15:10:00Z").getEpochSecond();
+        assertThat(mrkdwnTexts(blocks)).containsExactly("✋ Needs you · from code0 · answer by <!date^" + epoch
+                + "^{date_short_pretty} at {time}|2026-12-04 15:10 UTC>");
+        JsonArray buttons = blocks.get(3).getAsJsonObject().getAsJsonArray("elements");
+        assertThat(buttons).hasSize(1);
+        assertThat(buttons.get(0).getAsJsonObject().getAsJsonObject("text").get("text").getAsString())
+                .isEqualTo("Answer in code0");
+    }
+
+    // ---- validation ----
+
+    @Test
+    void aBadBodyIs400() throws Exception {
+        List<Consumer<JsonObject>> bad = List.of(
+                b -> b.addProperty("v", 2),
+                b -> b.remove("v"),
+                b -> b.addProperty("kind", "other"),
+                b -> b.remove("kind"),
+                b -> b.addProperty("title", "x".repeat(151)),
+                b -> b.addProperty("title", "  "),
+                b -> b.addProperty("title", 5),
+                b -> b.addProperty("text", "x".repeat(1001)),
+                b -> b.remove("text"),
+                b -> b.addProperty("url", "http://code0.smalltech.in/b/1"),
+                b -> b.addProperty("url", "javascript:alert(1)"),
+                b -> b.addProperty("url", "https://user:pw@code0.smalltech.in/b/1"),
+                b -> b.addProperty("demo_url", "ftp://x.example/"),
+                b -> b.addProperty("demo_url", 3),
+                b -> b.addProperty("deadline_at", "2026-12-04T15:10:00Z"),
+                b -> {
+                    b.addProperty("kind", "needs_you");
+                    b.addProperty("deadline_at", "tomorrow");
+                },
+                b -> b.addProperty("recipient_sub", "ana@smalltech.in"),
+                b -> b.addProperty("recipient_sub", "slack:T1"),
+                b -> b.remove("dedupe_key"),
+                b -> b.addProperty("dedupe_key", "has spaces"),
+                b -> b.addProperty("dedupe_key", "k".repeat(201)),
+                b -> b.remove("tenant"));
+        for (Consumer<JsonObject> change : bad) {
+            JsonObject b = body(ana, change);
+            MockHttpServletResponse r = send(b);
+            assertThat(r.getStatus()).as(b.toString()).isEqualTo(400);
+            assertThat(json(r).get("error").getAsString()).isEqualTo("invalid_request");
+        }
+        for (String raw : new String[] {"", "not json", "[1,2]", "{\"v\":1", "x".repeat(20_000)}) {
+            assertThat(send(basic("code0", CODE0_SECRET), raw).getStatus()).as(raw).isEqualTo(400);
+        }
+        assertThat(slack.calls).isEmpty();
+        // The limits themselves are fine (counted in characters, so emoji count once).
+        assertDelivered(send(body(ana, b -> {
+            b.addProperty("title", "🚀".repeat(150));
+            b.addProperty("text", "y".repeat(1000));
+        })));
+    }
+}

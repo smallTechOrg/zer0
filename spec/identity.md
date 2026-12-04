@@ -154,6 +154,7 @@ REQUIRE_IDENTITY false/true; and for web sign-in: state/nonce mismatch, PKCE, co
 | `GET /me` | My access: organisations, organisation role, agent roles, linked Slack accounts |
 | `GET /admin`, `/admin/t/<tenant>`, `/admin/clients` | admin pages (below) |
 | `GET /admin/turns`, `/admin/feedback/summary` | read-only JSON (architecture.md): bearer `ZER0_ADMIN_TOKEN` or a sign-in as owner/admin of the default tenant |
+| `POST /api/agents/notify` | an agent tells one person something in Slack (below, "Agent notifications"): the agent's OIDC client credentials |
 
 **Authorize.** An unknown `client_id` or a `redirect_uri` that is not exactly one of the client's registered URIs
 is shown as an error page (400) and never redirected. Every other request error is redirected to the redirect URI
@@ -175,6 +176,61 @@ concurrent requests, and a wrong client, redirect URI or verifier cannot burn it
 moment: access removed since the code was issued gives `invalid_grant`. HTTPS responses carry
 `Strict-Transport-Security`.
 
+### Agent notifications
+
+An agent that is a registered OIDC client (e.g. code0, smallTechOrg/code0 `notify/zer0.py`) asks Zer0 to tell one
+person something ("your build needs you", "done", "failed"); Zer0 sends it as a Slack DM from the Zer0 app.
+
+```
+POST /api/agents/notify
+Authorization: Basic base64(urlenc(client_id) ":" urlenc(client_secret))    # as at the token endpoint
+Content-Type: application/json
+{ "v": 1, "agent": "code0", "tenant": "smalltech", "recipient_sub": "u_…" | "slack:<team>:<user>",
+  "kind": "needs_you" | "succeeded" | "failed", "title": "≤ 150 characters", "text": "≤ 1000 characters",
+  "url": "https://…", "demo_url": "https://…" | null, "deadline_at": "2026-12-04T15:10:00Z" | null,
+  "dedupe_key": "code0:<build_id>:<event_seq>" }
+```
+
+1. **Client.** client_secret_basic exactly as `POST /oauth2/token` (form-url-encoded id and secret, compared in constant
+   time whether or not the client exists): otherwise 401 `invalid_client` with `WWW-Authenticate: Basic`, before the
+   body is looked at.
+2. **Body** (400 `invalid_request` with a plain `error_description`): a JSON object of at most 16 KiB; `v` = 1;
+   `agent` and `tenant` strings; `recipient_sub` a Zer0 user id (`u_…`) or `slack:<team id>:<Slack user id>`; `kind`
+   one of the three; `title` 1–150 and `text` 1–1000 characters (Unicode code points, not blank); `url` and
+   `demo_url` (or null) absolute `https` URLs without user info, at most 2000 characters (`http` only for
+   localhost); `deadline_at` null or an ISO-8601 date-time with offset, and only for `needs_you`; `dedupe_key` 1–200
+   printable ASCII characters without spaces. Unknown fields are ignored.
+3. **Scope** (403 `forbidden`): `agent` must equal the authenticated `client_id`, and `tenant` must be an existing
+   tenant within the client's tenant scope (`oidc_client.tenant`; none = any tenant, as for sign-in).
+4. **Dedupe.** The pair (agent, `dedupe_key`) is claimed in one statement (`agent_notification`, V7). If the agent sent
+   that key in the last 24 hours, nothing is sent and the first answer is repeated (delivered while the first request
+   is still sending). Only the key, tenant, sub, kind and outcome are stored, never the title, text or links; rows
+   older than two days are deleted.
+5. **Recipient.** A `u_` sub must be a member of the tenant (else `unknown_recipient`) with at least `viewer` on the
+   agent (else `no_access`); the DM goes to every Slack user linked to them (`slack_user_link`) in a workspace of
+   that tenant (none: `no_slack_link`). A `slack:` sub must be in a workspace of the tenant and pass the same checks
+   as a question from that Slack user (`AskerAccess`: profile in that workspace, not a guest, Slack Connect user, bot
+   or deleted, else `unknown_recipient`; the linked account's roles, or the default roles of an unlinked domain
+   member, at least `viewer`, else `no_access`); the DM goes to that Slack user only.
+6. **Message** (`conversations.open` + `chat.postMessage`, bot scopes `im:write`, `chat:write`): a header with the
+   title and a section with the text, both `plain_text`, which Slack never reads for mentions, links or formatting;
+   control characters and bidirectional overrides become spaces, and the title is one line. A context line Zer0 writes
+   itself: the kind ("✋ Needs you", "✅ Done", "❌ Failed"), the agent and, for `deadline_at`, Slack's
+   `<!date^…^{date_short_pretty} at {time}|… UTC>`, so each reader sees their own local time. Link buttons to `url`
+   ("Answer in <agent>" / "Open in <agent>") and `demo_url` ("Open demo"); Slack's click payload for them is ignored.
+   The notification text is the kind and the title with `&`, `<`, `>` escaped.
+7. **Answer.** `202 {"delivered": true}` when at least one DM was sent, or for a repeat of a delivered key;
+   `200 {"delivered": false, "reason": "no_slack_link" | "no_access" | "unknown_recipient"}` (the agent does not retry
+   these); `503 {"delivered": false, "reason": "slack_unavailable"}` when every Slack call failed: the key is released,
+   so the agent's retry is sent. All answers `Cache-Control: no-store`.
+
+Logs name the agent, tenant, sub, kind and decision only: never the secret, the title, the text or the links. There
+is no per-client rate limit (Zer0 has no rate-limit pattern yet); dedupe and the agent's own outbox bound repeats.
+
+**Enabling it for an agent:** register it as an OIDC client (on `/admin/clients`, or `ZER0_OIDC_CLIENTS` +
+`ZER0_OIDC_SECRET_<NAME>`), give it the same client id and secret it uses for sign-in, and point it at
+`<ZER0_PUBLIC_URL>/api/agents/notify`. Recipients need at least `viewer` on the agent and a linked Slack account.
+
 ### Tables (Flyway `V3__identity.sql`)
 
 | Table | Holds |
@@ -194,6 +250,7 @@ moment: access removed since the code was issued gives `invalid_grant`. HTTPS re
 | `oidc_code` | one-time codes (hash only), 60 s |
 | `web_session` | Zer0 browser sessions (hash of the cookie value), CSRF token, 7-day expiry |
 | `login_state` | a Google sign-in in progress: hashed state, hashed browser binding, nonce, PKCE verifier, return path; 10 min |
+| `agent_notification` | (agent, dedupe key) of each agent notification with tenant, sub, kind and outcome, for 24 h dedupe; no message content (V7) |
 
 ### Google sign-in (Zer0's own)
 

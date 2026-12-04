@@ -123,6 +123,9 @@ and refuses to deploy without `web/code`.
   OIDC clients there (redirect URIs, rotate secret, shown once).
 - Agents sign people in through `/.well-known/openid-configuration` (authorization code + PKCE). Contract and
   implementation: `spec/identity.md`.
+- Agents registered as OIDC clients can DM a person in Slack with `POST /api/agents/notify` (their client id and
+  secret as HTTP Basic, as at the token endpoint; e.g. code0's "your build needs you"). The person needs at least
+  `viewer` on the agent and a linked Slack account. Contract: `spec/identity.md` ("Agent notifications").
 
 **First rollout:** create a Google OAuth client (Web application) with the authorized redirect URI
 `https://zer0.smalltech.in/auth/google/callback`, set `ZER0_GOOGLE_CLIENT_ID`,
