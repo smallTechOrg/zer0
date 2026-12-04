@@ -29,6 +29,8 @@ public final class FakeSlackServer implements AutoCloseable {
     public final Map<String, String> flags = new ConcurrentHashMap<>();
     /** The users users.list reports, in order (each described as users.info would). */
     public final List<String> workspace = new CopyOnWriteArrayList<>();
+    /** Channels where chat.postMessage fails (channel_not_found), e.g. a DM Slack refuses. */
+    public final java.util.Set<String> failingChannels = ConcurrentHashMap.newKeySet();
     private final AtomicInteger ts = new AtomicInteger(1000);
 
     public FakeSlackServer() throws IOException {
@@ -74,7 +76,10 @@ public final class FakeSlackServer implements AutoCloseable {
     private String answer(String method, JsonObject body) {
         return switch (method) {
             case "auth.test" -> "{\"ok\":true,\"user_id\":\"" + BOT + "\",\"team_id\":\"T1\",\"team\":\"smallTech HQ\"}";
-            case "chat.postMessage" -> "{\"ok\":true,\"ts\":\"" + ts.incrementAndGet() + ".000\"}";
+            case "chat.postMessage" -> failingChannels.contains(body.get("channel").getAsString())
+                    ? "{\"ok\":false,\"error\":\"channel_not_found\"}"
+                    : "{\"ok\":true,\"ts\":\"" + ts.incrementAndGet() + ".000\"}";
+            case "conversations.open" -> "{\"ok\":true,\"channel\":{\"id\":\"D" + body.get("users").getAsString() + "\"}}";
             case "chat.update", "chat.postEphemeral" -> "{\"ok\":true}";
             case "conversations.info" -> {
                 String c = body.get("channel").getAsString();

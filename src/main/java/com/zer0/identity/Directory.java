@@ -455,6 +455,16 @@ public class Directory {
         return linkedUser(teamId, slackUserId).orElseThrow();
     }
 
+    /** The person's linked Slack users in the workspace(s) of this tenant. */
+    public List<SlackLink> slackLinksIn(String tenant, String userId) {
+        return jdbc.sql("""
+                SELECT l.team_id, l.slack_user_id, w.tenant FROM slack_user_link l
+                JOIN slack_workspace w ON w.team_id = l.team_id WHERE l.user_id = ? AND w.tenant = ?
+                ORDER BY l.team_id, l.slack_user_id""")
+                .param(userId).param(tenant).query((rs, i) -> new SlackLink(rs.getString(1), rs.getString(2),
+                        rs.getString(3))).list();
+    }
+
     public List<SlackLink> links(String userId) {
         return jdbc.sql("""
                 SELECT l.team_id, l.slack_user_id, w.tenant FROM slack_user_link l

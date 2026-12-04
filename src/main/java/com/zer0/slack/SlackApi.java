@@ -99,6 +99,18 @@ public class SlackApi {
         return string(call("chat.postMessage", body), "ts");
     }
 
+    /** The bot's direct message channel with this user (conversations.open, bot scope {@code im:write}). */
+    public String openDm(String userId) {
+        JsonObject body = new JsonObject();
+        body.addProperty("users", userId);
+        JsonObject channel = call("conversations.open", body).getAsJsonObject("channel");
+        String id = string(channel, "id");
+        if (id == null) {
+            throw new SlackException("conversations.open", "no_channel");
+        }
+        return id;
+    }
+
     public void updateMessage(String channel, String ts, String text, JsonArray blocks) {
         JsonObject body = new JsonObject();
         body.addProperty("channel", channel);

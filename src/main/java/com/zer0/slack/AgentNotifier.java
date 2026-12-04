@@ -1,0 +1,288 @@
+package com.zer0.slack;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+import com.zer0.identity.Directory;
+import com.zer0.identity.Roles;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Optional;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.jdbc.core.simple.JdbcClient;
+import org.springframework.stereotype.Component;
+
+/**
+ * Delivers an agent's notification to one person as a Slack DM (POST /api/agents/notify, spec/identity.md): checks
+ * that the recipient is a member of the tenant with at least {@code viewer} on the agent, finds their linked Slack
+ * account(s) in the tenant's workspace, renders the message so that nothing the agent wrote is read as Slack markup,
+ * and drops a {@code dedupe_key} the agent already sent in the last 24 hours (answered as the first time).
+ *
+ * <p>Logs agent, tenant, sub, kind and the decision only: never the title, the text or the links.
+ */
+@Component
+public class AgentNotifier {
+
+    private static final Logger log = LoggerFactory.getLogger(AgentNotifier.class);
+    /** {@code slack:<team id>:<Slack user id>}, the pseudo subject of an unlinked Slack user. */
+    static final Pattern SLACK_SUB = Pattern.compile("slack:([A-Z0-9]{1,32}):([A-Z0-9]{1,32})");
+    static final String OPEN_ACTION = "zer0_notify_open";
+    static final String DEMO_ACTION = "zer0_notify_demo";
+    private static final DateTimeFormatter FALLBACK_TIME =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'").withZone(ZoneOffset.UTC);
+
+    /** What an agent asked to send; every field already validated (AgentNotifyController). */
+    public record Notification(String agent, String tenant, String recipientSub, String kind, String title,
+            String text, String url, String demoUrl, Instant deadlineAt, String dedupeKey) {}
+
+    /** The answer: delivered (or a repeat of a delivered one), not delivered with a reason, or Slack failed. */
+    public enum Outcome {
+        DELIVERED("delivered"), NO_SLACK_LINK("no_slack_link"), NO_ACCESS("no_access"),
+        UNKNOWN_RECIPIENT("unknown_recipient"), SLACK_FAILED("slack_failed");
+
+        private final String code;
+
+        Outcome(String code) {
+            this.code = code;
+        }
+
+        public String code() {
+            return code;
+        }
+
+        static Outcome of(String code) {
+            for (Outcome o : values()) {
+                if (o.code.equals(code)) {
+                    return o;
+                }
+            }
+            return DELIVERED;
+        }
+    }
+
+    private final JdbcClient jdbc;
+    private final Directory directory;
+    private final AskerAccess access;
+    private final SlackApi slack;
+
+    public AgentNotifier(JdbcClient jdbc, Directory directory, AskerAccess access, SlackApi slack) {
+        this.jdbc = jdbc;
+        this.directory = directory;
+        this.access = access;
+        this.slack = slack;
+    }
+
+    public static boolean isSlackSub(String sub) {
+        return sub != null && SLACK_SUB.matcher(sub).matches();
+    }
+
+    public Outcome notify(Notification n) {
+        Optional<Outcome> earlier = claim(n);
+        if (earlier.isPresent()) {
+            log.info("Notify: agent={} tenant={} sub={} kind={} decision=duplicate ({})", n.agent(), n.tenant(),
+                    n.recipientSub(), n.kind(), earlier.get().code());
+            return earlier.get();
+        }
+        Outcome outcome;
+        try {
+            outcome = deliver(n);
+        } catch (RuntimeException e) {
+            release(n);
+            throw e;
+        }
+        if (outcome == Outcome.SLACK_FAILED) {
+            // Nothing was sent: forget the key, so the agent's retry is sent rather than answered as a repeat.
+            release(n);
+        } else {
+            jdbc.sql("UPDATE agent_notification SET outcome = ? WHERE agent = ? AND dedupe_key = ?")
+                    .param(outcome.code()).param(n.agent()).param(n.dedupeKey()).update();
+        }
+        log.info("Notify: agent={} tenant={} sub={} kind={} decision={}", n.agent(), n.tenant(), n.recipientSub(),
+                n.kind(), outcome.code());
+        return outcome;
+    }
+
+    /**
+     * Records the key, or, when the agent sent it in the last 24 hours, returns the first answer (delivered while the
+     * first request is still sending). One statement, so two concurrent requests with the same key send once.
+     */
+    private Optional<Outcome> claim(Notification n) {
+        jdbc.sql("DELETE FROM agent_notification WHERE created_at < now() - interval '2 days'").update();
+        int claimed = jdbc.sql("""
+                INSERT INTO agent_notification (agent, dedupe_key, tenant, recipient_sub, kind) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT (agent, dedupe_key) DO UPDATE SET tenant = EXCLUDED.tenant,
+                    recipient_sub = EXCLUDED.recipient_sub, kind = EXCLUDED.kind, outcome = NULL, created_at = now()
+                WHERE agent_notification.created_at < now() - interval '24 hours'""")
+                .param(n.agent()).param(n.dedupeKey()).param(n.tenant()).param(n.recipientSub()).param(n.kind())
+                .update();
+        if (claimed == 1) {
+            return Optional.empty();
+        }
+        String outcome = jdbc.sql("SELECT outcome FROM agent_notification WHERE agent = ? AND dedupe_key = ?")
+                .param(n.agent()).param(n.dedupeKey()).query(String.class).optional().orElse(null);
+        return Optional.of(outcome == null ? Outcome.DELIVERED : Outcome.of(outcome));
+    }
+
+    private void release(Notification n) {
+        jdbc.sql("DELETE FROM agent_notification WHERE agent = ? AND dedupe_key = ? AND outcome IS NULL")
+                .param(n.agent()).param(n.dedupeKey()).update();
+    }
+
+    private Outcome deliver(Notification n) {
+        List<String> slackUsers = new ArrayList<>();
+        Matcher slackSub = SLACK_SUB.matcher(n.recipientSub());
+        if (slackSub.matches()) {
+            String team = slackSub.group(1);
+            String user = slackSub.group(2);
+            if (!directory.workspaceTenant(team).map(n.tenant()::equals).orElse(false)) {
+                return Outcome.UNKNOWN_RECIPIENT;
+            }
+            // The same checks as a question from that Slack user: profile in this workspace, not a guest, bot or
+            // deleted; the linked account's roles, or the tenant's default roles for an unlinked domain member.
+            AskerAccess.Asker asker = access.resolve(team, user);
+            if (!asker.verified() || !n.tenant().equals(asker.tenant())) {
+                return Outcome.UNKNOWN_RECIPIENT;
+            }
+            if (!Roles.atLeast(asker.roles().get(n.agent()), "viewer")) {
+                return Outcome.NO_ACCESS;
+            }
+            slackUsers.add(user);
+        } else {
+            Optional<Directory.AppUser> person = directory.user(n.recipientSub());
+            if (person.isEmpty() || directory.tenantRole(n.tenant(), person.get().id()).isEmpty()) {
+                return Outcome.UNKNOWN_RECIPIENT;
+            }
+            if (!Roles.atLeast(directory.agentRoles(n.tenant(), person.get().id()).get(n.agent()), "viewer")) {
+                return Outcome.NO_ACCESS;
+            }
+            directory.slackLinksIn(n.tenant(), person.get().id()).forEach(l -> slackUsers.add(l.slackUserId()));
+            if (slackUsers.isEmpty()) {
+                return Outcome.NO_SLACK_LINK;
+            }
+        }
+        JsonArray blocks = blocks(n);
+        String fallback = fallback(n);
+        int sent = 0;
+        for (String user : slackUsers) {
+            try {
+                slack.postMessage(slack.openDm(user), null, fallback, blocks);
+                sent++;
+            } catch (SlackApi.SlackException e) {
+                log.warn("Notify: agent={} tenant={} sub={} Slack DM failed: {}", n.agent(), n.tenant(),
+                        n.recipientSub(), e.code());
+            }
+        }
+        return sent > 0 ? Outcome.DELIVERED : Outcome.SLACK_FAILED;
+    }
+
+    // ---- rendering ----
+
+    /**
+     * The message: the title as a header and the text as a section, both {@code plain_text} (Slack never reads
+     * mentions, links or formatting in plain text), a context line Zer0 writes itself (who sent it, the deadline in
+     * the reader's own time zone), and link buttons. The agent's text never reaches a mrkdwn field unescaped.
+     */
+    static JsonArray blocks(Notification n) {
+        JsonArray blocks = new JsonArray();
+        JsonObject header = new JsonObject();
+        header.addProperty("type", "header");
+        header.add("text", plain(oneLine(n.title())));
+        blocks.add(header);
+        JsonObject section = new JsonObject();
+        section.addProperty("type", "section");
+        section.add("text", plain(clean(n.text(), true)));
+        blocks.add(section);
+        StringBuilder context = new StringBuilder(label(n.kind())).append(" · from ").append(n.agent());
+        if (n.deadlineAt() != null) {
+            context.append(" · answer by ").append(slackDate(n.deadlineAt()));
+        }
+        JsonObject contextBlock = new JsonObject();
+        contextBlock.addProperty("type", "context");
+        JsonArray elements = new JsonArray();
+        JsonObject mrkdwn = new JsonObject();
+        mrkdwn.addProperty("type", "mrkdwn");
+        mrkdwn.addProperty("text", context.toString());
+        elements.add(mrkdwn);
+        contextBlock.add("elements", elements);
+        blocks.add(contextBlock);
+        JsonObject actions = new JsonObject();
+        actions.addProperty("type", "actions");
+        JsonArray buttons = new JsonArray();
+        JsonObject open = button("needs_you".equals(n.kind()) ? "Answer in " + n.agent() : "Open in " + n.agent(),
+                OPEN_ACTION, n.url());
+        open.addProperty("style", "primary");
+        buttons.add(open);
+        if (n.demoUrl() != null) {
+            buttons.add(button("Open demo", DEMO_ACTION, n.demoUrl()));
+        }
+        actions.add("elements", buttons);
+        blocks.add(actions);
+        return blocks;
+    }
+
+    /** The notification text (push notifications, clients without blocks): Slack's control characters escaped. */
+    static String fallback(Notification n) {
+        return label(n.kind()) + ": " + ReplyRenderer.escape(oneLine(n.title()));
+    }
+
+    /** Slack's date token: shown in the reader's own time zone, with a UTC fallback for clients that cannot. */
+    static String slackDate(Instant at) {
+        return "<!date^" + at.getEpochSecond() + "^{date_short_pretty} at {time}|" + FALLBACK_TIME.format(at) + ">";
+    }
+
+    private static String label(String kind) {
+        return switch (kind) {
+            case "needs_you" -> "✋ Needs you";
+            case "succeeded" -> "✅ Done";
+            default -> "❌ Failed";
+        };
+    }
+
+    private static String oneLine(String s) {
+        return clean(s, false).replaceAll("\\s+", " ").strip();
+    }
+
+    /**
+     * Control characters and bidirectional overrides (which could make text read differently from what it is)
+     * become spaces; newlines stay in the text when {@code keepNewlines}.
+     */
+    static String clean(String s, boolean keepNewlines) {
+        StringBuilder out = new StringBuilder(s.length());
+        s.codePoints().forEach(c -> {
+            boolean newline = c == '\n';
+            boolean control = Character.getType(c) == Character.CONTROL || (c >= 0x202A && c <= 0x202E)
+                    || (c >= 0x2066 && c <= 0x2069) || c == 0x200E || c == 0x200F || c == 0x061C;
+            if (newline && keepNewlines) {
+                out.append('\n');
+            } else if (control) {
+                out.append(' ');
+            } else {
+                out.appendCodePoint(c);
+            }
+        });
+        String result = out.toString().strip();
+        return result.isEmpty() ? " " : result;
+    }
+
+    private static JsonObject plain(String text) {
+        JsonObject o = new JsonObject();
+        o.addProperty("type", "plain_text");
+        o.addProperty("text", text);
+        o.addProperty("emoji", true);
+        return o;
+    }
+
+    private static JsonObject button(String label, String actionId, String url) {
+        JsonObject button = new JsonObject();
+        button.addProperty("type", "button");
+        button.add("text", plain(label));
+        button.addProperty("action_id", actionId);
+        button.addProperty("url", url);
+        return button;
+    }
+}
