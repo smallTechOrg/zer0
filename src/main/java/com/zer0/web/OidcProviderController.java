@@ -1,12 +1,14 @@
 package com.zer0.web;
 
 import com.zer0.identity.AuthCodes;
+import com.zer0.identity.Delegations;
 import com.zer0.identity.Directory;
 import com.zer0.identity.IdentityTokens;
 import com.zer0.identity.OidcClients;
 import com.zer0.identity.Roles;
 import com.zer0.identity.Secrets;
 import com.zer0.identity.SigningKeys;
+import com.zer0.identity.TokenExchange;
 import com.zer0.identity.WebSessions;
 import jakarta.servlet.http.HttpServletRequest;
 import java.net.URLDecoder;
@@ -31,7 +33,9 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * Zer0 as the OpenID Connect provider of the agents (identity contract, section B): discovery, JWKS, the
  * authorization endpoint (code flow, PKCE S256 required, exact redirect URI, tenant choice, no code without a
- * role for the client agent) and the token endpoint (client_secret_basic, one-time 60 s codes).
+ * role for the client agent) and the token endpoint (client_secret_basic, one-time 60 s codes). Contract v1.1: the
+ * token endpoint also runs the token-exchange grant ({@link TokenExchange}), and {@code /oauth2/revoke} revokes
+ * delegations (RFC 7009).
  */
 @RestController
 public class OidcProviderController {
@@ -39,6 +43,13 @@ public class OidcProviderController {
     private static final Logger log = LoggerFactory.getLogger(OidcProviderController.class);
     public static final String AUTHORIZE_PATH = "/oauth2/authorize";
     public static final String TOKEN_PATH = "/oauth2/token";
+    public static final String REVOKE_PATH = "/oauth2/revoke";
+    /** Parameters that count only in the POST body; any of them in the URL query is refused. */
+    private static final List<String> BODY_ONLY = List.of("grant_type", "code", "code_verifier", "redirect_uri",
+            "client_id", "client_secret", "subject_token", "subject_token_type", "requested_token_type", "audience",
+            "scope", "resource", "actor_token", "actor_token_type", "token", "token_type_hint");
+    private static final List<String> EXCHANGE_PARAMS = List.of("grant_type", "subject_token", "subject_token_type",
+            "requested_token_type", "audience", "scope", "resource", "actor_token", "actor_token_type");
     /** RFC 7636: 43-128 characters of [A-Za-z0-9-._~]. A S256 challenge is exactly 43. */
     private static final Pattern PKCE = Pattern.compile("[A-Za-z0-9._~-]{43,128}");
 
@@ -48,9 +59,13 @@ public class OidcProviderController {
     private final AuthCodes codes;
     private final IdentityTokens tokens;
     private final SigningKeys keys;
+    private final TokenExchange exchange;
+    private final Delegations delegations;
 
     public OidcProviderController(OidcClients clients, WebSessions sessions, Directory directory, AuthCodes codes,
-            IdentityTokens tokens, SigningKeys keys) {
+            IdentityTokens tokens, SigningKeys keys, TokenExchange exchange, Delegations delegations) {
+        this.exchange = exchange;
+        this.delegations = delegations;
         this.clients = clients;
         this.sessions = sessions;
         this.directory = directory;
@@ -67,15 +82,17 @@ public class OidcProviderController {
         d.put("authorization_endpoint", iss + AUTHORIZE_PATH);
         d.put("token_endpoint", iss + TOKEN_PATH);
         d.put("jwks_uri", iss + "/.well-known/jwks.json");
+        d.put("revocation_endpoint", iss + REVOKE_PATH);
         d.put("response_types_supported", List.of("code"));
-        d.put("grant_types_supported", List.of("authorization_code"));
+        d.put("grant_types_supported", List.of("authorization_code", TokenExchange.GRANT_TYPE));
         d.put("subject_types_supported", List.of("public"));
         d.put("id_token_signing_alg_values_supported", List.of("RS256"));
         d.put("scopes_supported", List.of("openid", "email", "profile"));
         d.put("token_endpoint_auth_methods_supported", List.of("client_secret_basic"));
+        d.put("revocation_endpoint_auth_methods_supported", List.of("client_secret_basic"));
         d.put("code_challenge_methods_supported", List.of("S256"));
         d.put("claims_supported", List.of("iss", "aud", "sub", "email", "email_verified", "name", "picture", "nonce",
-                "tenant", "roles", "typ", "iat", "exp", "jti"));
+                "tenant", "roles", "typ", "iat", "exp", "jti", "act", "scope"));
         return ResponseEntity.ok().cacheControl(CacheControl.maxAge(java.time.Duration.ofMinutes(5))).body(d);
     }
 
@@ -202,29 +219,55 @@ public class OidcProviderController {
 
     // ---- token endpoint ----
 
-    @PostMapping(TOKEN_PATH)
-    public ResponseEntity<Map<String, Object>> token(HttpServletRequest request) {
+    /** The authenticated client, or the 401/400 answer. */
+    private record ClientAuth(OidcClients.Client client, ResponseEntity<Map<String, Object>> refused) {}
+
+    /**
+     * client_secret_basic only (client_secret_post is refused), and the grant's parameters only in the POST body
+     * (the URL ends up in logs).
+     */
+    private ClientAuth authenticateClient(HttpServletRequest request, String what) {
+        if (request.getParameter("client_secret") != null) {
+            return new ClientAuth(null, tokenError(HttpStatus.UNAUTHORIZED, "invalid_client",
+                    "client_secret_post is not supported; use client_secret_basic"));
+        }
         String[] basic = basic(request.getHeader(HttpHeaders.AUTHORIZATION));
         if (basic == null) {
-            return tokenError(HttpStatus.UNAUTHORIZED, "invalid_client", "client_secret_basic authentication is required");
+            return new ClientAuth(null, tokenError(HttpStatus.UNAUTHORIZED, "invalid_client",
+                    "client_secret_basic authentication is required"));
         }
         String clientIdParam = request.getParameter("client_id");
         if (clientIdParam != null && !clientIdParam.equals(basic[0])) {
-            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "client_id does not match the credentials");
+            return new ClientAuth(null, tokenError(HttpStatus.BAD_REQUEST, "invalid_request",
+                    "client_id does not match the credentials"));
         }
         Optional<OidcClients.Client> client = clients.authenticate(basic[0], basic[1]);
         if (client.isEmpty()) {
-            log.info("Token: client authentication failed");
-            return tokenError(HttpStatus.UNAUTHORIZED, "invalid_client", "client authentication failed");
+            log.info("{}: client authentication failed", what);
+            return new ClientAuth(null, tokenError(HttpStatus.UNAUTHORIZED, "invalid_client",
+                    "client authentication failed"));
         }
-        // The grant's parameters count only in the POST body, never in the URL (which ends up in logs).
-        java.util.Set<String> inUrl = queryNames(request.getQueryString());
-        if (inUrl.stream().anyMatch(List.of("grant_type", "code", "code_verifier", "redirect_uri", "client_id",
-                "client_secret")::contains)) {
-            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "parameters must be sent in the request body");
+        if (queryNames(request.getQueryString()).stream().anyMatch(BODY_ONLY::contains)) {
+            return new ClientAuth(null, tokenError(HttpStatus.BAD_REQUEST, "invalid_request",
+                    "parameters must be sent in the request body"));
         }
-        if (!"authorization_code".equals(request.getParameter("grant_type"))) {
-            return tokenError(HttpStatus.BAD_REQUEST, "unsupported_grant_type", "only authorization_code is supported");
+        return new ClientAuth(client.get(), null);
+    }
+
+    @PostMapping(TOKEN_PATH)
+    public ResponseEntity<Map<String, Object>> token(HttpServletRequest request) {
+        ClientAuth auth = authenticateClient(request, "Token");
+        if (auth.refused() != null) {
+            return auth.refused();
+        }
+        Optional<OidcClients.Client> client = Optional.of(auth.client());
+        String grantType = request.getParameter("grant_type");
+        if (TokenExchange.GRANT_TYPE.equals(grantType)) {
+            return tokenExchange(client.get(), request);
+        }
+        if (!"authorization_code".equals(grantType)) {
+            return tokenError(HttpStatus.BAD_REQUEST, "unsupported_grant_type",
+                    "only authorization_code and " + TokenExchange.GRANT_TYPE + " are supported");
         }
         String code = request.getParameter("code");
         if (code == null || code.isBlank()) {
@@ -262,6 +305,50 @@ public class OidcProviderController {
         body.put("scope", "openid email profile");
         body.put("id_token", idToken);
         return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("Pragma", "no-cache").body(body);
+    }
+
+    /** Contract v1.1 C.1: the token-exchange grant. Each parameter at most once. */
+    private ResponseEntity<Map<String, Object>> tokenExchange(OidcClients.Client client, HttpServletRequest request) {
+        for (String name : EXCHANGE_PARAMS) {
+            String[] values = request.getParameterValues(name);
+            if (values != null && values.length > 1) {
+                return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", name + " is repeated.");
+            }
+        }
+        if (request.getParameter("actor_token") != null || request.getParameter("resource") != null) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request",
+                    "actor_token and resource are not supported; use audience.");
+        }
+        TokenExchange.Outcome outcome = exchange.exchange(client.clientId(), new TokenExchange.Request(
+                blankToNull(request.getParameter("subject_token")),
+                blankToNull(request.getParameter("subject_token_type")),
+                blankToNull(request.getParameter("requested_token_type")), blankToNull(request.getParameter("audience")),
+                blankToNull(request.getParameter("scope"))));
+        return ResponseEntity.status(outcome.status()).cacheControl(CacheControl.noStore()).header("Pragma", "no-cache")
+                .body(outcome.body());
+    }
+
+    /**
+     * Contract v1.1 C.2 / RFC 7009: revokes a delegation the authenticated client holds. 200 whether or not the token
+     * was known, valid, or someone else's (then nothing happens).
+     */
+    @PostMapping(REVOKE_PATH)
+    public ResponseEntity<Map<String, Object>> revoke(HttpServletRequest request) {
+        ClientAuth auth = authenticateClient(request, "Revoke");
+        if (auth.refused() != null) {
+            return auth.refused();
+        }
+        String[] values = request.getParameterValues("token");
+        if (values == null || values.length != 1 || values[0].isBlank()) {
+            return tokenError(HttpStatus.BAD_REQUEST, "invalid_request", "token is required once.");
+        }
+        boolean revoked = delegations.revoke(values[0], auth.client().clientId());
+        log.info("Revoke: client={} revoked={}", auth.client().clientId(), revoked);
+        return ResponseEntity.ok().cacheControl(CacheControl.noStore()).header("Pragma", "no-cache").body(Map.of());
+    }
+
+    private static String blankToNull(String s) {
+        return s == null || s.isEmpty() ? null : s;
     }
 
     static java.util.Set<String> queryNames(String query) {

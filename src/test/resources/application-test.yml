@@ -39,6 +39,9 @@ zer0:
     signing-key: ""
     signing-key-id: ""
     oidc-clients: ""
+    agent-link-scopes: inbox0=inbox0:invoices.read inbox0:mailboxes.read
+    delegation-ttl-signin: PT12H
+    delegation-ttl-identity: PT30M
     google:
       client-id: ""
       client-secret: ""

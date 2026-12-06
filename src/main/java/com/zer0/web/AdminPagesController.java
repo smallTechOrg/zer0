@@ -259,6 +259,10 @@ public class AdminPagesController {
             }
         }
 
+        b.append("<h2>Agent links</h2><p><a href=\"").append(base).append("/agent-links\">Agent links</a> "
+                + "<span class=\"note\">Which agent may act for a person with another agent, and with which scopes "
+                + "(e.g. account0 → inbox0, read invoices).</span></p>");
+
         b.append("<h2>Auto-join and default roles</h2><form method=\"post\" action=\"").append(base)
                 .append("/settings\">").append(Html.csrf(session))
                 .append("<p>Google domain <input name=\"google_domain\" value=\"").append(Html.e(t.googleDomain()))

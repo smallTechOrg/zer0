@@ -85,6 +85,12 @@ zer0:
     signing-key-id: ${ZER0_SIGNING_KEY_ID:}
     # The agents as OIDC clients: name=redirect_uri[ redirect_uri...];name=... Each secret in ZER0_OIDC_SECRET_<NAME>.
     oidc-clients: ${ZER0_OIDC_CLIENTS:}
+    # Contract v1.1 (agent-to-agent calls): the scopes each target agent offers on the agent-links page,
+    # agent=scope scope;agent2=scope ...
+    agent-link-scopes: ${ZER0_AGENT_LINK_SCOPES:inbox0=inbox0:invoices.read}
+    # How long a delegation lives when exchanged from an agent's sign-in (ID token) or from an MCP identity token.
+    delegation-ttl-signin: ${ZER0_DELEGATION_TTL_SIGNIN:PT12H}
+    delegation-ttl-identity: ${ZER0_DELEGATION_TTL_IDENTITY:PT30M}
     google:
       client-id: ${ZER0_GOOGLE_CLIENT_ID:}
       client-secret: ${ZER0_GOOGLE_CLIENT_SECRET:}

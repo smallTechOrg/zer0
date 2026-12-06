@@ -58,7 +58,7 @@ public class McpClient {
     private volatile String protocolVersion = PROTOCOL_VERSION;
 
     public McpClient(String name, String url, String token) {
-        this(name, url, token, HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(15)).build());
+        this(name, url, token, HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(Duration.ofSeconds(15)).build());
     }
 
     McpClient(String name, String url, String token, HttpClient http) {

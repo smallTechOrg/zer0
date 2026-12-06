@@ -90,7 +90,7 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_SLACK_SIGNING_SECRET` | Secret Manager | Slack app → Basic Information → Signing Secret |
 | `ZER0_ANTHROPIC_API_KEY` | Secret Manager | or `ZER0_LLM_BASE_URL` + `ZER0_LLM_MODEL` (variables) + `ZER0_LLM_API_KEY` (GitHub secret) |
 | `ZER0_MCP_TOKEN_TOOLS0` | Secret Manager | created on hosted tools0's Admin → Agents page |
-| `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0` | Secret Manager, optional | the value set as `<AGENT>_MCP_TOKEN` on that agent's Cloud Run service; an agent is added to Zer0 only when its token is set |
+| `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0`, `_ACCOUNT0`, `_INBOX0` | Secret Manager, optional | the value set as that agent's MCP token on its Cloud Run service (account0: `account0-mcp-token`; inbox0: `inbox0-mcp-token-zer0`); an agent is added to Zer0 only when its secret has a value (an empty Terraform-created container is skipped) |
 | `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | **bootstrap fallback**: used only while the Slack workspace's tenant has no owner yet; comma-separated Slack user ids who may use that agent, unset = everyone. Once the tenant has an owner, agent roles decide |
 | `ZER0_ADMIN_TOKEN` | Secret Manager, optional | bearer token for scripts on the read-only `/admin/turns` and `/admin/feedback/summary` (below), e.g. `openssl rand -hex 32`; unset = only an admin sign-in opens them |
 | `ZER0_PUBLIC_URL` | variable, optional | Zer0's public base URL: token issuer, links, Google redirect `<url>/auth/google/callback`. Default (deploy) the Cloud Run URL |
@@ -101,10 +101,11 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_DEFAULT_TENANT` | variable, optional | default `smalltech`: the tenant the first Slack workspace seen and the bootstrap owners belong to |
 | `ZER0_BOOTSTRAP_OWNERS` | variable, optional | comma-separated Google emails; the first to sign in becomes owner of the default tenant, only while it has never had an owner |
 | `ZER0_OPERATORS` | variable, optional | comma-separated Google emails of Zer0's operators: they set tenants' auto-join domains and manage OIDC clients (bootstrap owners who own the default tenant are operators too) |
-| `ZER0_OIDC_CLIENTS` | variable, optional | the agents as OIDC clients: `sales0=https://sales0.smalltech.in/auth/zer0/callback;tools0=...` (exact redirect URIs, several separated by spaces) |
-| `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent); unset = generated on Zer0's admin page (shown once) |
+| `ZER0_OIDC_CLIENTS` | variable, optional | the agents as OIDC clients: `sales0=https://sales0.smalltech.in/auth/zer0/callback;tools0=...` (exact redirect URIs, several separated by spaces). `deploy/deploy.sh` adds `account0=https://account0.smalltech.in/auth/zer0/callback;inbox0=https://inbox0.smalltech.in/auth/zer0/callback` when the variable does not name them; clients left out stay, managed on the admin page |
+| `ZER0_AGENT_LINK_SCOPES` | variable, optional | scopes each target agent offers on the agent-links page; deploy default `inbox0=inbox0:invoices.read` (account0 → inbox0) |
+| `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`, `_ACCOUNT0`, `_INBOX0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent: `account0-zer0-client-secret`, `inbox0-zer0-client-secret`); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
-| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0.smalltech.in/mcp` plus each agent above whose token is set, on its own domain: `https://sales0.smalltech.in/mcp`, `https://cloud0.smalltech.in/mcp`, `https://api.router0.smalltech.in/mcp`, `https://chatbot0.smalltech.in/mcp`. Never a Cloud Run `run.app` URL |
+| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0.smalltech.in/mcp` plus each agent above whose token is set, on its own domain: `https://sales0.smalltech.in/mcp`, `https://cloud0.smalltech.in/mcp`, `https://api.router0.smalltech.in/mcp`, `https://chatbot0.smalltech.in/mcp`, `https://account0.smalltech.in/mcp`, `https://inbox0.smalltech.in/mcp`. Setting this variable replaces that default. Never a Cloud Run `run.app` URL |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
 `https://zer0.smalltech.in` (Cloud Run domain mapping; the `run.app` URL is turned off)
@@ -112,6 +113,14 @@ One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, the
 Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run deploy.yml --ref <branch>`). The workflow
 checks out the `web/` submodule; `deploy/deploy.sh --apply` runs `git submodule update --init --recursive` itself
 and refuses to deploy without `web/code`.
+
+**account0 and inbox0 (P15):** Terraform (infra `platform_runtime_accounts.tf`) creates the empty containers
+`zer0-mcp-token-account0`, `zer0-mcp-token-inbox0`, `zer0-oidc-secret-account0`, `zer0-oidc-secret-inbox0`. Add a
+version to each (same values as `account0-mcp-token`, `inbox0-mcp-token-zer0`, `account0-zer0-client-secret`,
+`inbox0-zer0-client-secret`), then deploy; until then a deploy skips them. A dry run (`bash deploy/deploy.sh --step
+deploy`) prints the MCP servers, the OIDC client names and which secrets have a value. After the deploy, `GET /health`
+lists account0 and inbox0, and on `/admin/t/smalltech/agent-links` an owner adds account0 → inbox0 with
+`inbox0:invoices.read` and enables it.
 
 ## Sign-in, tenants and roles
 
@@ -122,7 +131,7 @@ and refuses to deploy without `web/code`.
   Google domain for auto-join and the default agent roles. Owners of the default tenant also manage the agents'
   OIDC clients there (redirect URIs, rotate secret, shown once).
 - Agents sign people in through `/.well-known/openid-configuration` (authorization code + PKCE). Contract and
-  implementation: `spec/identity.md`.
+  implementation: `spec/identity.md`. Agent-to-agent calls: "Agent links (v1.1)" below.
 
 **First rollout:** create a Google OAuth client (Web application) with the authorized redirect URI
 `https://zer0.smalltech.in/auth/google/callback`, set `ZER0_GOOGLE_CLIENT_ID`,
@@ -134,6 +143,29 @@ profile; needs the bot scope `users:read.email`, in `slack/manifest.yml`), or an
 workspace in the organisation's domain at once with "Link all Slack workspace members" on `/admin/t/<tenant>`
 (re-run it when people join). Until then, people of the tenant's domain
 whom Zer0 does not know yet get only the default roles; invitations are accepted on `/me`.
+
+## Agent links (v1.1)
+
+An agent can call **another agent for a person** (first use: account0 → inbox0 for the GST invoice pack), sanctioned
+by Zer0 (`spec/identity.md` › contract v1.1):
+
+- The calling agent exchanges the person's ID token (at sign-in; 12 h) or `X-Zer0-Identity` (30 min) for an opaque
+  `z0d_…` delegation at `POST /oauth2/token` (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+  `client_secret_basic`), then exchanges the delegation for a ≤ 300 s `X-Zer0-Identity` for the target agent with
+  `act` (the caller) and `scope`. `POST /oauth2/revoke` revokes a delegation; signing out of Zer0 and losing a
+  membership revoke them too.
+- Zer0 issues the identity only while the person is a member with a role on **both** agents and a tenant owner/admin
+  has enabled the link with the requested scopes: `/admin/t/<tenant>/agent-links` → **Add link** (source → target,
+  from the OIDC clients that are also MCP agents), tick the scopes (`ZER0_AGENT_LINK_SCOPES`, default
+  `inbox0=inbox0:invoices.read`), **Enable**. Every exchange logs one `token_exchange …` line; every link change one
+  `agent_link_change …` line.
+
+**Local run (P14):** in `.env` add account0 and inbox0 to `ZER0_OIDC_CLIENTS` and `ZER0_MCP_SERVERS` (commented
+examples in `.env.example`, with `ZER0_OIDC_SECRET_ACCOUNT0/INBOX0` = each agent's `<AGENT>_ZER0_CLIENT_SECRET` and
+`ZER0_MCP_TOKEN_ACCOUNT0/INBOX0` = each agent's MCP token), then `./mvnw spring-boot:run`, sign in at
+http://localhost:8090/login, on `/admin/t/smalltech` give yourself account0 editor and inbox0 viewer, and on
+`/admin/t/smalltech/agent-links` add account0 → inbox0, tick `inbox0:invoices.read` and Enable. account0's
+"Collect month" then works; Disable the link and the next one says the link is off.
 
 ## Recent turns and ratings
 

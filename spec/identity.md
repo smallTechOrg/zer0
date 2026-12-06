@@ -111,6 +111,90 @@ REQUIRE_IDENTITY false/true; and for web sign-in: state/nonce mismatch, PKCE, co
 
 ---
 
+## Zer0 identity contract v1.1 (additive): agent-to-agent calls
+
+v1.1 adds one thing: an agent may call **another agent** on behalf of a person, sanctioned by Zer0. Everything in v1
+stays valid and unchanged; an agent that ignores v1.1 keeps working. First use: account0 → inbox0 (GST invoice
+pack, account0 `spec/roadmap.md` › P14). Additions to v1 tokens: ID tokens (section B) now also carry `jti`.
+
+### C.1 Token exchange (RFC 8693) at the token endpoint
+
+`POST {token_endpoint}` with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, client authentication
+`client_secret_basic` as the **calling agent's** OIDC client (same client as its web sign-in), form-encoded body:
+
+| param | value |
+|---|---|
+| `subject_token` | the person's token the caller holds (below) |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` (an ID token or an `X-Zer0-Identity`) or `urn:zer0:params:oauth:token-type:delegation` |
+| `requested_token_type` | `urn:zer0:params:oauth:token-type:delegation` or `urn:ietf:params:oauth:token-type:jwt` (default) |
+| `audience` | target agent name, e.g. `inbox0` (required for a jwt; not allowed for a delegation) |
+| `scope` | space-separated scopes for the target, e.g. `inbox0:invoices.read` (required for a jwt) |
+
+Two exchanges are allowed:
+
+1. **jwt → delegation.** Subject: a Zer0 token with `aud` = the authenticated client, `typ` = `zer0-identity`,
+   unexpired, `linked` not false (a pseudo `slack:` subject is refused). An ID token (has `nonce`) gives a
+   delegation of **12 hours**; an MCP identity header (no `nonce`) gives **30 minutes**. Each subject `jti` can be
+   exchanged once. Response `access_token` = opaque `z0d_…` (32 random bytes, base64url), bound to (client, person,
+   tenant). Purpose: the ID token lives 300 s; the agent exchanges it **at sign-in** (or at the start of an MCP call)
+   and keeps the delegation server-side, encrypted, for later agent calls.
+2. **jwt or delegation → identity for another agent.** Response `access_token` = an `X-Zer0-Identity` JWT for
+   `aud` = `audience`, with the v1 section A claims plus:
+   | claim | value |
+   |---|---|
+   | `act` | `{"sub": "<calling agent client_id>"}` (RFC 8693 actor), e.g. `{"sub":"account0"}` |
+   | `scope` | the granted scopes, space-separated, e.g. `inbox0:invoices.read` |
+   | `roles` | the person's role for the **target** agent in the tenant |
+   `exp - iat` ≤ 300 s and never later than the delegation's expiry. `slack_user_id` is copied when the subject had it.
+
+Zer0 issues the identity only if **all** hold at that moment (re-checked on every exchange):
+- the client authenticated; the subject verified (and, for a delegation, it exists, is unexpired, unrevoked and
+  bound to this client);
+- the person (by `sub`) is a member of the tenant and has a role (≥ viewer) on **both** the calling agent and the
+  target agent in that tenant;
+- a tenant admin has **enabled the agent link** (tenant, source = calling client, target = `audience`), and every
+  requested scope is in that link's allowed scopes.
+
+Response (200, RFC 8693): `{"access_token", "issued_token_type", "token_type": "N_A", "expires_in", "scope"?}`.
+Errors (400 unless noted, `{"error","error_description"}` with a plain sentence the agent may show):
+`invalid_client` (401), `invalid_request` (missing/duplicate/URL-query parameters, wrong type combination),
+`invalid_grant` (subject invalid, expired, reused, revoked, unlinked Slack subject, no role on the calling agent),
+`invalid_target` ("<person> has no access to inbox0 in <tenant>", "account0 is not allowed to call inbox0 in
+<tenant>. Ask a Zer0 admin to enable the agent link."), `invalid_scope` ("Scope inbox0:invoices.read is not
+allowed for account0 → inbox0").
+
+### C.2 Revocation
+
+`POST {revocation_endpoint}` (RFC 7009, client_secret_basic, `token=<delegation>`): 200 always; the delegation stops
+working at once. Zer0 also revokes a person's delegations on "sign out everywhere" and when their membership is
+removed. Discovery adds `revocation_endpoint`, `grant_types_supported` (`authorization_code`,
+`urn:ietf:params:oauth:grant-type:token-exchange`) and `token_endpoint_auth_methods_supported`.
+
+### C.3 Agent rules for delegated calls (the receiving agent, e.g. inbox0)
+
+- Verify the header exactly as v1 section A (`aud` = own name, tenant, roles).
+- If `act` is present: `act.sub` must equal the caller the agent authenticated by its MCP bearer token (each calling
+  agent gets its own bearer token; Zer0's is `zer0`). Each tool that may be called on delegation names the scope it
+  needs; a tool whose scope is not in `scope` — or that names no scope — is refused (`isError`, plain reason).
+- If `act` is absent, the call is from Zer0 itself and v1 rules apply; a tool may declare itself **delegated-only**
+  (refused without `act`).
+- Log `sub`, `tenant`, `act.sub`, tool, decision; never the token.
+
+### C.4 Scope names
+
+`<target agent>:<resource>.<action>`, e.g. `inbox0:invoices.read` (inbox0 tools `find_invoices`,
+`get_invoice_document`, `list_mailboxes`). The scopes a target offers are configured in Zer0
+(`ZER0_AGENT_LINK_SCOPES`) and listed on the agent-links admin page.
+
+### Testing without Zer0 (v1.1)
+
+The fake issuer also serves the token-exchange grant and revocation, and covers: delegation from ID token (12 h) and
+from identity (30 min); jti reuse refused; identity with `act` + `scope`; link disabled / scope not allowed / no role
+on target → the matching error; revoked delegation; on the receiving side: `act.sub` ≠ bearer caller, missing scope,
+delegated-only tool without `act`.
+
+---
+
 ## Zer0's implementation
 
 ### Choices within the contract
@@ -154,6 +238,9 @@ REQUIRE_IDENTITY false/true; and for web sign-in: state/nonce mismatch, PKCE, co
 | `GET /me` | My access: organisations, organisation role, agent roles, linked Slack accounts |
 | `GET /admin`, `/admin/t/<tenant>`, `/admin/clients` | admin pages (below) |
 | `GET /admin/turns`, `/admin/feedback/summary` | read-only JSON (architecture.md): bearer `ZER0_ADMIN_TOKEN` or a sign-in as owner/admin of the default tenant |
+| `POST /oauth2/token` (v1.1) | also the token-exchange grant (contract C.1) |
+| `POST /oauth2/revoke` (v1.1) | delegation revocation (contract C.2) |
+| `GET /admin/t/<tenant>/agent-links`, `POST …/agent-links` (v1.1) | agent links page (below) |
 
 **Authorize.** An unknown `client_id` or a `redirect_uri` that is not exactly one of the client's registered URIs
 is shown as an error page (400) and never redirected. Every other request error is redirected to the redirect URI
@@ -194,6 +281,23 @@ moment: access removed since the code was issued gives `invalid_grant`. HTTPS re
 | `oidc_code` | one-time codes (hash only), 60 s |
 | `web_session` | Zer0 browser sessions (hash of the cookie value), CSRF token, 7-day expiry |
 | `login_state` | a Google sign-in in progress: hashed state, hashed browser binding, nonce, PKCE verifier, return path; 10 min |
+| `agent_link` (V7, v1.1) | (tenant, `source_agent`, `target_agent`) primary key, `scopes` (space-separated), `enabled`, `created_by`, `created_at`, `updated_by`, `updated_at`. No row = not allowed |
+| `delegation_grant` (V7, v1.1) | `id`, SHA-256 of the `z0d_` token, `client_id`, `user_id` (Zer0 user id = `sub`), `tenant`, `subject_jti` (unique: one delegation per subject token), `source` (`id_token` / `identity`), `created_at`, `expires_at`, `revoked_at`, `slack_user_id` (copied from the subject) |
+
+**Token exchange (v1.1) implementation.** `TokenExchange` in `identity/` (called by `OidcProviderController` for the
+grant type): client auth as for codes (constant time, `client_secret_basic` only, parameters only in the body);
+subject JWTs verified with Zer0's own key (`IdentityTokens`); the person, memberships and `agent_role` rows read in
+one transaction with the `agent_link` row; then `IdentityTokens.mintDelegated(person, tenant, target, roles, act,
+scope, maxExp)`. Delegations are stored hashed; expired rows are deleted daily. Each exchange writes one log line
+(`token_exchange client sub tenant audience scope decision reason`). The access rule runs on every exchange, so a
+role removed or a link disabled takes effect on the next call (≤ 300 s for identities already issued).
+
+**Agent links page** (`/admin/t/<tenant>/agent-links`, owners and admins, CSRF on every POST): a table of links
+(source → target, scopes as checkboxes from `ZER0_AGENT_LINK_SCOPES`, enabled, last changed by/when), **Add link**
+(source and target chosen from the registered OIDC clients that are also MCP agents; source ≠ target), **Enable /
+Disable**, **Save scopes**. Text under the table: "A link lets <source> act for a person who has access to both agents,
+with only the scopes ticked. Zer0 checks the person's roles on every call." Changes are audit-logged
+(`agent_link_change tenant source target before after by`).
 
 ### Google sign-in (Zer0's own)
 
@@ -306,6 +410,21 @@ managed on the admin page.
 | `ZER0_OPERATORS` | variable | none (bootstrap owners who own the default tenant are operators too) |
 | `ZER0_OIDC_CLIENTS` | variable | none |
 | `ZER0_OIDC_SECRET_<NAME>` | secret | none (admin page) |
+| `ZER0_AGENT_LINK_SCOPES` (v1.1) | variable | `inbox0=inbox0:invoices.read` (format `agent=scope scope;agent2=…`): the scopes each target agent offers on the agent-links page |
+| `ZER0_DELEGATION_TTL_SIGNIN` / `ZER0_DELEGATION_TTL_IDENTITY` (v1.1) | variable | `PT12H` / `PT30M` |
+
+Assumed (v1.1): a 12-hour delegation from sign-in matches the longest agent session in use (tools0: 12 h absolute);
+a person who signs out of Zer0 everywhere or loses a role stops agent-to-agent calls at once (revocation / per-call
+check), so the longer lifetime does not widen access.
+Assumed (v1.1): unlinked Slack subjects (`linked: false`) cannot get delegations, because agents must not create
+durable per-person state for them and the person has no Zer0 account to hold agent roles.
+Assumed (v1.1): ID tokens carry no `typ` (an ID token must not pass as an identity token), so the exchange tells the two
+subject kinds apart as: `typ: "zer0-identity"` without `nonce` = identity token (30 min); no `typ` with `nonce` = ID token
+(12 h); anything else (e.g. an ID token from a sign-in without `nonce`) is `invalid_grant`. Agents always send a nonce.
+Assumed (v1.1): `delegation_grant` also keeps the subject's `slack_user_id` (nullable), so identities minted from a
+delegation carry it as C.1 asks; a jwt → identity exchange does not use up the subject's `jti` (only delegations do).
+Assumed (v1.1): `act` names only the direct caller; chained delegation (an agent passing an `act` token on to a third
+agent) is refused — a subject token that already has `act` is `invalid_grant`.
 
 ### Rollout
 
