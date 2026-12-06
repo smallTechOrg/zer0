@@ -8,7 +8,11 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
 - **Tools:** discovered with `tools/list` from each configured MCP server at startup and refreshed every 10
   minutes; exposed to the model as `<server>__<tool>`. Arguments that carry access (`audience`, `conversation`,
   `asker_slack_id`) are removed from the schema the model sees and filled in by code. Tools meant for code
-  (`record_feedback`, `submit_correction`) are not offered to the model.
+  (`record_feedback`, `submit_correction`) are not offered to the model. inbox0's `get_invoice_document` (document
+  bytes, delegated-only for account0) is never offered to the model either; Zer0 offers inbox0's `list_mailboxes`
+  and `find_invoices`, and account0's `month_summary` and `collect_month` (the latter is a change → Confirm card).
+  Agent-to-agent calls (account0 → inbox0) do not pass through Zer0's model: Zer0 only sanctions them with the token
+  exchange (identity.md › contract v1.1).
 - **Who may use an agent:** decided by roles (spec/identity.md). The asker's Slack workspace gives the tenant, their
   Slack user the Zer0 user they linked (one-time link confirmed after Google sign-in; a matching email alone never
   links), and `agent_role` their role per agent. Guests and Slack Connect users get nothing. An agent is offered only with at least
