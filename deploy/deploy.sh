@@ -16,6 +16,8 @@
 #   (Zer0's router0 token, mounted as ZER0_LLM_API_KEY; the model is called only through router0). Identity hub:
 #   zer0-google-client-secret once
 #   ZER0_GOOGLE_CLIENT_ID is set.
+# Optional per agent (deploys without them; the agent is simply not added / its secret is managed on the admin page):
+#   zer0-mcp-token-<agent> (sales0 cloud0 router0 chatbot0 account0 inbox0) and zer0-oidc-secret-<agent>.
 set -euo pipefail
 
 PROJECT="${PROJECT:-ai-agent-boilerplate0}"
@@ -35,7 +37,8 @@ SERVICE_URL="${SERVICE_URL:-https://zer0.smalltech.in}"   # the public domain; n
 # The agents' MCP servers, always on their own domains. tools0 is always listed; the others only when their token is
 # set: each agent's MCP endpoint is disabled without its own token, so listing one without a token would only show it
 # as down. "name|url".
-MCP_AGENTS=("sales0|https://sales0.smalltech.in/mcp" "cloud0|https://cloud0.smalltech.in/mcp" "router0|https://api.router0.smalltech.in/mcp" "chatbot0|https://chatbot0.smalltech.in/mcp")
+MCP_AGENTS=("sales0|https://sales0.smalltech.in/mcp" "cloud0|https://cloud0.smalltech.in/mcp" "router0|https://api.router0.smalltech.in/mcp" "chatbot0|https://chatbot0.smalltech.in/mcp"
+  "account0|https://account0.smalltech.in/mcp" "inbox0|https://inbox0.smalltech.in/mcp")
 MCP_TOKEN_ENV=()
 # ZER0_AGENT_USERS_<NAME>: bootstrap fallback, used only while the tenant has no owner (unset = everyone).
 MCP_USERS_ENV=(ZER0_AGENT_USERS_TOOLS0)
@@ -48,18 +51,43 @@ for a in "${MCP_AGENTS[@]}"; do
   up="$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
   MCP_TOKEN_ENV+=("ZER0_MCP_TOKEN_$up"); MCP_USERS_ENV+=("ZER0_AGENT_USERS_$up"); OIDC_SECRET_ENV+=("ZER0_OIDC_SECRET_$up")
 done
+# A secret is usable when it has an enabled version (metadata only; values are never read). Terraform creates empty
+# containers, and --set-secrets NAME:latest on a container without a version would fail the deploy.
+# If the caller may not list versions, fall back to "the secret exists" (the previous rule).
+secret_ready() {
+  local out
+  if out="$(gcloud secrets versions list "$1" --project "$PROJECT" --filter='state=ENABLED' --limit 1 --format='value(name)' 2>/dev/null)"; then
+    [ -n "$out" ]
+  else
+    gcloud secrets describe "$1" --project "$PROJECT" >/dev/null 2>&1
+  fi
+}
 default_mcp_servers() {
   local list="tools0=https://tools0.smalltech.in/mcp" a tok
   for a in "${MCP_AGENTS[@]}"; do
     # An agent is listed when its token exists: in Secret Manager (zer0-mcp-token-<name>), or in this environment.
     tok="ZER0_MCP_TOKEN_$(echo "${a%%|*}" | tr '[:lower:]' '[:upper:]')"
-    if [ -n "${!tok:-}" ] || gcloud secrets describe "zer0-mcp-token-${a%%|*}" --project "$PROJECT" >/dev/null 2>&1; then
+    if [ -n "${!tok:-}" ] || secret_ready "zer0-mcp-token-${a%%|*}"; then
       list="$list,${a%%|*}=${a#*|}"
     fi
   done
   echo "$list"
 }
 MCP_SERVERS="${ZER0_MCP_SERVERS:-$(default_mcp_servers)}"
+# OIDC clients whose production redirect URIs are fixed here (P15): added to ZER0_OIDC_CLIENTS (the GitHub variable)
+# unless that already names them. Clients not listed in ZER0_OIDC_CLIENTS stay, managed on Zer0's admin page.
+# "name=redirect_uri"; each one's secret is ZER0_OIDC_SECRET_<NAME> (secret zer0-oidc-secret-<name>, optional).
+PROD_OIDC_CLIENTS=("account0=https://account0.smalltech.in/auth/zer0/callback" "inbox0=https://inbox0.smalltech.in/auth/zer0/callback")
+with_prod_oidc_clients() {
+  local list="${ZER0_OIDC_CLIENTS:-}" c names
+  names=";$(echo "$list" | tr -d ' ' | sed 's/=[^;]*//g');"   # ";sales0;tools0;" (names only)
+  for c in "${PROD_OIDC_CLIENTS[@]}"; do
+    [[ "$names" == *";${c%%=*};"* ]] && continue
+    if [ -n "$list" ]; then list="$list;$c"; else list="$c"; fi
+  done
+  echo "$list"
+}
+ZER0_OIDC_CLIENTS="$(with_prod_oidc_clients)"; export ZER0_OIDC_CLIENTS
 
 cd "$(dirname "$0")/.."
 
@@ -87,7 +115,7 @@ OPTIONAL_ENV=(ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
   ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX ZER0_ADMIN_TOKEN
   "${MCP_TOKEN_ENV[@]}" "${MCP_USERS_ENV[@]}"
   ZER0_PUBLIC_URL ZER0_GOOGLE_CLIENT_ID ZER0_GOOGLE_CLIENT_SECRET ZER0_SIGNING_KEY_ID
-  ZER0_DEFAULT_TENANT ZER0_BOOTSTRAP_OWNERS ZER0_OPERATORS ZER0_OIDC_CLIENTS "${OIDC_SECRET_ENV[@]}")
+  ZER0_DEFAULT_TENANT ZER0_BOOTSTRAP_OWNERS ZER0_OPERATORS ZER0_OIDC_CLIENTS ZER0_AGENT_LINK_SCOPES "${OIDC_SECRET_ENV[@]}")
 FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"
   "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_MCP_SERVERS=$MCP_SERVERS")
 # Taken from Secret Manager (secret = lower-case name with dashes), never from this process's environment.
@@ -97,16 +125,17 @@ REQUIRED_SECRETS=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_P
 # ZER0_LLM_API_KEY is Zer0's router0 service token (secret zer0-router0-api-key); every other secret is the lower-case name.
 secret_name() { if [ "$1" = ZER0_LLM_API_KEY ]; then echo zer0-router0-api-key; else echo "$1" | tr '[:upper:]_' '[:lower:]-'; fi; }
 DEFAULT_ENV=("ZER0_LLM_BASE_URL=https://api.router0.smalltech.in/v1" "ZER0_LLM_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
-  "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3" "ZER0_PUBLIC_URL=$SERVICE_URL" "ZER0_DEFAULT_TENANT=smalltech")
+  "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3" "ZER0_PUBLIC_URL=$SERVICE_URL" "ZER0_DEFAULT_TENANT=smalltech"
+  "ZER0_AGENT_LINK_SCOPES=inbox0=inbox0:invoices.read")
 
 ENVFILE="<env-file>"
 SECRETS_FLAG="<secrets>"
-# --set-secrets for every SECRET_ENV whose secret exists (names only are printed); the required ones must exist.
+# --set-secrets for every SECRET_ENV whose secret has a value (names only are printed); the required ones must exist.
 make_secrets_flag() {
   local missing=() pairs=() v s
   for v in "${SECRET_ENV[@]}"; do
     s="$(secret_name "$v")"
-    if gcloud secrets describe "$s" --project "$PROJECT" >/dev/null 2>&1; then pairs+=("$v=$s:latest"); fi
+    if secret_ready "$s"; then pairs+=("$v=$s:latest"); fi
   done
   for v in "${REQUIRED_SECRETS[@]}"; do
     [[ " ${pairs[*]} " == *" $v="* ]] || missing+=("$(secret_name "$v")")
@@ -173,8 +202,17 @@ step_deploy() {
   if [ -f web/code/package.json ]; then note "ok: website source web/code (zer0-frontend-web $(git -C web rev-parse --short HEAD 2>/dev/null || echo '?'))"
   elif [ "$APPLY" -eq 1 ]; then echo "ERROR: web/code is missing (git submodule update --init --recursive failed?); refusing to continue" >&2; exit 1
   else note "warning: web/code is missing; --apply runs git submodule update --init --recursive first"; fi
+  note "MCP servers: $MCP_SERVERS"
+  note "OIDC clients (names only): $(echo "$ZER0_OIDC_CLIENTS" | tr -d ' ' | sed 's/=[^;]*//g; s/;/ /g')"
+  note "OIDC client secrets (Secret Manager names, optional): $(for v in "${OIDC_SECRET_ENV[@]}"; do printf '%s ' "$(secret_name "$v")"; done)"
   note "env vars (names only): required ${REQUIRED_ENV[*]}; optional ${OPTIONAL_ENV[*]}; fixed ${FIXED_ENV[*]%%=*}"
-  if [ "$APPLY" -eq 1 ]; then make_secrets_flag; make_env_file; fi
+  if [ "$APPLY" -eq 1 ]; then make_secrets_flag; make_env_file
+  else
+    local v ready=() pending=()
+    for v in "${SECRET_ENV[@]}"; do if secret_ready "$(secret_name "$v")"; then ready+=("$(secret_name "$v")"); else pending+=("$(secret_name "$v")"); fi; done
+    note "secrets that would be mounted (names only): ${ready[*]:-none}"
+    note "secrets without a value yet (skipped unless required): ${pending[*]:-none}"
+  fi
   run "gcloud run deploy $SERVICE --project $PROJECT --region $REGION --source . \\
     --service-account $SA \\
     --allow-unauthenticated --no-default-url --port 8080 \\

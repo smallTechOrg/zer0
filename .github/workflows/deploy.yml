@@ -52,6 +52,8 @@ jobs:
       ZER0_AGENT_USERS_CLOUD0: ${{ vars.ZER0_AGENT_USERS_CLOUD0 }}
       ZER0_AGENT_USERS_ROUTER0: ${{ vars.ZER0_AGENT_USERS_ROUTER0 }}
       ZER0_AGENT_USERS_CHATBOT0: ${{ vars.ZER0_AGENT_USERS_CHATBOT0 }}
+      ZER0_AGENT_USERS_ACCOUNT0: ${{ vars.ZER0_AGENT_USERS_ACCOUNT0 }}
+      ZER0_AGENT_USERS_INBOX0: ${{ vars.ZER0_AGENT_USERS_INBOX0 }}
       # Identity hub (spec/identity.md)
       ZER0_PUBLIC_URL: ${{ vars.ZER0_PUBLIC_URL }}
       ZER0_GOOGLE_CLIENT_ID: ${{ vars.ZER0_GOOGLE_CLIENT_ID }}
@@ -59,7 +61,9 @@ jobs:
       ZER0_DEFAULT_TENANT: ${{ vars.ZER0_DEFAULT_TENANT }}
       ZER0_BOOTSTRAP_OWNERS: ${{ vars.ZER0_BOOTSTRAP_OWNERS }}
       ZER0_OPERATORS: ${{ vars.ZER0_OPERATORS }}
+      # deploy.sh adds account0 and inbox0 (fixed production redirect URIs) when this does not name them.
       ZER0_OIDC_CLIENTS: ${{ vars.ZER0_OIDC_CLIENTS }}
+      ZER0_AGENT_LINK_SCOPES: ${{ vars.ZER0_AGENT_LINK_SCOPES }}
     steps:
       # Refuse a commit whose CI (ci.yml jobs "test" and "site") did not succeed. Uses the latest run of each job
       # on exactly this commit, so a re-run that passed counts and a commit CI never ran on is refused.
