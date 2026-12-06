@@ -98,7 +98,8 @@ public class AuthController {
         boolean admin = directory.memberships(session.get().user().id()).stream()
                 .anyMatch(m -> Roles.manages(m.tenantRole()));
         return Html.page(HttpStatus.OK, "Sign out", "<p>Signed in as " + Html.e(session.get().user().email())
-                + ". Signing out of Zer0 does not end the sessions each agent keeps.</p>"
+                + ". Signing out of Zer0 does not end the sessions each agent keeps, but it stops agents from calling "
+                + "other agents for you until you sign in to them again.</p>"
                 + "<form method=\"post\" action=\"/logout\">" + Html.csrf(session.get())
                 + "<button type=\"submit\">Sign out of Zer0</button></form>", Html.nav(admin));
     }
@@ -111,6 +112,7 @@ public class AuthController {
             return Html.page(HttpStatus.FORBIDDEN, "Not signed out", "<p class=\"err\">The form expired. "
                     + "<a href=\"/logout\">Try again</a>.</p>");
         }
+        session.ifPresent(s -> signIn.signOutEverywhere(s.user().id()));
         sessions.destroy(request, response);
         return Html.page(HttpStatus.OK, "Signed out", "<p>You are signed out of Zer0.</p>"
                 + "<p><a href=\"/login\">Sign in again</a></p>");

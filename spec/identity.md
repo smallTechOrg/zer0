@@ -282,7 +282,7 @@ moment: access removed since the code was issued gives `invalid_grant`. HTTPS re
 | `web_session` | Zer0 browser sessions (hash of the cookie value), CSRF token, 7-day expiry |
 | `login_state` | a Google sign-in in progress: hashed state, hashed browser binding, nonce, PKCE verifier, return path; 10 min |
 | `agent_link` (V7, v1.1) | (tenant, `source_agent`, `target_agent`) primary key, `scopes` (space-separated), `enabled`, `created_by`, `created_at`, `updated_by`, `updated_at`. No row = not allowed |
-| `delegation_grant` (V7, v1.1) | `id`, SHA-256 of the `z0d_` token, `client_id`, `user_id` (Zer0 user id = `sub`), `tenant`, `subject_jti` (unique: one delegation per subject token), `source` (`id_token` / `identity`), `created_at`, `expires_at`, `revoked_at` |
+| `delegation_grant` (V7, v1.1) | `id`, SHA-256 of the `z0d_` token, `client_id`, `user_id` (Zer0 user id = `sub`), `tenant`, `subject_jti` (unique: one delegation per subject token), `source` (`id_token` / `identity`), `created_at`, `expires_at`, `revoked_at`, `slack_user_id` (copied from the subject) |
 
 **Token exchange (v1.1) implementation.** `TokenExchange` in `identity/` (called by `OidcProviderController` for the
 grant type): client auth as for codes (constant time, `client_secret_basic` only, parameters only in the body);
@@ -418,6 +418,11 @@ a person who signs out of Zer0 everywhere or loses a role stops agent-to-agent c
 check), so the longer lifetime does not widen access.
 Assumed (v1.1): unlinked Slack subjects (`linked: false`) cannot get delegations, because agents must not create
 durable per-person state for them and the person has no Zer0 account to hold agent roles.
+Assumed (v1.1): ID tokens carry no `typ` (an ID token must not pass as an identity token), so the exchange tells the two
+subject kinds apart as: `typ: "zer0-identity"` without `nonce` = identity token (30 min); no `typ` with `nonce` = ID token
+(12 h); anything else (e.g. an ID token from a sign-in without `nonce`) is `invalid_grant`. Agents always send a nonce.
+Assumed (v1.1): `delegation_grant` also keeps the subject's `slack_user_id` (nullable), so identities minted from a
+delegation carry it as C.1 asks; a jwt → identity exchange does not use up the subject's `jti` (only delegations do).
 Assumed (v1.1): `act` names only the direct caller; chained delegation (an agent passing an `act` token on to a third
 agent) is refused — a subject token that already has `act` is `invalid_grant`.
 

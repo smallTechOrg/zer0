@@ -122,7 +122,7 @@ and refuses to deploy without `web/code`.
   Google domain for auto-join and the default agent roles. Owners of the default tenant also manage the agents'
   OIDC clients there (redirect URIs, rotate secret, shown once).
 - Agents sign people in through `/.well-known/openid-configuration` (authorization code + PKCE). Contract and
-  implementation: `spec/identity.md`.
+  implementation: `spec/identity.md`. Agent-to-agent calls: "Agent links (v1.1)" below.
 
 **First rollout:** create a Google OAuth client (Web application) with the authorized redirect URI
 `https://zer0.smalltech.in/auth/google/callback`, set `ZER0_GOOGLE_CLIENT_ID`,
@@ -134,6 +134,29 @@ profile; needs the bot scope `users:read.email`, in `slack/manifest.yml`), or an
 workspace in the organisation's domain at once with "Link all Slack workspace members" on `/admin/t/<tenant>`
 (re-run it when people join). Until then, people of the tenant's domain
 whom Zer0 does not know yet get only the default roles; invitations are accepted on `/me`.
+
+## Agent links (v1.1)
+
+An agent can call **another agent for a person** (first use: account0 → inbox0 for the GST invoice pack), sanctioned
+by Zer0 (`spec/identity.md` › contract v1.1):
+
+- The calling agent exchanges the person's ID token (at sign-in; 12 h) or `X-Zer0-Identity` (30 min) for an opaque
+  `z0d_…` delegation at `POST /oauth2/token` (`grant_type=urn:ietf:params:oauth:grant-type:token-exchange`,
+  `client_secret_basic`), then exchanges the delegation for a ≤ 300 s `X-Zer0-Identity` for the target agent with
+  `act` (the caller) and `scope`. `POST /oauth2/revoke` revokes a delegation; signing out of Zer0 and losing a
+  membership revoke them too.
+- Zer0 issues the identity only while the person is a member with a role on **both** agents and a tenant owner/admin
+  has enabled the link with the requested scopes: `/admin/t/<tenant>/agent-links` → **Add link** (source → target,
+  from the OIDC clients that are also MCP agents), tick the scopes (`ZER0_AGENT_LINK_SCOPES`, default
+  `inbox0=inbox0:invoices.read`), **Enable**. Every exchange logs one `token_exchange …` line; every link change one
+  `agent_link_change …` line.
+
+**Local run (P14):** in `.env` add account0 and inbox0 to `ZER0_OIDC_CLIENTS` and `ZER0_MCP_SERVERS` (commented
+examples in `.env.example`, with `ZER0_OIDC_SECRET_ACCOUNT0/INBOX0` = each agent's `<AGENT>_ZER0_CLIENT_SECRET` and
+`ZER0_MCP_TOKEN_ACCOUNT0/INBOX0` = each agent's MCP token), then `./mvnw spring-boot:run`, sign in at
+http://localhost:8090/login, on `/admin/t/smalltech` give yourself account0 editor and inbox0 viewer, and on
+`/admin/t/smalltech/agent-links` add account0 → inbox0, tick `inbox0:invoices.read` and Enable. account0's
+"Collect month" then works; Disable the link and the next one says the link is off.
 
 ## Recent turns and ratings
 

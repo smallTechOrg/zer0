@@ -1,6 +1,10 @@
 package com.zer0.identity;
 
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.crypto.RSASSAVerifier;
 import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import com.zer0.config.Zer0Properties;
 import com.zer0.identity.Directory.AppUser;
 import java.time.Clock;
@@ -8,6 +12,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
@@ -15,7 +21,8 @@ import org.springframework.stereotype.Component;
  * The tokens of the identity contract, signed RS256 with {@link SigningKeys}: the X-Zer0-Identity JWT sent with
  * every agent tool call (section A) and the ID token of the agents' web sign-in (section B). Both live 300 s. Only
  * the section A token carries {@code typ: "zer0-identity"}: agents use it to keep one kind from being accepted as
- * the other, so an ID token must not carry it.
+ * the other, so an ID token must not carry it. Every token has a fresh {@code jti} (contract v1.1: the token exchange
+ * uses it once). Contract v1.1 adds identities minted for an agent acting for the person ({@link #mintDelegated}).
  */
 @Component
 public class IdentityTokens {
@@ -76,6 +83,58 @@ public class IdentityTokens {
             b.claim("nonce", nonce);
         }
         return keys.sign(b.build());
+    }
+
+    /** A minted token and when it expires. */
+    public record Minted(String token, Instant expiresAt) {}
+
+    /**
+     * Contract v1.1 C.1: an X-Zer0-Identity for {@code target} on behalf of {@code person}, requested by the agent
+     * {@code actor} ({@code act: {"sub": actor}}) with the granted {@code scope}. {@code role} is the person's role for
+     * the target. It expires after 300 s or at {@code maxExp}, whichever comes first. {@code slackUserId} may be null.
+     */
+    public Minted mintDelegated(AppUser person, String tenant, String target, String role, String actor, String scope,
+            Instant maxExp, String slackUserId) {
+        Instant now = clock.instant();
+        Instant exp = now.plus(LIFETIME);
+        if (maxExp != null && maxExp.isBefore(exp)) {
+            exp = maxExp;
+        }
+        JWTClaimsSet.Builder b = base(target, person.id(), person.email(), person.name(), tenant, role)
+                .claim("linked", true)
+                .claim("act", Map.of("sub", actor))
+                .claim("scope", scope)
+                .expirationTime(Date.from(exp));
+        if (slackUserId != null) {
+            b.claim("slack_user_id", slackUserId);
+        }
+        return new Minted(keys.sign(b.build()), exp);
+    }
+
+    /**
+     * The claims of a token Zer0 signed itself (RS256 with the active key and its kid, this issuer), or empty. Expiry,
+     * audience and kind are left to the caller.
+     */
+    public Optional<JWTClaimsSet> verifyOwn(String token) {
+        if (token == null || token.isBlank() || token.length() > 16_000) {
+            return Optional.empty();
+        }
+        try {
+            SignedJWT jwt = SignedJWT.parse(token);
+            if (!JWSAlgorithm.RS256.equals(jwt.getHeader().getAlgorithm())
+                    || !keys.keyId().equals(jwt.getHeader().getKeyID())
+                    || !jwt.verify(new RSASSAVerifier(keys.publicKey()))) {
+                return Optional.empty();
+            }
+            JWTClaimsSet claims = jwt.getJWTClaimsSet();
+            return issuer.equals(claims.getIssuer()) ? Optional.of(claims) : Optional.empty();
+        } catch (java.text.ParseException | JOSEException | RuntimeException e) {
+            return Optional.empty();
+        }
+    }
+
+    public Clock clock() {
+        return clock;
     }
 
     private JWTClaimsSet.Builder base(String audience, String subject, String email, String name, String tenant,

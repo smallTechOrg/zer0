@@ -27,9 +27,11 @@ public class SignInService {
 
     private final Directory directory;
     private final Zer0Properties.Identity settings;
+    private final Delegations delegations;
 
-    public SignInService(Directory directory, Zer0Properties props) {
+    public SignInService(Directory directory, Zer0Properties props, Delegations delegations) {
         this.directory = directory;
+        this.delegations = delegations;
         this.settings = props.identity();
     }
 
@@ -85,5 +87,14 @@ public class SignInService {
         }
         log.info("Sign-in: user {} first={}", user.id(), first);
         return directory.user(user.id()).orElseThrow();
+    }
+
+    /**
+     * "Sign out everywhere" (Zer0's /logout): besides ending Zer0's own session (the caller does that), every
+     * delegation an agent holds for this person stops working at once (contract v1.1 C.2).
+     */
+    public void signOutEverywhere(String userId) {
+        int n = delegations.revokeAll(userId);
+        log.info("Sign-out: user {} signed out everywhere; {} delegation(s) revoked", userId, n);
     }
 }

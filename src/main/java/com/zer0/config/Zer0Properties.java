@@ -52,7 +52,44 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
      * gives out; {@code signingKey} a PKCS#8 RSA private key in PEM (an ephemeral one is generated when empty).
      */
     public record Identity(String publicUrl, String defaultTenant, String bootstrapOwners, String signingKey,
-            String signingKeyId, String oidcClients, Google google, String operators) {
+            String signingKeyId, String oidcClients, Google google, String operators, String agentLinkScopes,
+            Duration delegationTtlSignin, Duration delegationTtlIdentity) {
+
+        /** Contract v1.1: a delegation from an agent's sign-in (ID token) lives this long; default 12 h. */
+        public Duration delegationTtlFromSignIn() {
+            return positive(delegationTtlSignin, Duration.ofHours(12));
+        }
+
+        /** Contract v1.1: a delegation from an MCP identity token lives this long; default 30 min. */
+        public Duration delegationTtlFromIdentity() {
+            return positive(delegationTtlIdentity, Duration.ofMinutes(30));
+        }
+
+        private static Duration positive(Duration d, Duration fallback) {
+            return d == null || d.isNegative() || d.isZero() ? fallback : d;
+        }
+
+        /**
+         * ZER0_AGENT_LINK_SCOPES ({@code agent=scope scope;agent2=...}, default {@code inbox0=inbox0:invoices.read}):
+         * the scopes each target agent offers on the agent-links page, in order. Malformed entries are skipped.
+         */
+        public java.util.Map<String, java.util.List<String>> offeredScopes() {
+            String value = agentLinkScopes == null ? "inbox0=inbox0:invoices.read" : agentLinkScopes;
+            java.util.Map<String, java.util.List<String>> out = new java.util.LinkedHashMap<>();
+            for (String entry : value.split(";")) {
+                int eq = entry.indexOf('=');
+                if (eq <= 0) {
+                    continue;
+                }
+                String agent = entry.substring(0, eq).strip().toLowerCase(java.util.Locale.ROOT);
+                java.util.List<String> scopes = java.util.Arrays.stream(entry.substring(eq + 1).split("[\\s,]+"))
+                        .map(String::strip).filter(s -> s.matches("[a-z0-9_-]+:[A-Za-z0-9_.-]+")).distinct().toList();
+                if (agent.matches("[a-z0-9][a-z0-9_-]{0,30}") && !scopes.isEmpty()) {
+                    out.put(agent, scopes);
+                }
+            }
+            return out;
+        }
 
         /** The issuer: the public URL without a trailing slash. */
         public String issuer() {
@@ -104,7 +141,7 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
     }
 
     public Identity identity() {
-        return identity != null ? identity : new Identity(null, null, null, null, null, null, null, null);
+        return identity != null ? identity : new Identity(null, null, null, null, null, null, null, null, null, null, null);
     }
 
     /** True when ZER0_ADMIN_TOKEN is set; without it the /admin endpoints answer 401 to everyone. */

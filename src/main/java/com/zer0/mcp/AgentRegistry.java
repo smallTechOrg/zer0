@@ -38,8 +38,11 @@ public class AgentRegistry {
 
     /** Arguments Zer0's code fills in. Whatever a model puts in them is discarded. */
     public static final Set<String> INJECTED = Set.of("audience", "conversation", "asker_slack_id");
-    /** Tools Zer0's code calls itself (feedback buttons, corrections); never offered to a model. */
-    public static final Set<String> CODE_ONLY = Set.of("record_feedback", "submit_correction");
+    /**
+     * Tools never offered to a model: those Zer0's code calls itself (feedback buttons, corrections), and those meant
+     * for agent-to-agent calls only (inbox0's {@code get_invoice_document}: raw document bytes for account0).
+     */
+    public static final Set<String> CODE_ONLY = Set.of("record_feedback", "submit_correction", "get_invoice_document");
 
     /** A tool as the model sees it, and where it really lives. */
     public record ModelTool(String qualifiedName, String server, String tool, ToolSpec spec, Set<String> injected,
