@@ -39,14 +39,19 @@ public class AgentLinks {
     private final JdbcClient jdbc;
     private final Zer0Properties.Identity settings;
 
-    public AgentLinks(JdbcClient jdbc, Zer0Properties props) {
+    private final com.zer0.agents.Agents registry;
+
+    public AgentLinks(JdbcClient jdbc, Zer0Properties props, com.zer0.agents.Agents registry) {
+        this.registry = registry;
         this.jdbc = jdbc;
         this.settings = props.identity();
     }
 
     /** ZER0_AGENT_LINK_SCOPES: the scopes each target agent offers. */
     public Map<String, List<String>> offeredScopes() {
-        return settings.offeredScopes();
+        // ZER0_AGENT_LINK_SCOPES when set (local runs, tests); otherwise each agent's offers_scopes in the registry.
+        Map<String, List<String>> fromSettings = settings.offeredScopes();
+        return fromSettings.isEmpty() ? registry.offeredScopes() : fromSettings;
     }
 
     private static final String COLUMNS = """

@@ -45,7 +45,8 @@ public class AdminPagesController {
             Map.entry("bad-email", "That is not an email address."),
             Map.entry("bad-input", "Some values were not valid and were skipped."),
             Map.entry("exists", "A client with that name already exists."),
-            Map.entry("env-managed", "This client is configured by the environment (ZER0_OIDC_CLIENTS / ZER0_OIDC_SECRET_*)."));
+            Map.entry("env-managed", "This client comes from the agent registry (agents.json) or the environment "
+                    + "(ZER0_OIDC_CLIENTS / ZER0_OIDC_SECRET_*)."));
 
     private final WebAuth auth;
     private final Directory directory;
@@ -54,8 +55,14 @@ public class AdminPagesController {
     private final SlackMembers slackMembers;
     private final String issuer;
 
+    private final com.zer0.agents.Agents registry;
+    private final java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
+            .version(java.net.http.HttpClient.Version.HTTP_1_1).connectTimeout(java.time.Duration.ofSeconds(3))
+            .followRedirects(java.net.http.HttpClient.Redirect.NEVER).build();
+
     public AdminPagesController(WebAuth auth, Directory directory, OidcClients clients, AgentRegistry agents,
-            SlackMembers slackMembers, com.zer0.config.Zer0Properties props) {
+            SlackMembers slackMembers, com.zer0.config.Zer0Properties props, com.zer0.agents.Agents registry) {
+        this.registry = registry;
         this.issuer = props.identity().issuer();
         this.slackMembers = slackMembers;
         this.auth = auth;
@@ -128,7 +135,8 @@ public class AdminPagesController {
         }
         body.append("</ul>");
         if (operator) {
-            body.append("<h2>Zer0</h2><ul><li><a href=\"/admin/clients\">Agents' sign-in (OIDC clients)</a></li>")
+            body.append("<h2>Zer0</h2><ul><li><a href=\"/admin/agents\">Agents</a></li>")
+                    .append("<li><a href=\"/admin/clients\">Agents' sign-in (OIDC clients)</a></li>")
                     .append("<li><a href=\"/admin/turns?limit=50\">Recent turns (JSON)</a></li>")
                     .append("<li><a href=\"/admin/feedback/summary\">Ratings summary (JSON)</a></li></ul>");
         }
@@ -137,9 +145,10 @@ public class AdminPagesController {
 
     // ---- one tenant ----
 
-    /** The agents an admin can give roles for: configured MCP agents, OIDC clients and any already in use. */
+    /** The agents an admin can give roles for: the registry, configured MCP agents, OIDC clients and any in use. */
     private List<String> agentNames(String tenant) {
         TreeSet<String> names = new TreeSet<>(agents.servers());
+        names.addAll(registry.names());
         clients.all().forEach(c -> names.add(c.clientId()));
         names.addAll(directory.agentsInUse(tenant));
         return List.copyOf(names);
@@ -566,6 +575,60 @@ public class AdminPagesController {
         return back(tenant, refused != null ? refused : bad ? "bad-input" : "saved");
     }
 
+    // ---- the agent registry (operators) ----
+
+    /** One registry agent as the page shows it: its health answer is fetched live. */
+    private record AgentRow(com.zer0.agents.Agents.Agent agent, String health) {}
+
+    @GetMapping("/admin/agents")
+    public ResponseEntity<String> agentsPage(HttpServletRequest request) {
+        Gate gate = gateGet(request, null);
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        List<java.util.concurrent.CompletableFuture<AgentRow>> rows = registry.all().stream()
+                .map(a -> java.util.concurrent.CompletableFuture.supplyAsync(() -> new AgentRow(a, health(a))))
+                .toList();
+        java.util.Set<String> called = new java.util.HashSet<>(agents.servers());
+        java.util.Set<String> signIn = new java.util.HashSet<>();
+        clients.all().forEach(c -> signIn.add(c.clientId()));
+        StringBuilder b = new StringBuilder("<p class=\"note\">Zer0's one list of agents: <code>agents.json</code> in "
+                + "the zer0 repo (spec/agent-standard.md). Zer0 calls an agent over MCP when its token "
+                + "(<code>zer0-mcp-token-&lt;name&gt;</code>) has a value.</p>");
+        b.append("<table><tr><th>Agent</th><th>MCP</th><th>Sign-in</th><th>Health</th></tr>");
+        for (var f : rows) {
+            AgentRow row = f.join();
+            var a = row.agent();
+            b.append("<tr><td><a href=\"").append(Html.e(a.url())).append("\">").append(Html.e(a.name()))
+                    .append("</a><br><span class=\"note\">").append(Html.e(a.title())).append("</span></td><td>")
+                    .append(!a.hasMcp() ? "none yet" : called.contains(a.name()) ? "called" : "off: no token")
+                    .append("</td><td>").append(signIn.contains(a.name()) ? "OIDC client" : "not registered")
+                    .append("</td><td>").append(Html.e(row.health())).append("</td></tr>");
+        }
+        b.append("</table>");
+        return Html.page(HttpStatus.OK, "Agents", b.toString(), Html.nav(true));
+    }
+
+    /** "ok · 3f2c1a9", "error · …", or why the agent's /health did not answer. Never follows redirects. */
+    private String health(com.zer0.agents.Agents.Agent a) {
+        try {
+            var response = http.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(a.healthUrl()))
+                    .timeout(java.time.Duration.ofSeconds(5)).GET().build(),
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            String body = response.body() == null ? "" : response.body();
+            try {
+                var json = com.google.gson.JsonParser.parseString(body).getAsJsonObject();
+                String status = json.has("status") ? json.get("status").getAsString() : "no status";
+                String version = json.has("version") ? json.get("version").getAsString() : "no version";
+                return status + " · " + version + (response.statusCode() == 200 ? "" : " (HTTP " + response.statusCode() + ")");
+            } catch (RuntimeException notJson) {
+                return "HTTP " + response.statusCode() + ", not the standard health answer";
+            }
+        } catch (Exception e) {
+            return "no answer: " + e.getClass().getSimpleName();
+        }
+    }
+
     // ---- OIDC clients (operators) ----
 
     @GetMapping("/admin/clients")
@@ -589,7 +652,7 @@ public class AdminPagesController {
         b.append("<table><tr><th>Client</th><th>Redirect URIs (exact)</th><th>Secret</th><th></th></tr>");
         for (OidcClients.Client c : clients.all()) {
             b.append("<tr><td>").append(Html.e(c.clientId())).append(c.fromEnv() ? "<br><span class=\"note\">from "
-                    + "ZER0_OIDC_CLIENTS</span>" : "").append("</td><td>");
+                    + "the agent registry</span>" : "").append("</td><td>");
             if (c.fromEnv()) {
                 c.redirectUris().forEach(u -> b.append(Html.e(u)).append("<br>"));
             } else {

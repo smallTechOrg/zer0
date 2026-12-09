@@ -70,11 +70,11 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
         }
 
         /**
-         * ZER0_AGENT_LINK_SCOPES ({@code agent=scope scope;agent2=...}, default {@code inbox0=inbox0:invoices.read}):
-         * the scopes each target agent offers on the agent-links page, in order. Malformed entries are skipped.
+         * ZER0_AGENT_LINK_SCOPES ({@code agent=scope scope;agent2=...}): the scopes each target agent offers on the
+         * agent-links page, in order; empty = taken from the agent registry. Malformed entries are skipped.
          */
         public java.util.Map<String, java.util.List<String>> offeredScopes() {
-            String value = agentLinkScopes == null ? "inbox0=inbox0:invoices.read" : agentLinkScopes;
+            String value = agentLinkScopes == null ? "" : agentLinkScopes;
             java.util.Map<String, java.util.List<String>> out = new java.util.LinkedHashMap<>();
             for (String entry : value.split(";")) {
                 int eq = entry.indexOf('=');

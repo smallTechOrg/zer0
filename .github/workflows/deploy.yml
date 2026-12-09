@@ -46,14 +46,6 @@ jobs:
       ZER0_OUTPUT_PRICE: ${{ vars.ZER0_OUTPUT_PRICE }}
       ZER0_MONTHLY_BUDGET_USD: ${{ vars.ZER0_MONTHLY_BUDGET_USD }}
       ZER0_AGENT_MAX_STEPS: ${{ vars.ZER0_AGENT_MAX_STEPS }}
-      ZER0_MCP_SERVERS: ${{ vars.ZER0_MCP_SERVERS }}
-      ZER0_AGENT_USERS_TOOLS0: ${{ vars.ZER0_AGENT_USERS_TOOLS0 }}
-      ZER0_AGENT_USERS_SALES0: ${{ vars.ZER0_AGENT_USERS_SALES0 }}
-      ZER0_AGENT_USERS_CLOUD0: ${{ vars.ZER0_AGENT_USERS_CLOUD0 }}
-      ZER0_AGENT_USERS_ROUTER0: ${{ vars.ZER0_AGENT_USERS_ROUTER0 }}
-      ZER0_AGENT_USERS_CHATBOT0: ${{ vars.ZER0_AGENT_USERS_CHATBOT0 }}
-      ZER0_AGENT_USERS_ACCOUNT0: ${{ vars.ZER0_AGENT_USERS_ACCOUNT0 }}
-      ZER0_AGENT_USERS_INBOX0: ${{ vars.ZER0_AGENT_USERS_INBOX0 }}
       # Identity hub (spec/identity.md)
       ZER0_PUBLIC_URL: ${{ vars.ZER0_PUBLIC_URL }}
       ZER0_GOOGLE_CLIENT_ID: ${{ vars.ZER0_GOOGLE_CLIENT_ID }}
@@ -61,7 +53,7 @@ jobs:
       ZER0_DEFAULT_TENANT: ${{ vars.ZER0_DEFAULT_TENANT }}
       ZER0_BOOTSTRAP_OWNERS: ${{ vars.ZER0_BOOTSTRAP_OWNERS }}
       ZER0_OPERATORS: ${{ vars.ZER0_OPERATORS }}
-      # deploy.sh adds account0 and inbox0 (fixed production redirect URIs) when this does not name them.
+      # The agents (MCP servers, sign-in clients) come from src/main/resources/agents.json; this only adds or overrides.
       ZER0_OIDC_CLIENTS: ${{ vars.ZER0_OIDC_CLIENTS }}
       ZER0_AGENT_LINK_SCOPES: ${{ vars.ZER0_AGENT_LINK_SCOPES }}
     steps:
