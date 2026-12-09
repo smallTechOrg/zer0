@@ -9,13 +9,13 @@ Status of each agent against this page: the table at the end.
 
 ## 1. Registry
 
-Zer0 keeps the one list of agents: [`config/agents.json`](../config/agents.json). An entry gives the agent's name,
+Zer0 keeps the one list of agents: [`src/main/resources/agents.json`](../src/main/resources/agents.json). An entry gives the agent's name,
 public URL, MCP URL (if it has one), sign-in redirect URIs, and anything Zer0 treats specially (tools only other
 agents may call, scopes it offers to other agents).
 
 Adding an agent:
 
-1. Add its entry to `config/agents.json`.
+1. Add its entry to `src/main/resources/agents.json`.
 2. Add its name to `zer0_agents` in infra (`gcp/ai-agent-boilerplate0/platform_runtime_accounts.tf`): this creates
    Zer0's two secrets for it, `zer0-mcp-token-<name>` (if it has MCP) and `zer0-oidc-secret-<name>`.
 3. Put the values in: the same MCP token on the agent (`<APP>_MCP_TOKEN`) and in `zer0-mcp-token-<name>`; the same

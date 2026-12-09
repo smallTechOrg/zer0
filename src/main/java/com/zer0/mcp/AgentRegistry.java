@@ -39,10 +39,11 @@ public class AgentRegistry {
     /** Arguments Zer0's code fills in. Whatever a model puts in them is discarded. */
     public static final Set<String> INJECTED = Set.of("audience", "conversation", "asker_slack_id");
     /**
-     * Tools never offered to a model: those Zer0's code calls itself (feedback buttons, corrections), and those meant
-     * for agent-to-agent calls only (inbox0's {@code get_invoice_document}: raw document bytes for account0).
+     * Tools never offered to a model: those Zer0's code calls itself (feedback buttons, corrections). The registry
+     * adds the tools meant for agent-to-agent calls only (agents.json {@code code_only_tools}, e.g. inbox0's
+     * {@code get_invoice_document}: raw document bytes for account0).
      */
-    public static final Set<String> CODE_ONLY = Set.of("record_feedback", "submit_correction", "get_invoice_document");
+    public static final Set<String> CODE_ONLY = Set.of("record_feedback", "submit_correction");
 
     /** A tool as the model sees it, and where it really lives. */
     public record ModelTool(String qualifiedName, String server, String tool, ToolSpec spec, Set<String> injected,
@@ -76,9 +77,17 @@ public class AgentRegistry {
     /** Agent name to the Slack user ids who may use it. An agent with no entry is open to everyone. */
     private final Map<String, Set<String>> allowedUsers;
 
+    /** Tools the model never sees: {@link #CODE_ONLY} plus the registry's agent-to-agent tools. */
+    private final Set<String> codeOnly = new java.util.HashSet<>(CODE_ONLY);
+
+    /**
+     * The agents from ZER0_MCP_SERVERS when it is set (local runs, tests); otherwise every registry agent that has an
+     * MCP URL and whose ZER0_MCP_TOKEN_&lt;NAME&gt; is set (an agent's MCP server refuses calls without its token).
+     */
     @Autowired
-    public AgentRegistry(Zer0Properties props, Environment env) {
-        this(parse(props.mcp() == null ? null : props.mcp().servers(), env), Clock.systemUTC(), null);
+    public AgentRegistry(Zer0Properties props, Environment env, com.zer0.agents.Agents registry) {
+        this(clientsFor(props.mcp() == null ? null : props.mcp().servers(), env, registry), Clock.systemUTC(), null);
+        this.codeOnly.addAll(registry.codeOnlyTools());
         this.clients.keySet().forEach(name -> {
             Set<String> users = parseUsers(env.getProperty("ZER0_AGENT_USERS_" + envName(name), ""));
             if (!users.isEmpty()) {
@@ -119,6 +128,23 @@ public class AgentRegistry {
     public boolean allowed(String server, String slackUserId) {
         Set<String> users = allowedUsers.get(server);
         return users == null || (slackUserId != null && users.contains(slackUserId));
+    }
+
+    static List<McpClient> clientsFor(String servers, Environment env, com.zer0.agents.Agents registry) {
+        if (servers != null && !servers.isBlank()) {
+            return parse(servers, env);
+        }
+        List<McpClient> out = new ArrayList<>();
+        for (com.zer0.agents.Agents.Agent a : registry.all()) {
+            String token = env.getProperty("ZER0_MCP_TOKEN_" + envName(a.name()), "").strip();
+            if (a.hasMcp() && !token.isEmpty()) {
+                out.add(new McpClient(a.name(), a.mcp(), token));
+            } else if (a.hasMcp()) {
+                log.info("Agent {} is in the registry but ZER0_MCP_TOKEN_{} is not set: not called", a.name(),
+                        envName(a.name()));
+            }
+        }
+        return out;
     }
 
     /** Parses "tools0=https://x/mcp,sales0=https://y/mcp"; each token comes from ZER0_MCP_TOKEN_<NAME>. */
@@ -169,7 +195,7 @@ public class AgentRegistry {
         List<ModelTool> out = new ArrayList<>();
         for (McpClient client : clients.values()) {
             for (McpClient.Tool tool : tools(client)) {
-                if (CODE_ONLY.contains(tool.name())) {
+                if (codeOnly.contains(tool.name())) {
                     continue;
                 }
                 out.add(toModelTool(client.name(), tool));

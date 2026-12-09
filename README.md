@@ -89,9 +89,8 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_SLACK_BOT_TOKEN` | Secret Manager | the Zer0 Slack app's bot token (`xoxb-`) |
 | `ZER0_SLACK_SIGNING_SECRET` | Secret Manager | Slack app → Basic Information → Signing Secret |
 | `ZER0_ANTHROPIC_API_KEY` | Secret Manager | or `ZER0_LLM_BASE_URL` + `ZER0_LLM_MODEL` (variables) + `ZER0_LLM_API_KEY` (GitHub secret) |
-| `ZER0_MCP_TOKEN_TOOLS0` | Secret Manager | created on hosted tools0's Admin → Agents page |
-| `ZER0_MCP_TOKEN_SALES0`, `_CLOUD0`, `_ROUTER0`, `_CHATBOT0`, `_ACCOUNT0`, `_INBOX0` | Secret Manager, optional | the value set as that agent's MCP token on its Cloud Run service (account0: `account0-mcp-token`; inbox0: `inbox0-mcp-token-zer0`); an agent is added to Zer0 only when its secret has a value (an empty Terraform-created container is skipped) |
-| `ZER0_AGENT_USERS_<NAME>` (e.g. `ZER0_AGENT_USERS_SALES0`) | variable, optional | **bootstrap fallback**: used only while the Slack workspace's tenant has no owner yet; comma-separated Slack user ids who may use that agent, unset = everyone. Once the tenant has an owner, agent roles decide |
+| `ZER0_MCP_TOKEN_<NAME>` (e.g. `ZER0_MCP_TOKEN_SALES0`) | Secret Manager (`zer0-mcp-token-<name>`), optional | the value set as that agent's MCP token on its own service; Zer0 calls a registry agent over MCP only when its token has a value |
+| `ZER0_AGENT_USERS_<NAME>` | not set in production | **bootstrap fallback** only: while a Slack workspace's tenant has no owner, comma-separated Slack user ids who may use that agent. Once the tenant has an owner, agent roles decide |
 | `ZER0_ADMIN_TOKEN` | Secret Manager, optional | bearer token for scripts on the read-only `/admin/turns` and `/admin/feedback/summary` (below), e.g. `openssl rand -hex 32`; unset = only an admin sign-in opens them |
 | `ZER0_PUBLIC_URL` | variable, optional | Zer0's public base URL: token issuer, links, Google redirect `<url>/auth/google/callback`. Default (deploy) the Cloud Run URL |
 | `ZER0_GOOGLE_CLIENT_ID` | variable, optional | Google OAuth client (Web application) for signing in to Zer0. Setting it turns Google sign-in on and makes the next one required |
@@ -101,11 +100,12 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_DEFAULT_TENANT` | variable, optional | default `smalltech`: the tenant the first Slack workspace seen and the bootstrap owners belong to |
 | `ZER0_BOOTSTRAP_OWNERS` | variable, optional | comma-separated Google emails; the first to sign in becomes owner of the default tenant, only while it has never had an owner |
 | `ZER0_OPERATORS` | variable, optional | comma-separated Google emails of Zer0's operators: they set tenants' auto-join domains and manage OIDC clients (bootstrap owners who own the default tenant are operators too) |
-| `ZER0_OIDC_CLIENTS` | variable, optional | the agents as OIDC clients: `sales0=https://sales0.smalltech.in/auth/zer0/callback;tools0=...` (exact redirect URIs, several separated by spaces). `deploy/deploy.sh` adds `account0=https://account0.smalltech.in/auth/zer0/callback;inbox0=https://inbox0.smalltech.in/auth/zer0/callback` when the variable does not name them; clients left out stay, managed on the admin page |
-| `ZER0_AGENT_LINK_SCOPES` | variable, optional | scopes each target agent offers on the agent-links page; deploy default `inbox0=inbox0:invoices.read` (account0 → inbox0) |
+| `ZER0_OIDC_CLIENTS` | variable, optional | adds or overrides sign-in clients on top of the registry (local runs): `name=redirect_uri[ uri...];name=...`. Production takes them from `agents.json` |
+| `ZER0_AGENT_LINK_SCOPES` | variable, optional | overrides the scopes each agent offers on the agent-links page; default: each registry agent's `offers_scopes` |
 | `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`, `_ACCOUNT0`, `_INBOX0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent: `account0-zer0-client-secret`, `inbox0-zer0-client-secret`); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
-| `ZER0_MCP_SERVERS` | variable, optional | default `tools0=https://tools0.smalltech.in/mcp` plus each agent above whose token is set, on its own domain: `https://sales0.smalltech.in/mcp`, `https://cloud0.smalltech.in/mcp`, `https://api.router0.smalltech.in/mcp`, `https://chatbot0.smalltech.in/mcp`, `https://account0.smalltech.in/mcp`, `https://inbox0.smalltech.in/mcp`. Setting this variable replaces that default. Never a Cloud Run `run.app` URL |
+| `ZER0_MCP_SERVERS` | local runs only | overrides the registry's MCP servers: `name=url,...` (e.g. `tools0=http://localhost:8080/mcp`) |
+| `ZER0_AGENTS_FILE` | local runs only | another registry file instead of the one in the image; `none` = no agents |
 
 One-time, by someone with IAM rights: `deploy/deploy.sh --apply --step wif`, then `--step db-user`, . The service is reached at
 `https://zer0.smalltech.in` (Cloud Run domain mapping; the `run.app` URL is turned off)
@@ -114,13 +114,11 @@ Deploy: GitHub → Actions → Deploy → Run workflow (or `gh workflow run depl
 checks out the `web/` submodule; `deploy/deploy.sh --apply` runs `git submodule update --init --recursive` itself
 and refuses to deploy without `web/code`.
 
-**account0 and inbox0 (P15):** Terraform (infra `platform_runtime_accounts.tf`) creates the empty containers
-`zer0-mcp-token-account0`, `zer0-mcp-token-inbox0`, `zer0-oidc-secret-account0`, `zer0-oidc-secret-inbox0`. Add a
-version to each (same values as `account0-mcp-token`, `inbox0-mcp-token-zer0`, `account0-zer0-client-secret`,
-`inbox0-zer0-client-secret`), then deploy; until then a deploy skips them. A dry run (`bash deploy/deploy.sh --step
-deploy`) prints the MCP servers, the OIDC client names and which secrets have a value. After the deploy, `GET /health`
-lists account0 and inbox0, and on `/admin/t/smalltech/agent-links` an owner adds account0 → inbox0 with
-`inbox0:invoices.read` and enables it.
+**Agents (registry):** every agent is listed once in `src/main/resources/agents.json` (spec/agent-standard.md):
+name, URL, MCP URL, sign-in redirect URIs, agent-to-agent tools and scopes. Zer0 reads it at start; the deploy mounts
+each listed agent's `zer0-mcp-token-<name>` and `zer0-oidc-secret-<name>` when they have a value. To add an agent:
+add its entry, add its name to `zer0_agents` in infra (`platform_runtime_accounts.tf`, creates the two secrets), put
+the values in, deploy. Operators see every agent, whether Zer0 calls it, and its `/health` on `/admin/agents`.
 
 ## Sign-in, tenants and roles
 

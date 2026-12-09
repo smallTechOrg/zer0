@@ -1,0 +1,67 @@
+{
+  "_comment": "Zer0's one list of agents (spec/agent-standard.md section 1). Each agent: name, public url, mcp (its MCP URL, or null when it has none yet), redirect_uris (sign-in through Zer0), code_only_tools (tools only other agents may call, never offered to the model), offers_scopes (scopes other agents may be linked to on the agent-links page). Zer0 calls an agent's MCP server only when ZER0_MCP_TOKEN_<NAME> is set.",
+  "agents": [
+    {
+      "name": "tools0",
+      "title": "tools0: company knowledge",
+      "url": "https://tools0.smalltech.in",
+      "mcp": "https://tools0.smalltech.in/mcp",
+      "redirect_uris": ["https://tools0.smalltech.in/auth/zer0/callback"]
+    },
+    {
+      "name": "sales0",
+      "title": "sales0: leads and outreach",
+      "url": "https://sales0.smalltech.in",
+      "mcp": "https://sales0.smalltech.in/mcp",
+      "redirect_uris": ["https://sales0.smalltech.in/auth/zer0/callback"]
+    },
+    {
+      "name": "cloud0",
+      "title": "cloud0: cloud costs",
+      "url": "https://cloud0.smalltech.in",
+      "mcp": "https://cloud0.smalltech.in/mcp",
+      "redirect_uris": ["https://cloud0.smalltech.in/auth/zer0/callback"]
+    },
+    {
+      "name": "router0",
+      "title": "router0: LLM gateway",
+      "url": "https://router0.smalltech.in",
+      "mcp": "https://api.router0.smalltech.in/mcp",
+      "health": "https://api.router0.smalltech.in/health",
+      "redirect_uris": ["https://router0.smalltech.in/auth/zer0/callback"]
+    },
+    {
+      "name": "chatbot0",
+      "title": "chatbot0: website and WhatsApp chatbot",
+      "url": "https://chatbot0.smalltech.in",
+      "mcp": "https://chatbot0.smalltech.in/mcp",
+      "redirect_uris": ["https://chatbot0.smalltech.in/auth/zer0/callback"]
+    },
+    {
+      "name": "account0",
+      "title": "account0: accounting and GST invoices",
+      "url": "https://account0.smalltech.in",
+      "mcp": "https://account0.smalltech.in/mcp",
+      "redirect_uris": ["https://account0.smalltech.in/auth/zer0/callback"]
+    },
+    {
+      "name": "inbox0",
+      "title": "inbox0: mailboxes and invoices",
+      "url": "https://inbox0.smalltech.in",
+      "mcp": "https://inbox0.smalltech.in/mcp",
+      "redirect_uris": ["https://inbox0.smalltech.in/auth/zer0/callback"],
+      "code_only_tools": ["get_invoice_document"],
+      "offers_scopes": ["inbox0:invoices.read"]
+    },
+    {
+      "name": "scraper0",
+      "title": "scraper0: web scraping",
+      "url": "https://scraper0.smalltech.in",
+      "mcp": null,
+      "redirect_uris": [
+        "https://scraper0.smalltech.in/auth/zer0/callback",
+        "https://scraper0-staging-web-a23rjysfbq-uc.a.run.app/auth/zer0/callback"
+      ]
+    }
+  ]
+}
