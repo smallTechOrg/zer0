@@ -23,7 +23,7 @@ class AgentsTest {
         assertThat(agents.find("sales0").orElseThrow().healthUrl()).isEqualTo("https://sales0.smalltech.in/health");
         assertThat(agents.codeOnlyTools()).contains("get_invoice_document");
         assertThat(agents.offeredScopes()).containsEntry("inbox0", List.of("inbox0:invoices.read"));
-        assertThat(agents.find("scraper0").orElseThrow().hasMcp()).isFalse();
+        assertThat(agents.find("scraper0").orElseThrow().mcp()).isEqualTo("https://scraper0.smalltech.in/mcp");
     }
 
     @Test
@@ -53,8 +53,8 @@ class AgentsTest {
         var props = new com.zer0.config.Zer0Properties(null, null, null, new com.zer0.config.Zer0Properties.Mcp(""),
                 null, null);
         AgentRegistry registry = new AgentRegistry(props, env, agents);
-        // scraper0 has a token but no MCP URL yet; inbox0's token is blank.
-        assertThat(registry.servers()).containsExactly("sales0");
+        // inbox0's token is blank; agents without a token are not called.
+        assertThat(registry.servers()).containsExactly("sales0", "scraper0");
     }
 
     @Test

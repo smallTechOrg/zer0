@@ -81,4 +81,4 @@ Kept up to date by the work that changes them (SMA-176, SMA-121, SMA-128).
 | chatbot0 | yes | yes, unused `password_hash` | `since`/`until` | `{message:"Hello World"}` | unprefixed `PUBLIC_BASE_URL` |
 | account0 | yes | no-login mode when issuer unset | not checked | not checked | yes |
 | inbox0 | yes | legacy Google login switch | not checked | not checked | `AGENT_` prefix |
-| scraper0 | sign-in only | yes, unused `password_hash` | no MCP (SMA-128) | not checked | not checked |
+| scraper0 | yes | yes | yes (SMA-128) | yes | yes |
