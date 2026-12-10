@@ -75,9 +75,15 @@ class SlackFlowTest {
         static final List<List<String>> toolNames = new CopyOnWriteArrayList<>();
         static volatile boolean useTools = true;
         static volatile boolean createIssue = false;
+        /** The correction check's inputs ({@code classify_reply}). */
         static final List<String> classifierInputs = new CopyOnWriteArrayList<>();
+        /** The addressing judgement's inputs ({@code classify_message}). */
+        static final List<String> judgeInputs = new CopyOnWriteArrayList<>();
         /** What the correction check answers: null means the call fails. */
         static volatile java.util.function.Function<String, LlmClient.LlmTurn> classifier = null;
+        /** What the addressing judgement answers: null means the call fails. */
+        static volatile java.util.function.Function<String, LlmClient.LlmTurn> judge = null;
+        static volatile boolean twoTools = false;
 
         @Bean
         @Primary
@@ -106,8 +112,14 @@ class SlackFlowTest {
                                     100, 10, "tool_use");
                         }
 
+                        int rounds = 0;
+
                         @Override
                         public LlmTurn sendToolResults(List<ToolResult> results, String note) {
+                            if (twoTools && ++rounds == 1) {
+                                return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c2",
+                                        "tools0__ask_docs", Map.of("question", "annual plans"))), 100, 10, "tool_use");
+                            }
                             return new LlmTurn(StopReason.END_TURN, createIssue
                                     ? "I'll file that in Engineering once you confirm." : "Monthly customers have *21 days* to ask for a refund.",
                                     List.of(), 200, 20, "end_turn");
@@ -117,6 +129,14 @@ class SlackFlowTest {
 
                 @Override
                 public LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool) {
+                    // Scripted by tool name: the addressing judgement and the correction check.
+                    if ("classify_message".equals(tool.name())) {
+                        judgeInputs.add(userText);
+                        if (judge == null) {
+                            throw new LlmException("unused", "unused", null);
+                        }
+                        return judge.apply(userText);
+                    }
                     classifierInputs.add(userText);
                     if (classifier == null) {
                         throw new LlmException("unused", "unused", null);
@@ -135,9 +155,9 @@ class SlackFlowTest {
 
     @BeforeEach
     void reset() {
-        jdbc.sql("TRUNCATE feedback, turn, conversation RESTART IDENTITY CASCADE").update();
+        jdbc.sql("TRUNCATE feedback, turn, conversation, channel_setting, quiet_thread RESTART IDENTITY CASCADE").update();
         com.zer0.support.IdentityData.reset(jdbc);
-        slack.calls.clear();
+        slack.reset();
         slack.privateChannels.clear();
         slack.members.clear();
         slack.emails.clear();
@@ -147,12 +167,21 @@ class SlackFlowTest {
         ScriptedModel.createIssue = false;
         ScriptedModel.classifier = null;
         ScriptedModel.classifierInputs.clear();
+        ScriptedModel.judge = null;
+        ScriptedModel.judgeInputs.clear();
+        ScriptedModel.twoTools = false;
+        slack.names.clear();
         tools0.results = FakeMcpServer::docsAnswer;
     }
 
     private static LlmClient.LlmTurn verdict(boolean correction, String text, long in, long out) {
         return new LlmClient.LlmTurn(LlmClient.StopReason.TOOL_USE, "", List.of(new LlmClient.ToolCall("k", "classify_reply",
                 Map.of("is_correction", correction, "correction", text))), in, out, "tool_use");
+    }
+
+    private static LlmClient.LlmTurn judged(String action, long in, long out) {
+        return new LlmClient.LlmTurn(LlmClient.StopReason.TOOL_USE, "", List.of(new LlmClient.ToolCall("j",
+                "classify_message", Map.of("action", action, "reason", "scripted"))), in, out, "tool_use");
     }
 
     private void click(String user, String actionId, long id) throws Exception {
@@ -261,6 +290,8 @@ class SlackFlowTest {
     void aCorrectionInTheThreadIsForwardedToTheAgentThatAnsweredAndAcknowledged() throws Exception {
         event("EvK1", mention("CPUB", "U1", "950.1", "refund window?"));
         ScriptedModel.classifier = in -> verdict(true, "The refund window for monthly customers is now 30 days.", 120, 12);
+        // Not a question: the addressing judgement decides it continues the conversation with Zer0.
+        ScriptedModel.judge = in -> judged("reply", 30, 3);
 
         event("EvK2", "{\"type\":\"message\",\"channel\":\"CPUB\",\"user\":\"U1\",\"ts\":\"950.2\",\"thread_ts\":\"950.1\","
                 + "\"text\":\"that's wrong, it's 30 days now\"}");
@@ -278,7 +309,8 @@ class SlackFlowTest {
         assertThat(ScriptedModel.classifierInputs.get(0)).contains("refund window?").contains("21 days");
         // the classifier's cost is in the log, so the budget sees it
         assertThat(jdbc.sql("SELECT sum(input_tokens) FROM turn WHERE outcome = 'CORRECTION'").query(Long.class).single())
-                .isEqualTo(120L);
+                .isEqualTo(150L); // the correction check (120) and the addressing judgement (30)
+        assertThat(ScriptedModel.judgeInputs).hasSize(1);
         assertThat(jdbc.sql("SELECT cost_usd FROM turn WHERE outcome = 'CORRECTION'").query(java.math.BigDecimal.class).single())
                 .isNotNull();
     }
@@ -460,5 +492,270 @@ class SlackFlowTest {
         assertThat(forwarded.get(0).arguments().get("interaction_id").getAsLong()).isEqualTo(41);
         assertThat(forwarded.get(0).arguments().get("rating").getAsString()).isEqualTo("down");
         assertThat(slack.calls("chat.postEphemeral")).hasSize(1);
+    }
+
+    // ---- channel manners (Phase 6) ----
+
+    private static String message(String channel, String user, String ts, String threadTs, String text) {
+        return "{\"type\":\"message\",\"channel\":\"" + channel + "\",\"user\":\"" + user + "\",\"ts\":\"" + ts
+                + "\"" + (threadTs == null ? "" : ",\"thread_ts\":\"" + threadTs + "\"") + ",\"text\":\"" + text + "\"}";
+    }
+
+    private static String mentionEvent(String channel, String user, String ts, String threadTs, String text) {
+        return "{\"type\":\"app_mention\",\"channel\":\"" + channel + "\",\"user\":\"" + user + "\",\"ts\":\""
+                + ts + "\"" + (threadTs == null ? "" : ",\"thread_ts\":\"" + threadTs + "\"") + ",\"text\":\"" + text
+                + "\"}";
+    }
+
+    /** Sai asks Zer0 in a new thread and gets the answer (S1's start). */
+    private void saiAsks(String threadTs) throws Exception {
+        slack.names.put("USAI", "Sai");
+        slack.names.put("UVAR", "Vartika");
+        event("EvA" + threadTs, mention("CPUB", "USAI", threadTs, "what's the refund window for monthly customers?"));
+        assertThat(slack.calls("chat.postMessage")).hasSize(1);
+    }
+
+    private List<java.util.Map<String, Object>> turns() {
+        return jdbc.sql("SELECT slack_user_id, question, outcome, input_tokens, cost_usd FROM turn ORDER BY id").query()
+                .listOfRows();
+    }
+
+    @Test
+    void thanksBetweenTeammatesInZer0sThreadIsSilentAfterTheJudgementAndLogged() throws Exception {
+        saiAsks("2000.1");
+        ScriptedModel.judge = in -> judged("silent", 700, 40);
+
+        event("EvT1", message("CPUB", "USAI", "2000.3", "2000.1", "Vartika, I've updated the client proposal with that."));
+        event("EvT2", message("CPUB", "UVAR", "2000.4", "2000.1", "Thanks Sai"));
+
+        assertThat(slack.calls("chat.postMessage")).hasSize(1); // only the first answer
+        assertThat(slack.calls("reactions.add")).isEmpty();
+        assertThat(ScriptedModel.firstMessages).hasSize(1);
+        assertThat(ScriptedModel.judgeInputs).hasSize(2);
+        // The judgement sees the thread with names, Zer0's own lines as "Zer0", and who wrote the new message.
+        assertThat(ScriptedModel.judgeInputs.get(1)).contains("Zer0: Monthly customers have").contains("Vartika")
+                .contains("Thanks Sai");
+        var rows = turns();
+        assertThat(rows).hasSize(3);
+        assertThat(rows.get(2).get("outcome")).isEqualTo("SILENT");
+        assertThat(rows.get(2).get("slack_user_id")).isEqualTo("UVAR");
+        assertThat(rows.get(2).get("question")).isEqualTo("Thanks Sai");
+        assertThat(rows.get(2).get("input_tokens")).isEqualTo(700L);
+        assertThat((java.math.BigDecimal) rows.get(2).get("cost_usd")).isPositive();
+    }
+
+    @Test
+    void anFyiToSomeoneElseIsSilentWithoutTheModelAndAnFyiToZer0GetsOnlyEyes() throws Exception {
+        saiAsks("2100.1");
+        ScriptedModel.judge = in -> judged("reply", 1, 1);
+
+        event("EvF1", message("CPUB", "USAI", "2100.3", "2100.1", "FYI <@UVAR>"));
+        event("EvF2", mentionEvent("CPUB", "USAI", "2100.4", "2100.1", "FYI <@" + FakeSlackServer.BOT + ">"));
+        // Slack's message copy of the same mention is not decided on twice.
+        event("EvF3", message("CPUB", "USAI", "2100.4", "2100.1", "FYI <@" + FakeSlackServer.BOT + ">"));
+
+        assertThat(ScriptedModel.judgeInputs).isEmpty();
+        assertThat(slack.calls("chat.postMessage")).hasSize(1);
+        assertThat(slack.calls("reactions.add")).singleElement().satisfies(c -> {
+            assertThat(c.body().get("name").getAsString()).isEqualTo("eyes");
+            assertThat(c.body().get("timestamp").getAsString()).isEqualTo("2100.4");
+        });
+        assertThat(turns()).extracting(r -> r.get("outcome")).containsExactly("REPLIED", "SILENT", "EYES");
+    }
+
+    @Test
+    void aQuestionFromTheAskerRightAfterZer0sReplyIsAnsweredWithoutTheJudgement() throws Exception {
+        saiAsks("2200.1");
+        ScriptedModel.judge = in -> judged("silent", 1, 1);
+
+        event("EvQ1", message("CPUB", "USAI", "2200.3", "2200.1", "and for annual plans?"));
+
+        assertThat(ScriptedModel.judgeInputs).isEmpty();
+        assertThat(ScriptedModel.firstMessages).hasSize(2);
+        assertThat(slack.calls("chat.postMessage")).hasSize(2);
+    }
+
+    @Test
+    void whenSlackCannotListTheThreadTheLastAskerAloneDecidesRule9() throws Exception {
+        saiAsks("2250.1");
+        slack.errors.put("conversations.replies", "ratelimited");
+
+        event("EvQ2", message("CPUB", "USAI", "2250.3", "2250.1", "and for annual plans?"));
+        assertThat(ScriptedModel.firstMessages).hasSize(2);
+
+        // Someone else's question is judged instead; the judgement fails, so Zer0 stays silent.
+        event("EvQ3", message("CPUB", "UVAR", "2250.5", "2250.1", "and for quarterly ones?"));
+        assertThat(ScriptedModel.firstMessages).hasSize(2);
+        assertThat(ScriptedModel.judgeInputs).hasSize(1);
+        assertThat(turns().get(turns().size() - 1).get("outcome")).isEqualTo("SILENT");
+    }
+
+    @Test
+    void aJudgedFollowUpIsAnsweredAndTheJudgementIsPaidOnTheTurn() throws Exception {
+        saiAsks("2300.1");
+        ScriptedModel.judge = in -> judged("reply", 700, 40);
+
+        event("EvJ1", message("CPUB", "USAI", "2300.3", "2300.1", "what about annual plans then"));
+
+        assertThat(ScriptedModel.judgeInputs).hasSize(1);
+        assertThat(ScriptedModel.firstMessages).hasSize(2);
+        // 100 + 200 for the answer, 700 for the judgement
+        assertThat(turns().get(1).get("input_tokens")).isEqualTo(1000L);
+        assertThat(turns().get(1).get("outcome")).isEqualTo("REPLIED");
+    }
+
+    @Test
+    void quietHereQuietsTheThreadUntilSomeoneAsksDirectly() throws Exception {
+        saiAsks("2400.1");
+        ScriptedModel.judge = in -> judged("reply", 1, 1);
+
+        event("EvU1", message("CPUB", "USAI", "2400.3", "2400.1", "Zer0, quiet here"));
+        var posted = slack.calls("chat.postMessage");
+        assertThat(posted).hasSize(2);
+        assertThat(posted.get(1).body().get("text").getAsString())
+                .isEqualTo("OK, I'll stay quiet in this thread unless someone asks me directly.");
+        assertThat(posted.get(1).body().get("thread_ts").getAsString()).isEqualTo("2400.1");
+        assertThat(jdbc.sql("SELECT set_by FROM quiet_thread WHERE channel_id = 'CPUB' AND thread_ts = '2400.1'")
+                .query(String.class).single()).isEqualTo("USAI");
+
+        event("EvU2", message("CPUB", "USAI", "2400.5", "2400.1", "what about annual plans then"));
+        assertThat(ScriptedModel.judgeInputs).isEmpty(); // silent without a model call
+        assertThat(slack.calls("chat.postMessage")).hasSize(2);
+
+        event("EvU3", mentionEvent("CPUB", "USAI", "2400.6", "2400.1", "<@" + FakeSlackServer.BOT
+                + "> what about annual plans?"));
+        assertThat(ScriptedModel.firstMessages).hasSize(2);
+        assertThat(slack.calls("chat.postMessage")).hasSize(3);
+        assertThat(turns()).extracting(r -> r.get("outcome")).containsExactly("REPLIED", "QUIET", "SILENT", "REPLIED");
+
+        // "speak up here" lifts it again.
+        event("EvU4", message("CPUB", "USAI", "2400.8", "2400.1", "Zer0, speak up here"));
+        assertThat(slack.calls("chat.postMessage").get(3).body().get("text").getAsString())
+                .isEqualTo("OK, I'll chip in here again when it helps.");
+        assertThat(jdbc.sql("SELECT count(*) FROM quiet_thread").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void quietAtTopLevelQuietsTheChannel() throws Exception {
+        event("EvU5", mention("CQ", "USAI", "2450.1", "stop chiming in"));
+
+        assertThat(jdbc.sql("SELECT mode FROM channel_setting WHERE channel_id = 'CQ'").query(String.class).single())
+                .isEqualTo("quiet");
+        assertThat(slack.calls("chat.postMessage")).singleElement().satisfies(c -> assertThat(c.body().get("text")
+                .getAsString()).isEqualTo("OK, I'll stay quiet in this channel unless someone asks me directly."));
+        assertThat(ScriptedModel.firstMessages).isEmpty();
+    }
+
+    @Test
+    void anOffChannelGetsNoPostAndAMentionOnlyAPrivateNote() throws Exception {
+        jdbc.sql("INSERT INTO channel_setting (channel_id, team_id, mode, mode_set_by) VALUES ('COFF', 'T1', 'off', 'zer0:1')")
+                .update();
+
+        event("EvO1", mention("COFF", "USAI", "2500.1", "refund window?"));
+        event("EvO2", message("COFF", "USAI", "2500.2", null, "Zer0, quiet here"));
+
+        assertThat(slack.calls("chat.postMessage")).isEmpty();
+        assertThat(slack.calls("reactions.add")).isEmpty();
+        assertThat(ScriptedModel.firstMessages).isEmpty();
+        assertThat(slack.calls("chat.postEphemeral")).hasSize(2).allSatisfy(c -> {
+            assertThat(c.body().get("text").getAsString()).isEqualTo("An admin has switched me off in this channel.");
+            assertThat(c.body().get("user").getAsString()).isEqualTo("USAI");
+        });
+        assertThat(jdbc.sql("SELECT mode FROM channel_setting WHERE channel_id = 'COFF'").query(String.class).single())
+                .isEqualTo("off"); // Slack cannot change an admin's switch
+        assertThat(turns()).extracting(r -> r.get("outcome")).containsExactly("OFF", "OFF");
+    }
+
+    @Test
+    void zer0IntroducesItselfOncePerChannelAndNeverInAnOffChannel() throws Exception {
+        String joined = "{\"type\":\"member_joined_channel\",\"user\":\"" + FakeSlackServer.BOT
+                + "\",\"channel\":\"CNEW\",\"channel_type\":\"C\",\"team\":\"T1\"}";
+        event("EvI1", joined);
+        event("EvI2", joined);
+        event("EvI3", "{\"type\":\"member_joined_channel\",\"user\":\"UVAR\",\"channel\":\"CNEW\",\"team\":\"T1\"}");
+
+        assertThat(slack.calls("chat.postMessage")).singleElement().satisfies(c -> {
+            assertThat(c.body().get("channel").getAsString()).isEqualTo("CNEW");
+            assertThat(c.body().has("thread_ts")).isFalse();
+            assertThat(c.body().get("text").getAsString()).startsWith("Hi, I'm Zer0.").contains("Zer0, quiet here");
+        });
+        assertThat(jdbc.sql("SELECT team_id FROM channel_setting WHERE channel_id = 'CNEW' AND introduced_at IS NOT NULL")
+                .query(String.class).single()).isEqualTo("T1");
+
+        jdbc.sql("INSERT INTO channel_setting (channel_id, team_id, mode) VALUES ('COFF2', 'T1', 'off')").update();
+        event("EvI4", joined.replace("CNEW", "COFF2"));
+        assertThat(slack.calls("chat.postMessage")).hasSize(1);
+    }
+
+    @Test
+    void aBareMentionGetsTheHintAtTopLevelAndEyesInAThread() throws Exception {
+        event("EvH1", mention("CPUB", "USAI", "2600.1", ""));
+        event("EvH2", mentionEvent("CPUB", "USAI", "2600.2", "2600.1", "<@" + FakeSlackServer.BOT + ">"));
+
+        assertThat(slack.calls("chat.postMessage")).singleElement().satisfies(c -> assertThat(c.body().get("text")
+                .getAsString()).startsWith("Hi! Ask me anything"));
+        assertThat(slack.calls("reactions.add")).hasSize(1);
+        assertThat(ScriptedModel.firstMessages).isEmpty();
+    }
+
+    @Test
+    void topLevelChatterAndBroadcastsOutsideZer0sThreadsAreNotLogged() throws Exception {
+        event("EvN1", message("CPUB", "USAI", "2700.1", null, "lunch at 1?"));
+        event("EvN2", "{\"type\":\"message\",\"subtype\":\"channel_join\",\"channel\":\"CPUB\",\"user\":\"UVAR\","
+                + "\"ts\":\"2700.2\",\"text\":\"joined\"}");
+        event("EvN3", "{\"type\":\"message\",\"subtype\":\"thread_broadcast\",\"channel\":\"CPUB\",\"user\":\"UVAR\","
+                + "\"ts\":\"2700.4\",\"thread_ts\":\"2700.3\",\"text\":\"sure\"}");
+
+        assertThat(slack.calls("chat.postMessage")).isEmpty();
+        assertThat(turns()).isEmpty();
+        assertThat(ScriptedModel.judgeInputs).isEmpty();
+    }
+
+    @Test
+    void aThreadBroadcastInZer0sThreadCountsAsANormalThreadMessage() throws Exception {
+        saiAsks("2750.1");
+        event("EvB1", "{\"type\":\"message\",\"subtype\":\"thread_broadcast\",\"channel\":\"CPUB\",\"user\":\"USAI\","
+                + "\"ts\":\"2750.3\",\"thread_ts\":\"2750.1\",\"text\":\"and for annual plans?\"}");
+        assertThat(ScriptedModel.firstMessages).hasSize(2);
+    }
+
+    @Test
+    void aDmAlwaysGetsAReplyAndAQuietCommandThereOnlyTheDmNote() throws Exception {
+        ScriptedModel.useTools = false;
+        String dm = "{\"type\":\"message\",\"channel_type\":\"im\",\"channel\":\"D9\",\"user\":\"USAI\",\"ts\":\"%s\","
+                + "\"text\":\"%s\"}";
+        event("EvD1", dm.formatted("2800.1", "thanks"));
+        event("EvD2", dm.formatted("2800.2", "be quiet"));
+
+        assertThat(ScriptedModel.firstMessages).containsExactly("thanks");
+        assertThat(ScriptedModel.judgeInputs).isEmpty();
+        var posted = slack.calls("chat.postMessage");
+        assertThat(posted).hasSize(2);
+        assertThat(posted.get(1).body().get("text").getAsString()).isEqualTo("I only reply in DMs when you write to me.");
+        assertThat(jdbc.sql("SELECT count(*) FROM channel_setting").query(Long.class).single()).isZero();
+    }
+
+    @Test
+    void theProgressLineShowsEachToolStepAtMostOnceASecondBeforeTheAnswer() throws Exception {
+        ScriptedModel.twoTools = true;
+        tools0.results = call -> {
+            try {
+                Thread.sleep(1300);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return FakeMcpServer.docsAnswer(call);
+        };
+
+        event("EvP1", mention("CPUB", "USAI", "2900.1", "refund window for monthly and annual plans?"));
+
+        var updates = slack.calls("chat.update");
+        var statuses = updates.subList(0, updates.size() - 1).stream().map(c -> c.body().get("text").getAsString())
+                .toList();
+        // The first status came within a second of "Thinking…": it was held back and shown when the second was up.
+        assertThat(statuses).hasSize(2);
+        assertThat(statuses.get(0)).contains("tools0").doesNotContain("step");
+        assertThat(statuses.get(1)).contains("tools0").contains("step 2");
+        assertThat(updates.get(updates.size() - 1).body().get("blocks").toString()).contains("21 days");
     }
 }

@@ -3,6 +3,7 @@ package com.zer0.slack;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.zer0.agent.AddressClassifier;
 import com.zer0.agent.CorrectionDetector;
 import com.zer0.agent.Zer0Agent;
 import com.zer0.config.Zer0Properties;
@@ -30,8 +31,19 @@ public class SlackHandler {
     static final String NO_MODEL = "Zer0 has no AI model configured yet, so it cannot answer.";
     static final String OVER_BUDGET = "Zer0 has reached this month's spending limit, so it cannot answer until next month.";
     static final String APOLOGY = "Sorry, I couldn't finish that answer. Please try again in a moment.";
-    static final long STATUS_INTERVAL_MS = 1500;
+    static final String INTRO = "Hi, I'm Zer0. Ask me by @mentioning me or starting with “Zer0,”. Say “Zer0, quiet "
+            + "here” to keep me out of a thread.";
+    static final String QUIET_THREAD = "OK, I'll stay quiet in this thread unless someone asks me directly.";
+    static final String QUIET_CHANNEL = "OK, I'll stay quiet in this channel unless someone asks me directly.";
+    static final String UNQUIET_ACK = "OK, I'll chip in here again when it helps.";
+    static final String OFF_NOTE = "An admin has switched me off in this channel.";
+    static final String DM_QUIET = "I only reply in DMs when you write to me.";
+    /** At most one status update a second (spec/slack-teammate.md › "Live progress line"). */
+    static final long STATUS_INTERVAL_MS = 1000;
+    /** Thread messages the judgement sees. */
+    static final int THREAD_LINES = 8;
     private static final Pattern MENTION = Pattern.compile("<@[A-Z0-9]+(\\|[^>]*)?>");
+    private static final Pattern MENTION_ID = Pattern.compile("<@([A-Z0-9]+)(?:\\|[^>]*)?>");
 
     /** One question to answer. {@code replyThreadTs} is where the reply goes (null: top level of a DM). */
     record Question(String channel, String user, String text, String threadKey, String replyThreadTs, boolean dm,
@@ -46,10 +58,14 @@ public class SlackHandler {
     private final PendingCallLog pending;
     private final CorrectionDetector corrections;
     private final AskerAccess access;
+    private final ChannelSettings settings;
+    private final AddressClassifier classifier;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
             AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections,
-            AskerAccess access) {
+            AskerAccess access, ChannelSettings settings, AddressClassifier classifier) {
+        this.settings = settings;
+        this.classifier = classifier;
         this.access = access;
         this.pending = pending;
         this.corrections = corrections;
@@ -66,17 +82,45 @@ public class SlackHandler {
     /** Handles one {@code event_callback} envelope. Returns when the reply is posted (or nothing was to be done). */
     public void event(JsonObject envelope) {
         JsonObject event = envelope.get("event") instanceof JsonObject e ? e : null;
+        if (event == null) {
+            return;
+        }
         String team = text(envelope, "team_id") != null ? text(envelope, "team_id") : text(event, "team");
-        Question q = event == null ? null : question(event, team);
-        if (q != null) {
-            answer(q);
+        String type = text(event, "type");
+        if ("member_joined_channel".equals(type)) {
+            joined(event, team);
+            return;
+        }
+        Incoming in = incoming(event, team);
+        if (in != null) {
+            handle(in);
         }
     }
 
-    /** The question in an event, or null when Zer0 should stay quiet. */
-    Question question(JsonObject event, String teamId) {
+    /**
+     * A message Zer0 may have to decide on. {@code thread} is the thread it is in (null at top level); {@code bot} is
+     * Zer0's bot user id (null when Slack could not say).
+     */
+    record Incoming(String type, String channel, String user, String ts, String thread, String raw, boolean dm,
+            String teamId, String bot) {
+        /** Where a reply goes and the conversation key: the thread, or the message itself at top level. */
+        String threadKey() {
+            return thread != null ? thread : ts;
+        }
+
+        boolean mentioned() {
+            return bot != null && raw.contains("<@" + bot);
+        }
+    }
+
+    /** The message in an event, or null when it is never for Zer0 (rule 1: bots, Zer0 itself, system messages). */
+    Incoming incoming(JsonObject event, String teamId) {
         String type = text(event, "type");
-        if (text(event, "bot_id") != null || text(event, "subtype") != null) {
+        if (!"app_mention".equals(type) && !"message".equals(type)) {
+            return null;
+        }
+        String subtype = text(event, "subtype");
+        if (text(event, "bot_id") != null || (subtype != null && !"thread_broadcast".equals(subtype))) {
             return null;
         }
         String user = text(event, "user");
@@ -95,28 +139,247 @@ public class SlackHandler {
             return null;
         }
         String threadTs = text(event, "thread_ts");
+        String thread = threadTs != null && !threadTs.equals(ts) ? threadTs : null;
         String raw = text(event, "text") == null ? "" : text(event, "text");
-        String clean = MENTION.matcher(raw).replaceAll(" ").replaceAll("\\s+", " ").strip();
-        if ("app_mention".equals(type)) {
-            String thread = threadTs != null ? threadTs : ts;
-            return new Question(channel, user, clean, thread, thread, false, teamId);
-        }
-        if (!"message".equals(type)) {
+        boolean dm = "message".equals(type) && "im".equals(text(event, "channel_type"));
+        // Slack sends a channel message that mentions Zer0 twice: the app_mention copy is the one decided on.
+        if ("message".equals(type) && !dm && bot != null && raw.contains("<@" + bot)) {
             return null;
         }
-        if ("im".equals(text(event, "channel_type"))) {
-            // A DM: the whole DM is one conversation unless the message is in a thread.
-            return new Question(channel, user, clean, threadTs != null ? threadTs : "", threadTs, true, teamId);
-        }
-        // A channel message without a mention (mentions come as app_mention): only a follow-up in a thread Zer0
-        // already replied in.
-        if (threadTs != null && (bot == null || !raw.contains("<@" + bot)) && conversations.exists(channel, threadTs)) {
-            return new Question(channel, user, clean, threadTs, threadTs, false, teamId);
-        }
-        return null;
+        return new Incoming(type, channel, user, ts, thread, raw, dm, teamId, bot);
     }
 
-    void answer(Question q) {
+    /** Is it for Zer0? (spec/architecture.md, request flow step 3) Then acts on the decision. */
+    void handle(Incoming in) {
+        if (in.dm()) {
+            dm(in);
+            return;
+        }
+        boolean mentioned = in.mentioned();
+        // Zer0's thread: only threads with a conversation row (or a mention) are worth a look at Slack's copy.
+        List<SlackApi.Message> replies = null;
+        boolean repliesFailed = false;
+        boolean known = in.thread() != null && conversations.exists(in.channel(), in.thread());
+        if (in.thread() != null && (known || mentioned)) {
+            try {
+                replies = earlier(in, slack.threadReplies(in.channel(), in.thread(), THREAD_LINES + 1));
+            } catch (RuntimeException e) {
+                repliesFailed = true;
+                log.info("Thread not read, deciding without it: channel={} error={}", in.channel(), e.getMessage());
+            }
+        }
+        java.util.Optional<String> lastAsker = known ? conversations.lastReplyAsker(in.channel(), in.thread())
+                : java.util.Optional.empty();
+        boolean zer0Thread = in.thread() != null && (lastAsker.isPresent()
+                || (replies != null && replies.stream().anyMatch(m -> in.bot() != null && in.bot().equals(m.user()))));
+        boolean follows;
+        if (replies != null && !repliesFailed) {
+            SlackApi.Message previous = replies.isEmpty() ? null : replies.get(replies.size() - 1);
+            follows = previous != null && in.bot() != null && in.bot().equals(previous.user())
+                    && lastAsker.map(in.user()::equals).orElse(false);
+        } else {
+            follows = lastAsker.map(in.user()::equals).orElse(false);
+        }
+        String mode = settings.mode(in.channel());
+        boolean threadQuiet = in.thread() != null && settings.threadQuiet(in.channel(), in.thread());
+        Addressing.Decision decision = Addressing.decide(new Addressing.Input(in.type(), false,
+                in.bot() == null ? "" : in.bot(), in.raw(), in.thread() != null, zer0Thread, follows, mode,
+                threadQuiet));
+        // In Zer0's reach: it mentions Zer0 (by @mention or by name) or is in a thread Zer0 has posted in.
+        boolean inReach = mentioned || decision.mentioned() || zer0Thread;
+        if (inReach) {
+            touch(in.channel(), in.teamId());
+        }
+        Addressing.Action action = decision.action();
+        long[] judged = {0, 0};
+        String reason = null;
+        if (action == Addressing.Action.JUDGE) {
+            AddressClassifier.Verdict verdict = judge(in, replies == null ? List.of() : replies, decision.mentioned());
+            judged[0] = verdict.inputTokens();
+            judged[1] = verdict.outputTokens();
+            reason = verdict.reason();
+            action = "reply".equals(verdict.action()) ? Addressing.Action.REPLY
+                    : decision.mentioned() ? Addressing.Action.EYES : Addressing.Action.SILENT;
+        }
+        log.info("Addressing: channel={} thread={} user={} rule={} action={} mentioned={} zer0Thread={} judged={} "
+                        + "reason={}", in.channel(), in.threadKey(), in.user(), decision.rule(), action,
+                decision.mentioned(), zer0Thread, decision.action() == Addressing.Action.JUDGE, reason);
+        String clean = clean(in.raw());
+        switch (action) {
+            case REPLY -> answer(new Question(in.channel(), in.user(), clean, in.threadKey(), in.threadKey(), false,
+                    in.teamId()), judged);
+            case HINT -> post(in.channel(), in.threadKey(), HINT);
+            case EYES -> {
+                try {
+                    slack.addReaction(in.channel(), in.ts(), "eyes");
+                } catch (RuntimeException e) {
+                    log.warn("👀 not added: channel={} error={}", in.channel(), e.getMessage());
+                }
+                decided(in, clean, "EYES", judged);
+            }
+            case QUIET, UNQUIET -> {
+                boolean quiet = action == Addressing.Action.QUIET;
+                String ack;
+                if (decision.channelScope() || in.thread() == null) {
+                    settings.setMode(in.channel(), quiet ? ChannelSettings.QUIET : ChannelSettings.ON, in.user());
+                    ack = quiet ? QUIET_CHANNEL : UNQUIET_ACK;
+                } else {
+                    settings.setThreadQuiet(in.channel(), in.thread(), quiet, in.user());
+                    if (!quiet && ChannelSettings.QUIET.equals(mode)) {
+                        // "speak up here" in a thread of a quiet channel: the person means this channel.
+                        settings.setMode(in.channel(), ChannelSettings.ON, in.user());
+                    }
+                    ack = quiet ? QUIET_THREAD : UNQUIET_ACK;
+                }
+                post(in.channel(), in.threadKey(), ack);
+                decided(in, clean, "QUIET", judged);
+            }
+            case OFF -> {
+                if (decision.mentioned()) {
+                    ephemeral(in.channel(), in.thread(), in.user(), OFF_NOTE);
+                }
+                if (inReach) {
+                    decided(in, clean, "OFF", judged);
+                }
+            }
+            default -> {
+                // SILENT: logged when the message was in Zer0's reach, so the owner can audit manners.
+                if (inReach || judged[0] + judged[1] > 0) {
+                    decided(in, clean, "SILENT", judged);
+                }
+            }
+        }
+    }
+
+    /** A DM is never judged: every message gets a reply; quiet commands only get the DM note. */
+    private void dm(Incoming in) {
+        Addressing.Decision decision = Addressing.decide(new Addressing.Input(in.type(), true,
+                in.bot() == null ? "" : in.bot(), in.raw(), in.thread() != null, false, false, ChannelSettings.ON,
+                false));
+        String clean = clean(in.raw());
+        if (decision.action() == Addressing.Action.QUIET || decision.action() == Addressing.Action.UNQUIET) {
+            post(in.channel(), in.thread(), DM_QUIET);
+            return;
+        }
+        // A DM: the whole DM is one conversation unless the message is in a thread.
+        answer(new Question(in.channel(), in.user(), clean, in.thread() != null ? in.thread() : "", in.thread(), true,
+                in.teamId()), new long[] {0, 0});
+    }
+
+    /** Zer0 was added to a channel: one intro line, once per channel ever, never in an Off channel. */
+    private void joined(JsonObject event, String team) {
+        String channel = text(event, "channel");
+        String user = text(event, "user");
+        String bot;
+        try {
+            bot = slack.botUserId();
+        } catch (RuntimeException e) {
+            log.warn("member_joined_channel not handled: bot user unknown ({})", e.getMessage());
+            return;
+        }
+        if (channel == null || user == null || !user.equals(bot)) {
+            return;
+        }
+        touch(channel, team);
+        if (ChannelSettings.OFF.equals(settings.mode(channel))) {
+            log.info("Joined channel={} (Off: no intro)", channel);
+            return;
+        }
+        if (settings.markIntroduced(channel, team)) {
+            post(channel, null, INTRO);
+            log.info("Joined channel={}: intro posted", channel);
+        }
+    }
+
+    /**
+     * The thread's messages before this one, oldest first, at most {@link #THREAD_LINES}. Slack lists the message
+     * itself too once it is stored: everything from it on is left out.
+     */
+    private static List<SlackApi.Message> earlier(Incoming in, List<SlackApi.Message> all) {
+        List<SlackApi.Message> out = new ArrayList<>();
+        for (SlackApi.Message m : all) {
+            if (in.ts().equals(m.ts())) {
+                break;
+            }
+            out.add(m);
+        }
+        return out.size() > THREAD_LINES ? List.copyOf(out.subList(out.size() - THREAD_LINES, out.size())) : out;
+    }
+
+    /** One cheap model check (spec/agent.md). Over the budget or without a model it is not made: the default holds. */
+    private AddressClassifier.Verdict judge(Incoming in, List<SlackApi.Message> thread, boolean mentioned) {
+        boolean noBudget = !props.model().configured() || props.capped()
+                && conversations.spentThisMonth().compareTo(props.monthlyBudgetUsd()) >= 0;
+        if (noBudget) {
+            return new AddressClassifier.Verdict(mentioned ? "eyes" : "silent", "not judged: no model or budget", 0, 0);
+        }
+        java.util.Map<String, String> names = new java.util.HashMap<>();
+        List<String> lines = new ArrayList<>();
+        for (SlackApi.Message m : thread) {
+            String who = in.bot() != null && in.bot().equals(m.user()) ? "Zer0"
+                    : m.user() == null ? "App" : name(m.user(), in.bot(), names);
+            lines.add(who + ": " + readable(m.text(), in.bot(), names));
+        }
+        return classifier.judge(lines, name(in.user(), in.bot(), names), readable(in.raw(), in.bot(), names),
+                mentioned);
+    }
+
+    /** Mentions as "@Name" (Zer0 as "@Zer0"), so the judgement sees who is talking to whom. */
+    private String readable(String text, String bot, java.util.Map<String, String> names) {
+        if (text == null) {
+            return "";
+        }
+        java.util.regex.Matcher m = MENTION_ID.matcher(text);
+        StringBuilder out = new StringBuilder();
+        while (m.find()) {
+            String id = m.group(1);
+            m.appendReplacement(out, java.util.regex.Matcher.quoteReplacement("@" + name(id, bot, names)));
+        }
+        m.appendTail(out);
+        return out.toString().strip();
+    }
+
+    private String name(String id, String bot, java.util.Map<String, String> names) {
+        if (id.equals(bot)) {
+            return "Zer0";
+        }
+        return names.computeIfAbsent(id, k -> {
+            try {
+                String n = slack.user(k).name();
+                return n == null || n.isBlank() ? k : n;
+            } catch (RuntimeException e) {
+                return k;
+            }
+        });
+    }
+
+    /** The message without mentions, as the model is asked it. */
+    private static String clean(String raw) {
+        return MENTION.matcher(raw).replaceAll(" ").replaceAll("\\s+", " ").strip();
+    }
+
+    /** Logs a decision that ended without an answer, with the judgement's tokens and cost. */
+    private void decided(Incoming in, String text, String outcome, long[] judged) {
+        try {
+            long conversation = conversations.conversation(in.channel(), in.threadKey(), false, null);
+            conversations.insertDecision(conversation, in.user(), text, outcome, judged[0], judged[1],
+                    props.model().cost(judged[0], judged[1]));
+        } catch (RuntimeException e) {
+            log.warn("Decision not logged: channel={} outcome={} error={}", in.channel(), outcome, e.getMessage());
+        }
+    }
+
+    /** Records that Zer0 heard from the channel (for the admin channels page). Failures are ignored. */
+    private void touch(String channel, String team) {
+        try {
+            settings.touch(channel, team, slack.channelName(channel));
+        } catch (RuntimeException e) {
+            log.debug("Channel not recorded: {}", e.getMessage());
+        }
+    }
+
+    /** Answers a question; {@code judged} holds the addressing judgement's tokens (input, output), added to the turn. */
+    void answer(Question q, long[] judged) {
         long started = System.nanoTime();
         if (q.text().isEmpty()) {
             post(q, HINT);
@@ -144,9 +407,11 @@ public class SlackHandler {
         }
         // A follow-up in a thread where an agent answered may be a correction of that answer.
         long[] classifier = {0, 0};
-        if (!q.threadKey().isEmpty() && handledAsCorrection(q, asker, classifier)) {
+        if (!q.threadKey().isEmpty() && handledAsCorrection(q, asker, classifier, judged)) {
             return;
         }
+        classifier[0] += judged[0];
+        classifier[1] += judged[1];
         String statusTs;
         try {
             statusTs = slack.postMessage(q.channel(), q.replyThreadTs(), THINKING, null);
@@ -154,6 +419,7 @@ public class SlackHandler {
             log.warn("Could not post in Slack, not answering: channel={} error={}", q.channel(), e.getMessage());
             return;
         }
+        StatusLine status = new StatusLine(q.channel(), statusTs);
         audience = audiences.build(q.channel(), q.user(), q.dm());
         long conversation = conversations.conversation(q.channel(), q.threadKey(), q.dm(), audience.channelPrivate());
         JsonObject where = new JsonObject();
@@ -166,8 +432,12 @@ public class SlackHandler {
         java.util.Set<String> allowed = access.agents(asker);
         AgentRegistry.CallContext context = new AgentRegistry.CallContext(audience.toJson(), where, q.user(), allowed,
                 access.identities(asker));
-        Zer0Agent.Reply reply = agent.answer(q.text(), conversations.history(conversation, 10), context,
-                throttled(q.channel(), statusTs));
+        Zer0Agent.Reply reply;
+        try {
+            reply = agent.answer(q.text(), conversations.history(conversation, 10), context, status);
+        } finally {
+            status.close(); // nothing held back may overwrite the answer
+        }
         long turn = conversations.insert(conversation, q.user(), q.text(), reply);
         if (classifier[0] + classifier[1] > 0) {
             conversations.addCost(turn, classifier[0], classifier[1], props.model().cost(classifier[0], classifier[1]));
@@ -200,7 +470,7 @@ public class SlackHandler {
      * True when the message corrected an earlier answer and was forwarded to the agent that gave it. The classifier's
      * tokens are put in {@code spent} (input, output) for the caller to add to the turn when it is not a correction.
      */
-    private boolean handledAsCorrection(Question q, AskerAccess.Asker asker, long[] spent) {
+    private boolean handledAsCorrection(Question q, AskerAccess.Asker asker, long[] spent, long[] judged) {
         var last = conversations.latestAgentTurn(q.channel(), q.threadKey());
         if (last.isEmpty()) {
             return false;
@@ -239,8 +509,10 @@ public class SlackHandler {
             log.warn("Correction could not be forwarded to {}: {}", interaction.server(), e.getMessage());
             ack = "Sorry, I couldn't send that correction just now. Please try again in a moment.";
         }
-        conversations.insertCorrection(turn.conversationId(), q.user(), q.text(), ack, spent[0], spent[1],
-                props.model().cost(spent[0], spent[1]));
+        long in = spent[0] + judged[0];
+        long out = spent[1] + judged[1];
+        conversations.insertCorrection(turn.conversationId(), q.user(), q.text(), ack, in, out,
+                props.model().cost(in, out));
         post(q, ack);
         return true;
     }
@@ -268,28 +540,83 @@ public class SlackHandler {
     }
 
     private void post(Question q, String text) {
+        post(q.channel(), q.replyThreadTs(), text);
+    }
+
+    private void post(String channel, String threadTs, String text) {
         try {
-            slack.postMessage(q.channel(), q.replyThreadTs(), text, null);
+            slack.postMessage(channel, threadTs, text, null);
         } catch (RuntimeException e) {
-            log.warn("Could not post in Slack: channel={} error={}", q.channel(), e.getMessage());
+            log.warn("Could not post in Slack: channel={} error={}", channel, e.getMessage());
         }
     }
 
-    /** Status updates for the waiting person, at most one every 1.5 s. Failures are ignored. */
-    private Zer0Agent.Progress throttled(String channel, String ts) {
-        long[] last = {0};
-        return text -> {
-            long now = System.nanoTime();
-            if (now - last[0] < STATUS_INTERVAL_MS * 1_000_000) {
+    /**
+     * The live progress line: at most one update a second (counted from the "Thinking…" post). A status held back by
+     * that limit is shown when the second is up, unless a newer one replaced it or the answer came first. Failures are
+     * ignored.
+     */
+    final class StatusLine implements Zer0Agent.Progress {
+        private final String channel;
+        private final String ts;
+        private long last = System.nanoTime();
+        private String held;
+        private boolean flushScheduled;
+        private boolean closed;
+
+        StatusLine(String channel, String ts) {
+            this.channel = channel;
+            this.ts = ts;
+        }
+
+        @Override
+        public synchronized void onStatus(String text) {
+            if (closed || text == null) {
                 return;
             }
-            last[0] = now;
+            long wait = STATUS_INTERVAL_MS * 1_000_000 - (System.nanoTime() - last);
+            if (wait <= 0 && !flushScheduled) {
+                show(text);
+                return;
+            }
+            held = text;
+            if (!flushScheduled) {
+                flushScheduled = true;
+                long delayMs = Math.max(1, wait / 1_000_000 + 1);
+                Thread.ofVirtual().start(() -> {
+                    try {
+                        Thread.sleep(delayMs);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                    flush();
+                });
+            }
+        }
+
+        private synchronized void flush() {
+            flushScheduled = false;
+            if (!closed && held != null) {
+                String text = held;
+                held = null;
+                show(text);
+            }
+        }
+
+        /** Called before the answer replaces the line; waits for an update in flight. */
+        synchronized void close() {
+            closed = true;
+            held = null;
+        }
+
+        private void show(String text) {
+            last = System.nanoTime();
             try {
                 slack.updateMessage(channel, ts, ReplyRenderer.escape(text), null);
             } catch (RuntimeException e) {
                 log.debug("Status update failed: {}", e.getMessage());
             }
-        };
+        }
     }
 
     // ---- button clicks ----

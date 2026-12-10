@@ -57,7 +57,7 @@ public class Zer0Agent {
             List<ToolUse> tools, long inputTokens, long outputTokens, BigDecimal costUsd, BigDecimal agentCostUsd,
             int steps, String error, List<Proposal> proposals, String staleWarning) {}
 
-    /** Status lines for the person waiting, e.g. "Asking tools0…". */
+    /** Status lines for the person waiting, one per tool call, e.g. "Asking tools0…", "Searching inbox0… (step 3)". */
     public interface Progress {
         void onStatus(String text);
 
@@ -94,6 +94,31 @@ public class Zer0Agent {
         }
     }
 
+    /**
+     * The progress line for the n-th tool call of an answer (spec/agent.md › "Short answers and the progress line"):
+     * a verb from the tool name, the agent, and "(step n)" from the second call on. No model involved.
+     */
+    static String status(String server, String tool, boolean readOnly, int n) {
+        String t = tool == null ? "" : tool;
+        String line;
+        if (!readOnly) {
+            line = "Preparing a change in " + server + "…";
+        } else if (t.startsWith("ask_")) {
+            line = "Asking " + server + "…";
+        } else if (t.endsWith("_summary")) {
+            line = "Checking " + server + "…";
+        } else if (t.startsWith("search_") || t.startsWith("find_") || t.startsWith("list_")) {
+            line = "Searching " + server + "…";
+        } else if (t.equals("read_document") || t.startsWith("open_")) {
+            line = "Reading a document in " + server + "…";
+        } else if (t.startsWith("read_") || t.startsWith("get_")) {
+            line = "Reading " + server + "…";
+        } else {
+            line = "Using " + server + "…";
+        }
+        return n >= 2 ? line + " (step " + n + ")" : line;
+    }
+
     static String firstMessage(String question, List<Exchange> history) {
         StringBuilder text = new StringBuilder();
         List<Exchange> recent = history == null ? List.of()
@@ -122,6 +147,7 @@ public class Zer0Agent {
         private int steps;
         private final List<Proposal> proposals = new ArrayList<>();
         private String staleWarning;
+        private int toolCalls;
 
         Run(CallContext context, Progress progress) {
             this.context = context;
@@ -185,10 +211,10 @@ public class Zer0Agent {
                 tools.add(new ToolUse(call.name(), true, 0));
                 return new ToolResult(call.id(), "Unknown tool " + call.name() + ".", true);
             }
+            report(status(tool.get().server(), tool.get().tool(), tool.get().readOnly(), ++toolCalls));
             if (!tool.get().readOnly()) {
                 return propose(call, tool.get());
             }
-            progress.onStatus(status(tool.get()));
             long t0 = System.nanoTime();
             try {
                 McpClient.Result result = agents.call(tool.get(), call.input(), context);
@@ -206,6 +232,15 @@ public class Zer0Agent {
             }
         }
 
+        /** A failing progress line (e.g. Slack down) never stops the answer. */
+        private void report(String status) {
+            try {
+                progress.onStatus(status);
+            } catch (RuntimeException e) {
+                log.warn("Progress update failed: {}", e.toString());
+            }
+        }
+
         /** A tool that changes something is never run by the model: it is recorded for the person to confirm. */
         private ToolResult propose(ToolCall call, ModelTool tool) {
             JsonObject args = agents.finalArguments(tool, call.input(), context);
@@ -217,15 +252,6 @@ public class Zer0Agent {
             tools.add(new ToolUse(call.name(), false, 0));
             return new ToolResult(call.id(), "Not done yet: the person must confirm first. A Confirm button is shown "
                     + "under your reply; tell them briefly what will happen.", false);
-        }
-
-        private String status(ModelTool tool) {
-            return switch (tool.tool()) {
-                case "ask_docs" -> "Asking " + tool.server() + "…";
-                case "search_docs" -> "Searching " + tool.server() + "…";
-                case "read_document" -> "Reading a document in " + tool.server() + "…";
-                default -> "Using " + tool.server() + "…";
-            };
         }
 
         /** Sources, interaction ids and cost that an agent reported, from its structured result. */

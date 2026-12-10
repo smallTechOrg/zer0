@@ -17,6 +17,62 @@ history, Linear, Trello). See `spec/` for the design and the roadmap.
 4. The reply replaces "Thinking…", with tools0's sources and 👍/👎 buttons (forwarded to tools0 as feedback).
    Every question, reply, tool call and cost is logged in Postgres.
 
+In channels Zer0 speaks only when it is addressed (below). Behaviour: `spec/slack-teammate.md`.
+
+## In Slack: channel manners
+
+**DMs:** every message is for Zer0 and gets a reply.
+
+**Channels and group DMs** (Zer0 joins only when invited with `/invite @Zer0`): the first rule that matches decides.
+
+| The message | Zer0 |
+|---|---|
+| from a bot, from Zer0 itself, or a join / leave / edit | ignores it |
+| in a channel an admin switched **Off** | stays silent; an @mention gets a private note "An admin has switched me off in this channel." |
+| a quiet / unquiet command to Zer0 | applies it and acknowledges in one line |
+| starts with @Zer0 | replies (a bare @Zer0: a one-line hint at top level, 👀 in a thread) |
+| tags @Zer0 in passing: "FYI @Zer0", "cc @Zer0", "looping in @Zer0" | 👀 only, no text |
+| tags @Zer0 elsewhere | one cheap model check decides: reply or 👀 |
+| starts with Zer0's name: "Zer0, …", "hey zer0: …", "docs0 …" ("zero" only with "," or ":") | replies |
+| tags someone else and not Zer0 ("FYI @Vartika") | silent |
+| not in a thread Zer0 has posted in (every top-level message included) | silent |
+| a question ("…?") right after Zer0's reply, from the person Zer0 answered | replies |
+| in a quiet thread or channel | silent |
+| anything else in a thread Zer0 has posted in | one cheap model check: reply only when it is addressed to Zer0 or continues that person's conversation with Zer0; thanks, opinions and talk between people stay silent |
+
+The model check sees the thread's last 8 messages with their authors and costs about $0.001–0.003; its tokens count
+towards `ZER0_MONTHLY_BUDGET_USD`. If it fails, Zer0 stays silent (👀 when it was tagged). Every decision on a message
+that mentions Zer0 or is in a thread Zer0 has posted in is logged as a turn: `REPLIED`, `SILENT`, `EYES`, `QUIET` or
+`OFF`, so `/admin/turns` shows why Zer0 spoke or did not.
+
+**Answers are short:** 1–3 lines, or a lead line plus at most 5 bullets; more only when asked ("details", "full
+list", "step by step"). "Are you working?" and other status questions get one line. While Zer0 works, the reply
+starts as one status line that changes at each step ("Asking tools0…", "Searching inbox0… (step 3)"), at most once a
+second, and the answer replaces it.
+
+**Joining a channel:** Zer0 posts one line, once per channel ever: "Hi, I'm Zer0. Ask me by @mentioning me or
+starting with “Zer0,”. Say “Zer0, quiet here” to keep me out of a thread." (not in a channel set Off).
+
+### Quiet
+
+Quiet means no unasked input: no judged replies. Zer0 still answers when asked (@mention at the start, its name at
+the start, a question right after its reply to you).
+
+- Quiet: "Zer0, quiet here", "be quiet", "stay quiet", "quiet in this thread", "quiet in this channel", "stop chiming
+  in" (by @mention or name, any case).
+- Back to normal: "Zer0, speak up here", "you can chime in", "unquiet".
+- Said in a thread: that thread only, unless the text says "channel". Said at top level: the whole channel.
+- Anyone in the channel may do it. Zer0 answers in one line ("OK, I'll stay quiet in this thread unless someone asks
+  me directly."). In a DM nothing changes ("I only reply in DMs when you write to me.").
+
+### Channels page
+
+`/admin/t/<tenant>/channels` (e.g. https://zer0.smalltech.in/admin/t/smalltech/channels), for the tenant's owners
+and admins, linked from `/admin/t/<tenant>`: every channel Zer0 is in or has heard from, with a switch **On / Quiet
+/ Off** and who set it when. On: normal. Quiet: as above, for the whole channel. Off: Zer0 does not post there at all
+(no intro either) and cannot be switched back from Slack. A change applies to the next message and is logged with
+the admin's Zer0 user id.
+
 Zer0 is also the **identity hub** (`spec/identity.md`): one Google sign-in for Zer0 and every agent. It keeps
 tenants (smallTech is the first), members and per-agent roles (viewer / editor / admin), signs the agents' users in
 over OpenID Connect, and sends a signed `X-Zer0-Identity` token with every agent call. The model is offered only
@@ -74,7 +130,15 @@ has moved, **zer0-frontend-web's GitHub Pages deployment is retired**: remove it
 ```bash
 ./mvnw -B verify                                  # unit + integration (fake Slack, fake MCP server, scripted model)
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # real model + real tools0
+set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveChannelMannersCheck   # channel manners, real model
 ```
+
+`ChannelMannersTest` (part of `verify`) plays the channel-manners scenarios S1–S13 of `spec/roadmap.md` (Phase 6)
+with a scripted model and checks that the model check runs exactly where the table says. `LiveChannelMannersCheck`
+plays S1, S2, S5–S11 against the real model through router0 (`ZER0_LLM_BASE_URL`, `ZER0_LLM_MODEL`,
+`ZER0_LLM_API_KEY` from `.env`; default model `claude-haiku-5-5`), with a fake Slack and a fake tools0, prints each
+decision and reply, and checks reply / silent / 👀 and the length limits. It costs a few cents and is skipped
+without `ZER0_LIVE=1`.
 
 ## Deploy (Cloud Run, via GitHub Actions)
 
@@ -184,3 +248,18 @@ curl -s -H "$H" "$B/admin/feedback/summary"                              # 👍/
 **Slack cutover:** the Slack app formerly called tools0 is now Zer0. Paste `slack/manifest.yml` into its App
 Manifest (request URLs point at Zer0) and reinstall. tools0 then stops receiving Slack events and serves Zer0 over
 MCP only; it keeps reading Slack history with the same bot token.
+
+## Manual Slack steps (channel manners)
+
+Done by hand in Slack by a workspace admin, once, after the channel-manners release is deployed:
+
+1. **Manifest:** https://api.slack.com/apps → Zer0 → App Manifest → paste `slack/manifest.yml` (adds the bot scope
+   `reactions:write` for 👀 and the bot event `member_joined_channel` for the intro) → Save → **Reinstall to
+   Workspace** (Slack asks to approve the new scope; until then 👀 and the intro silently fail).
+2. **Rename the bot username docs0 → zer0:** the bot user shows as "Zer0" but its username is still "docs0".
+   api.slack.com/apps → Zer0 → App Home → "Your App's Presence in Slack" → Edit → Display name `Zer0`, Default
+   username `zer0` → Save, then reinstall if Slack asks. (Zer0 also answers to "docs0, …" meanwhile.)
+3. **Give the whole team access:** on https://zer0.smalltech.in/admin/t/smalltech press "Link all Slack members" and
+   give every member a role on each agent.
+4. **Try it:** `/invite @Zer0` in a test channel (one intro line), "@Zer0 what's our refund window?" (short answer
+   in the thread), then in that thread "Thanks <name>" to a teammate (silent) and "FYI @Zer0" (👀 only).

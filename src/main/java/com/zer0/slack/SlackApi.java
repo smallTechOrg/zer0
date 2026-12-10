@@ -119,6 +119,70 @@ public class SlackApi {
         call("chat.postEphemeral", body);
     }
 
+    /** A message as conversations.replies reports it. {@code user} or {@code botId} may be null. */
+    public record Message(String ts, String user, String botId, String text) {}
+
+    /**
+     * The newest {@code newest} messages of a thread (all of them when {@code newest <= 0}), oldest first, the parent
+     * included. Throws {@link SlackException} when Slack refuses (the caller falls back).
+     */
+    public List<Message> threadReplies(String channel, String threadTs, int newest) {
+        List<Message> messages = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < 10; page++) {
+            JsonObject body = new JsonObject();
+            body.addProperty("channel", channel);
+            body.addProperty("ts", threadTs);
+            body.addProperty("limit", 200);
+            if (cursor != null) {
+                body.addProperty("cursor", cursor);
+            }
+            JsonObject response = call("conversations.replies", body);
+            if (response.get("messages") instanceof JsonArray array) {
+                for (JsonElement e : array) {
+                    if (e instanceof JsonObject m && string(m, "ts") != null) {
+                        messages.add(new Message(string(m, "ts"), string(m, "user"), string(m, "bot_id"),
+                                string(m, "text")));
+                    }
+                }
+            }
+            cursor = response.get("response_metadata") instanceof JsonObject meta ? string(meta, "next_cursor") : null;
+            if (cursor == null || cursor.isEmpty()) {
+                break;
+            }
+        }
+        return newest > 0 && messages.size() > newest ? List.copyOf(messages.subList(messages.size() - newest,
+                messages.size())) : List.copyOf(messages);
+    }
+
+    /** Adds the reaction {@code name} (e.g. "eyes") to a message. Slack's already_reacted is not an error here. */
+    public void addReaction(String channel, String ts, String name) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        body.addProperty("timestamp", ts);
+        body.addProperty("name", name);
+        try {
+            call("reactions.add", body);
+        } catch (SlackException e) {
+            if (!"already_reacted".equals(e.code())) {
+                throw e;
+            }
+        }
+    }
+
+    /** The channel's name (conversations.info), without "#"; null when unknown (a DM, or Slack refuses). */
+    public String channelName(String channel) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        try {
+            JsonObject info = call("conversations.info", body).getAsJsonObject("channel");
+            String name = string(info, "name");
+            return name == null || name.isBlank() ? null : name;
+        } catch (SlackException | ClassCastException e) {
+            return null;
+        }
+    }
+
     public Privacy privacy(String channel) {
         JsonObject body = new JsonObject();
         body.addProperty("channel", channel);

@@ -1,0 +1,18 @@
+# Build notes (harness-friction journal)
+
+Journal of friction met while building SMA-191 (Zer0 in Slack as a teammate) with the zero-shot harness.
+
+- 2026-12-10 19:04 IST: run start. Branch feature/zer0-slack-teammate-20261210-1904-v0.1 from main. Add-a-capability
+  build on an existing spec (Phases 1-5 done); new Phases 6-9. Root session owns deploy and the human gate.
+- 2026-12-10 (during DESIGN): model decision changed mid-build by the user (binding, overrides the brief). Default
+  model is now claude-haiku-5-5 for everything (answers and background work); claude-sonnet-5-5 optional for
+  higher-level / multi-step reasoning; Opus allowed. Anthropic only, via router0, runtime-selectable. The spec-writer
+  was already running with the old default (Sonnet), so the change is applied in a follow-up spec pass. Friction: no
+  way to redirect a running sub-agent; the correction costs a second pass.
+- 2026-12-10 (during DESIGN): coordinator instruction: the user is away and approved building Phases 6-9 back to back
+  on this branch/PR without human gates between phases; each phase still gets its full real gate (tests + live
+  scenario tests via router0 + boot gate + migration check) and its own commit + push. Never merge/deploy/run
+  workflows. Cross-repo needs are listed in the handoff with exact contracts; Zer0's side degrades gracefully.
+- Phase 6: shared working tree + parallel generators means concurrent Maven runs clash on target/; worked around with a
+  mkdir-lock wrapper (scratchpad mvn-locked.sh). Generators saw transient failures from each other's half-done files.
+- Phase 6 gate VERIFIED first time (280 tests, live 9/9 on claude-haiku-5-5). Auditor nits carried into Phase 7.

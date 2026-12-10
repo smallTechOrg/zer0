@@ -1,13 +1,17 @@
 package com.zer0.support;
 
+import com.google.gson.Gson;
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.zer0.slack.SlackApi;
 import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -18,6 +22,9 @@ public final class FakeSlackServer implements AutoCloseable {
     public record Call(String method, JsonObject body) {}
 
     public static final String BOT = "UZER0";
+    /** The bot_id on Zer0's own messages in {@link #threads}. */
+    public static final String BOT_ID = "BZER0";
+    private static final Gson GSON = new Gson();
     private final HttpServer server;
     public final List<Call> calls = new CopyOnWriteArrayList<>();
     public final Map<String, Boolean> privateChannels = new ConcurrentHashMap<>();
@@ -29,6 +36,20 @@ public final class FakeSlackServer implements AutoCloseable {
     public final Map<String, String> flags = new ConcurrentHashMap<>();
     /** The users users.list reports, in order (each described as users.info would). */
     public final List<String> workspace = new CopyOnWriteArrayList<>();
+    /** Display names users.info reports (profile.display_name and real_name); without one, only name = lower-case id. */
+    public final Map<String, String> names = new ConcurrentHashMap<>();
+    /** Channel names conversations.info reports; default the lower-case id (none for DM ids starting with D). */
+    public final Map<String, String> channelNames = new ConcurrentHashMap<>();
+    /**
+     * Threads by thread ts (the parent's ts), oldest first, parent included: what conversations.replies answers.
+     * chat.postMessage appends (a top-level post starts a thread of its own) and chat.update edits the text. Seed a
+     * thread with {@link #thread}; a list put here directly may be immutable (it is copied on the first change).
+     */
+    public final Map<String, List<SlackApi.Message>> threads = new ConcurrentHashMap<>();
+    /** Reactions added, as "channel/ts/name"; adding one twice answers already_reacted, as Slack does. */
+    public final Set<String> reactions = ConcurrentHashMap.newKeySet();
+    /** Methods that answer {"ok":false,"error":<code>} (e.g. conversations.replies → "ratelimited"). */
+    public final Map<String, String> errors = new ConcurrentHashMap<>();
     private final AtomicInteger ts = new AtomicInteger(1000);
 
     public FakeSlackServer() throws IOException {
@@ -71,15 +92,99 @@ public final class FakeSlackServer implements AutoCloseable {
         return body;
     }
 
+    /** Seeds (replaces) a thread: {@code messages} oldest first, the parent first. */
+    public void thread(String threadTs, SlackApi.Message... messages) {
+        threads.put(threadTs, new CopyOnWriteArrayList<>(List.of(messages)));
+    }
+
+    /** The thread's messages, oldest first (empty when unknown). */
+    public List<SlackApi.Message> thread(String threadTs) {
+        return List.copyOf(threads.getOrDefault(threadTs, List.of()));
+    }
+
+    /** Forgets calls, threads, reactions and scripted errors (users, channels and names stay). */
+    public void reset() {
+        calls.clear();
+        threads.clear();
+        reactions.clear();
+        errors.clear();
+    }
+
+    private static String text(JsonObject body, String field) {
+        return body.has(field) && body.get(field).isJsonPrimitive() ? body.get(field).getAsString() : null;
+    }
+
+    private void append(String threadTs, SlackApi.Message m) {
+        threads.compute(threadTs, (k, list) -> {
+            List<SlackApi.Message> next = list instanceof CopyOnWriteArrayList<SlackApi.Message> cow ? cow
+                    : new CopyOnWriteArrayList<>(list == null ? List.of() : list);
+            next.add(m);
+            return next;
+        });
+    }
+
+    private void edit(String messageTs, String text) {
+        threads.replaceAll((k, list) -> {
+            if (list.stream().noneMatch(m -> messageTs.equals(m.ts()))) {
+                return list;
+            }
+            List<SlackApi.Message> next = new CopyOnWriteArrayList<>();
+            for (SlackApi.Message m : list) {
+                next.add(messageTs.equals(m.ts()) ? new SlackApi.Message(m.ts(), m.user(), m.botId(), text) : m);
+            }
+            return next;
+        });
+    }
+
     private String answer(String method, JsonObject body) {
+        String error = errors.get(method);
+        if (error != null) {
+            return "{\"ok\":false,\"error\":" + GSON.toJson(error) + "}";
+        }
         return switch (method) {
             case "auth.test" -> "{\"ok\":true,\"user_id\":\"" + BOT + "\",\"team_id\":\"T1\",\"team\":\"smallTech HQ\"}";
-            case "chat.postMessage" -> "{\"ok\":true,\"ts\":\"" + ts.incrementAndGet() + ".000\"}";
-            case "chat.update", "chat.postEphemeral" -> "{\"ok\":true}";
+            case "chat.postMessage" -> {
+                String posted = ts.incrementAndGet() + ".000";
+                String threadTs = text(body, "thread_ts");
+                append(threadTs != null ? threadTs : posted, new SlackApi.Message(posted, BOT, BOT_ID, text(body, "text")));
+                yield "{\"ok\":true,\"ts\":\"" + posted + "\"}";
+            }
+            case "chat.update" -> {
+                String updated = text(body, "ts");
+                if (updated != null) {
+                    edit(updated, text(body, "text"));
+                }
+                yield "{\"ok\":true}";
+            }
+            case "chat.postEphemeral" -> "{\"ok\":true,\"message_ts\":\"" + ts.incrementAndGet() + ".000\"}";
+            case "reactions.add" -> reactions.add(text(body, "channel") + "/" + text(body, "timestamp") + "/"
+                    + text(body, "name")) ? "{\"ok\":true}" : "{\"ok\":false,\"error\":\"already_reacted\"}";
+            case "conversations.replies" -> {
+                JsonArray messages = new JsonArray();
+                for (SlackApi.Message m : thread(text(body, "ts"))) {
+                    JsonObject o = new JsonObject();
+                    o.addProperty("ts", m.ts());
+                    if (m.user() != null) {
+                        o.addProperty("user", m.user());
+                    }
+                    if (m.botId() != null) {
+                        o.addProperty("bot_id", m.botId());
+                    }
+                    o.addProperty("text", m.text() == null ? "" : m.text());
+                    if (!m.ts().equals(text(body, "ts"))) {
+                        o.addProperty("thread_ts", text(body, "ts"));
+                    }
+                    messages.add(o);
+                }
+                yield "{\"ok\":true,\"messages\":" + GSON.toJson(messages)
+                        + ",\"has_more\":false,\"response_metadata\":{\"next_cursor\":\"\"}}";
+            }
             case "conversations.info" -> {
                 String c = body.get("channel").getAsString();
                 boolean isPrivate = privateChannels.getOrDefault(c, false);
-                yield "{\"ok\":true,\"channel\":{\"id\":\"" + c + "\",\"is_private\":" + isPrivate + "}}";
+                String name = channelNames.getOrDefault(c, c.startsWith("D") ? "" : c.toLowerCase());
+                yield "{\"ok\":true,\"channel\":{\"id\":\"" + c + "\",\"is_private\":" + isPrivate
+                        + (name.isEmpty() ? ",\"is_im\":true" : ",\"name\":" + GSON.toJson(name)) + "}}";
             }
             case "conversations.members" -> {
                 List<String> m = members.getOrDefault(body.get("channel").getAsString(), List.of());
@@ -94,12 +199,16 @@ public final class FakeSlackServer implements AutoCloseable {
 
     private String user(String u) {
         String email = emails.get(u);
+        String display = names.get(u);
+        String named = display == null ? "" : ",\"real_name\":" + GSON.toJson(display);
         return "{\"id\":\"" + u + "\",\"team_id\":\"" + teams.getOrDefault(u, "T1")
                 + "\"," + (flags.containsKey(u) ? "\"" + flags.get(u) + "\":true," : "")
-                + "\"name\":\"" + u.toLowerCase() + "\",\"is_bot\":"
+                + "\"name\":\"" + u.toLowerCase() + "\"" + named + ",\"is_bot\":"
                 + bots.getOrDefault(u, u.equals(BOT)) + ",\"profile\":{\"image_72\":\"https://avatars.example/"
                 + u + ".png\"" + (email == null ? "" : ",")
-                + (email == null ? "" : "\"email\":\"" + email + "\"") + "}}";
+                + (email == null ? "" : "\"email\":\"" + email + "\"")
+                + (display == null ? "" : ",\"display_name\":" + GSON.toJson(display)
+                        + ",\"real_name\":" + GSON.toJson(display)) + "}}";
     }
 
     public List<Call> calls(String method) {

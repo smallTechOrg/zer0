@@ -4,7 +4,11 @@
 it does not search documents itself. tools0's `ask_docs` is itself an agent (search, read, verified quotes),
 so the usual path is one `ask_docs` call, with `search_docs` / `read_document` for lookups that need control.
 
-- **Model:** `claude-sonnet-5-5` by default (adaptive thinking, effort medium), or an OpenAI-compatible endpoint.
+- **Model:** `claude-haiku-5-5` by default (`ZER0_LLM_MODEL`) for everything: answers, the `classify_message` judge,
+  correction checks, and background work (briefs, nudges, roundups). `claude-sonnet-5-5` is optional, for multi-step
+  reasoning (the Phase 7 escalation); Opus is allowed. Anthropic models only, through router0. From Phase 7 the
+  default is a runtime setting on `/admin/models` (see "Slack teammate (SMA-191)").
+  Decided by the user mid-build (2026-12-10): the default changed from Sonnet to Haiku.
 - **Tools:** discovered with `tools/list` from each configured MCP server at startup and refreshed every 10
   minutes; exposed to the model as `<server>__<tool>`. Arguments that carry access (`audience`, `conversation`,
   `asker_slack_id`) are removed from the schema the model sees and filled in by code. Tools meant for code
@@ -45,10 +49,121 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
   annotations) is treated as changing something.
 - The model never runs such a tool. Zer0 records a proposal (server, tool, the final arguments with injected context,
   a summary) in `pending_call`, tells the model "Not done yet: the person must confirm first", and shows **Confirm** /
-  **Cancel** buttons under the reply. Only the asker may decide; requests expire after 1 hour; a click claims the row
+  **Cancel** buttons under the reply. Only the asker may decide (until Phase 7: then any teammate with editor
+  access, one Confirm per batch, see "Slack teammate (SMA-191)"); requests expire after 1 hour; a click claims the row
   atomically (`PENDING` → `RUNNING`/`CANCELLED`), so a double click runs the call once. The outcome is posted in the
   thread and stored (`DONE`/`FAILED`, `result_url`, `error`).
 - A follow-up in a thread where an agent answered is first checked (one cheap forced-tool model call,
   `classify_reply`) for being a correction; if so it goes to the agent's `submit_correction`, not to the model. The
   check's tokens are logged on the turn, so the monthly budget counts them.
 - A `stale_warning` in an `ask_docs` result is shown as "⚠️ …" under the sources.
+
+## Slack teammate (SMA-191)
+
+Behaviour: spec/slack-teammate.md. The AI-native lens was re-run for each new decision point: use the model only
+where a rule cannot decide well, and keep every model call cheap, bounded and logged.
+
+### (a) Is a message for Zer0? (Phase 6)
+
+Options considered: (1) a model call on every channel message; (2) rules only; (3) rules first, a cheap model
+judgement only for what rules cannot settle.
+
+- **Decided: (3).** `Addressing.decide` (pure code, no I/O) applies the rules of spec/slack-teammate.md › "When Zer0
+  replies". Rules settle DMs, @mention at the start, a bare mention, FYI/cc tags, Zer0's name at the start, messages
+  that tag someone else, everything outside Zer0's threads, quiet threads, and a question that directly follows
+  Zer0's own reply to the same person. Those cost nothing and cannot be talked out of their result.
+- **Decided:** the rest is judged by `AddressClassifier`: a non-leading @mention that is not an FYI (verdict reply or
+  eyes), and an unaddressed message in a thread Zer0 has posted in (verdict reply or silent). Why a model: "Thanks
+  Sai", "This too. Not bad I would say" and "and the annual plan too" differ only in meaning and in who is talking to
+  whom; rules on words would either miss follow-ups or answer people talking to each other.
+- **The call:** `LlmClient.oneShot` with one tool `classify_message` {`action`: enum `reply` | `silent` | `eyes`,
+  `reason`: string, one short sentence}, strict, both required. Like the correction check it is asked for, not
+  forced (Claude 5.5 models reject a forced `tool_choice`); no tool call or an unknown action = the default.
+  Input: Zer0's names, whether Zer0 was @mentioned, the last 8 thread messages as "Name: text" (Zer0's own lines as
+  "Zer0: ..."), and the new message with its author. The system prompt states the rules: reply only when the message
+  asks Zer0 something or continues that person's conversation with Zer0; messages between people, thanks to anyone,
+  opinions and reactions → silent; when tagged without a request → eyes; when unsure → silent (eyes if tagged).
+  Defaults: failure or no answer → silent, or eyes when Zer0 was mentioned. A `reply` verdict for a non-mention whose
+  author is not in the thread's conversation with Zer0 is still a reply (the model decided it is addressed).
+- **Decided:** the judgement and the correction check stay two calls in Phase 6 (the correction check runs only
+  after a reply verdict, on the existing path). Folding them into one call is a later optimisation.
+- **Model and cost:** the default model, claude-haiku-5-5 (`ZER0_LLM_MODEL`; from Phase 7 the `model.default`
+  setting). About 700 input and 40 output tokens: ~$0.001 on Haiku 5.5 (Assumed prices below). Judged messages are
+  only those in Zer0's threads or with a passing tag: estimated ≤ 30 a day, ≤ $1 a month. The tokens and cost are
+  stored on the decision's turn row, so the answering cap counts them. Latency added to judged messages: ~1–2 s.
+- **Verified by** `LiveChannelMannersCheck` (real model through router0) on the Dec 2 cases, and by
+  `ChannelMannersTest` with scripted verdicts in the normal build.
+
+### Short answers and the progress line (Phase 6)
+
+- **Decided:** length is set by the system prompt (spec/slack-teammate.md › "Length discipline"): default 1–3 lines
+  or a lead line plus ≤ 5 bullets; more only when asked; status questions in one line. No code truncation of answers
+  (cutting facts is worse than a long answer); the live check asserts the lengths, and Phase 8 learns per channel.
+- **Decided:** progress lines come from `Zer0Agent`'s status per tool call: a verb from the tool name (`ask_*` →
+  Asking, `search_*` / `find_*` / `list_*` → Searching, `read_*` / `get_*` / `open_*` → Reading, `*_summary` →
+  Checking, a write → Preparing), the agent, and "(step n)" from the second call on. No model involved.
+
+### Actions (Phase 7)
+
+- **Decided:** small writes run without Confirm when the qualified tool name is in `ZER0_NO_CONFIRM_TOOLS`. Default:
+  `tools0__linear_create_issue,tools0__linear_update_issue,tools0__linear_comment,tools0__trello_create_card,tools0__trello_update_card,tools0__trello_comment,tools0__comment_google_doc`.
+  Every other non-read-only tool still becomes a proposal. At most 5 direct writes per answer; the 6th and later
+  become proposals. A direct write's result goes back to the model as the tool result, and its link is listed under
+  the reply as "Done: ...". The agent enforces editor on the call (X-Zer0-Identity), as today.
+- **Decided:** proposals of one answer form one batch: one "Confirm all (n)" / "Cancel" pair. Any teammate may press;
+  Zer0 re-checks that person's editor role on every agent in the batch and runs the calls in order with that
+  person's identity, updating the card ("Copying 3/8…") and finally one ✅/❌ line per item on the same message.
+- **Decided:** Google links are opened through tools0's `open_google_file` (cross-repo contract in spec/roadmap.md ›
+  Phase 7), which reads with the asker's own Google access. The system prompt tells the model to call it for any
+  docs.google.com / drive.google.com link in the message before answering about it.
+- **Decided:** ambiguity is handled in the prompt: use thread and channel context; else ask one short question with
+  2–4 options; never guess the target of a write.
+- **Decided: runtime model choice.** `RoutingLlmClient` wraps the configured client and reads `ModelSettings`
+  (cached 30 s): every session starts on `model.default` (`ZER0_LLM_MODEL` until an operator changes it; default
+  claude-haiku-5-5); after `model.escalate_after_rounds` tool rounds (default 2) the rest of that session uses
+  `model.reasoning` (claude-sonnet-5-5 by default; `none` = never escalate). `oneShot` (judgements, correction checks)
+  always uses the default model. Each `LlmTurn` carries its cost from the price of the model that produced it, so mixed
+  sessions are priced right. Only `claude-*` models through router0 (or the direct Anthropic client) are allowed.
+
+> **Assumed:** router0 prices per million tokens: claude-haiku-5-5 $1 in / $5 out, claude-sonnet-5-5 $3 / $15,
+> claude-opus-5-5 $5 / $25. Editable on `/admin/models`; the slug of each is verified with one real call before
+> Phase 7 is built.
+
+### (b) Channel briefs (Phase 8)
+
+Options considered: (1) no brief, only the last N raw messages; (2) embeddings and retrieval over all messages;
+(3) a short model-written brief per channel, refreshed incrementally, plus the raw thread.
+
+- **Decided: (3).** A channel has ~500 messages in 45 days, 40% bot noise; raw history does not fit and retrieval is
+  more machinery than the team needs. The brief is small, readable by admins, and gives "how this channel likes
+  answers".
+- **The call:** `ChannelBriefs` (background, at a tick) sends `oneShot` with tool `write_brief` {`purpose`: string,
+  `people`: [{`name`, `role`}], `topics`: [string] (≤ 5), `open_asks`: [{`who`, `asked`, `what`, `when`, `thread_ts`}],
+  `answer_style`: string, `text`: string ≤ 1500 chars}. Input: the previous brief, new non-noise messages since
+  `last_ts` (≤ 300, oldest dropped first), and feedback on Zer0's messages since then (ratings, reactions, replies
+  to Zer0 in its threads). Default model. No tool call → the old brief stays.
+- **Context:** an answer in a channel gets the brief's `text` and the thread's messages from others (≤ 20, non-noise,
+  from `slack_message`) in its first message, before the earlier Zer0 exchanges. The brief of one channel is never
+  given in another channel or a DM.
+- **DM memory:** `kind = 'dm'` briefs summarise the DM's turns older than the last 10, refreshed when 10 more turns
+  exist.
+- **Cost:** ~9k input and ~600 output tokens per refresh: ~$0.012 on Haiku 5.5. With ~10 channels refreshed daily,
+  ~$4 a month, under the background cap.
+
+### (c) Proactive replies and nudges (Phase 9)
+
+- **Decided: nudges use no model.** Staleness and due dates are facts from the agents (Linear, Trello, sales0 read
+  tools) and from stored messages (replies, reactions). Rules decide; nudge and roundup texts are templates. This
+  keeps them concrete, predictable and free. Open asks come from the brief (a model output of Phase 8), so the
+  model's part is only to notice asks.
+- **Decided: proactive replies use two cheap steps.** A code prefilter (channel On, thread not quiet, human author,
+  ≥ 6 words or a link/identifier, not addressed to Zer0, per-channel limits, background budget left), then `oneShot`
+  with tool `consider_message` {`action`: `none` | `look_up`, `kind`: `existing_item` | `duplicate` |
+  `missed_date` | `number`, `query`: string}. On `look_up`, a restricted `Zer0Agent` run: read-only tools only, max 3
+  steps, prompt "answer NONE unless a tool result gives a concrete item". Code then requires a URL or identifier from
+  a tool result in the reply and ≤ 2 lines; otherwise nothing is posted.
+- **Decided: background identity.** Background reads run on behalf of a real person: the owner of the watched item or
+  the author of the message being considered, if linked to a Zer0 account, with only read-only tools; nothing is
+  posted outside the thread it came from. No linked person → skipped. No new agent contract is needed.
+- **Cost:** consider ~1.5k input tokens per prefiltered message (~$0.002 on Haiku), look-ups ~20k tokens (~$0.03),
+  logged to `background_spend`; the cap stops it at $50 a month.
