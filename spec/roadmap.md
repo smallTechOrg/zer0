@@ -202,11 +202,16 @@ chosen at runtime (default claude-haiku-5-5).
 | `models` | `agent/LlmClient.java` (`LlmTurn` gains `BigDecimal costUsd` with a 6-argument constructor keeping `null`; `LlmSession.useModel(String)` default no-op), `agent/RoutingLlmClient.java`, `agent/ModelSettings.java`, `agent/ModelConfig.java`, `agent/OpenAiCompatibleLlmClient.java` and `agent/AnthropicLlmClient.java` (model per session, switchable), `web/ModelsPageController.java` (`/admin/models`), `V10__model_settings.sql`, tests `agent/RoutingLlmClientTest.java`, `web/ModelsPageTest.java` | — |
 | `agent-loop` | `agent/Zer0Agent.java` (small writes from `ZER0_NO_CONFIRM_TOOLS` run directly, ≤ 5 per answer; `Reply` gains `List<Done> done`, `record Done(String server, String tool, String url, String label, String error)`; cost from `LlmTurn.costUsd()` when set), `agent/ProposalSummary.java` (labels for the new tools), `config/Zer0Properties.java`, `src/main/resources/application.yml`, `.env.example` (`ZER0_NO_CONFIRM_TOOLS`), test `agent/Zer0AgentTest.java` | `models` (`LlmTurn.costUsd()` contract) |
 | `batch-confirm` | `slack/SlackHandler.java` (one batch per turn; any teammate with editor on every agent in it; runs as the presser; "Copying n/m…" on the card; ✅/❌ lines on the same message; "Done:" lines from `Reply.done`), `slack/ReplyRenderer.java` ("Confirm all (n)" / "Cancel", value = turn id; result and Done lines), `log/PendingCallLog.java` (`claimBatch(turnId, user)`, `decided_by`, `position`), `V9__batch_confirm.sql`, tests `SlackFlowTest.java`, `slack/ReplyRendererTest.java` | `agent-loop` (`Reply.done` contract) |
-| `prompt` | `agent/SystemPrompt.java` (Google links → `tools0__open_google_file`; small writes are done at once, say "Done"; ask one short question with options when unclear; never guess a write's target) | — |
-| `live` | `live/LiveActionsCheck.java` (real model, default model claude-haiku-5-5: a Docs link → `open_google_file`; "comment on <doc> ..." → `comment_google_doc` with no Confirm; "copy these 8 files to <folder>" → one batch of 8), `support/FakeMcpServer.java` (the tools below with their annotations) | contracts |
+| `prompt` | `agent/SystemPrompt.java` (Google links → `tools0__open_google_file`, or when it is not offered one line "I can't open links directly yet" then `search_docs` / `ask_docs` by title; new doc → `drive_create_file` kind doc; copy → `drive_copy_file` with `file_id` from the link's `/d/<id>/` segment or `id=` parameter; small writes are done at once, say "Done"; ask one short question with options when unclear; never guess a write's target) | — |
+| `live` | `live/LiveActionsCheck.java` (real model, default model claude-haiku-5-5: a Docs link → `open_google_file` with that URL; the same question with `open_google_file` not offered → the "can't open links directly yet" line and a `search_docs` or `ask_docs` call, no error; "comment on <doc> ..." → `comment_google_doc` with no Confirm; "add a Linear issue ..." → `linear_create_issue` with no Confirm; "copy these 8 files to <folder>" → one batch of 8 `drive_copy_file` proposals, each `file_id` taken from its link), `support/FakeMcpServer.java` (tools0's existing tools used here plus the missing ones below, with their annotations; a switch to leave out `open_google_file`) | contracts |
 | `docs` | `README.md` (small writes, batch Confirm, `/admin/models`, `ZER0_NO_CONFIRM_TOOLS`) | — |
 
-**Cross-repo dependencies (tools0; the root session decides how):** each tool takes the injected `asker_slack_id`
+**Already in tools0 (used as they are; contracts in tools0's spec/mcp.md › Tools):** `linear_list_teams`,
+`linear_create_issue`, `trello_list_boards`, `trello_create_card`, `drive_create_file` (create a doc: `kind` doc),
+`drive_copy_file`, `drive_move_file`, `search_docs`, `read_document`, `ask_docs`. Drive takes ids, not URLs: the model
+takes `file_id` from the `/d/<id>/` segment or the `id=` parameter of a Docs / Drive link.
+
+**Cross-repo dependencies (tools0, still missing; the root session decides how):** each tool takes the injected `asker_slack_id`
 and acts as the person in `X-Zer0-Identity` (`email`) through Google domain-wide delegation, so a person reaches only
 what their own Google account can. Errors are `isError: true` with `structuredContent.error`.
 
@@ -214,16 +219,14 @@ what their own Google account can. Errors are `isError: true` with `structuredCo
 |---|---|---|---|
 | `open_google_file` | `url` string (Docs / Sheets / Slides / Drive file URL), `max_chars` int (optional, default 40000) | `title`, `url`, `mime_type`, `kind` (doc, sheet, slides, pdf, other), `modified_time`, `owner_email`, `text` (a sheet: each tab as "Tab: <name>" then rows), `truncated`; errors `no_access`, `not_found`, `unsupported`, `too_large` | true |
 | `comment_google_doc` | `url` string, `text` string (≤ 2000), `quote` string (optional: text in the doc to anchor to) | `url` (link to the comment), `comment_id`, `title` | false |
-| `create_google_doc` | `title` string, `folder_url` string (optional), `content` string (optional, plain text or Markdown) | `url`, `file_id`, `title` | false |
-| `copy_google_file` | `url` string, `folder_url` string (optional), `title` string (optional) | `url`, `title` | false |
 | `linear_update_issue` | `issue` string (e.g. "SMA-12"), optional `state`, `assignee_email`, `priority` (0–4), `labels_add` [string], `due_date` (YYYY-MM-DD) | `identifier`, `url`, `title` | false |
 | `linear_comment` | `issue` string, `body` string | `identifier`, `url` | false |
 | `trello_update_card` | `card` string (URL or id), optional `list`, `members_add` [email], `due` (ISO date), `labels_add` [string] | `title`, `url` | false |
 | `trello_comment` | `card` string, `text` string | `title`, `url` | false |
 
-> **Assumed:** tools0 already has `copy_google_file` (the Dec 8-file copy used it) and may already have some Linear /
-> Trello update tools under these or other names; the root session checks and only the missing ones are added. Zer0's
-> gate uses `FakeMcpServer`, so it does not wait for tools0.
+**Graceful degradation (Decided):** Phase 7 ships before tools0 adds these. A missing tool is simply absent from
+Zer0's tool list. Without `open_google_file`, Zer0 says plainly it cannot open links directly yet and falls back to
+`search_docs` / `ask_docs` by title; nothing breaks. Zer0's gate uses `FakeMcpServer`, so it does not wait for tools0.
 
 **Gate:**
 
@@ -238,11 +241,13 @@ what their own Google account can. Errors are `isError: true` with `structuredCo
 
 Then the boot check as in Phase 6.
 
-**User test (after deploy, and after tools0 ships the tools above):** "@Zer0 what does this say about pricing?
-<Google Doc link>" → an answer from that doc. "@Zer0 comment on <doc> that the Q3 numbers are out of date" → "Done:"
-with a link to the comment, no Confirm. "@Zer0 add a Trello card 'Call Acme' to Sales and assign it to me" → done at
-once. "@Zer0 copy these 3 files to <folder>" → one "Confirm all (3)" card; a teammate presses it → "Copying 2/3…"
-then three ✅ lines on the same card. `/admin/models` → switch the default to claude-sonnet-5-5 → the next answer's
+**User test (after deploy):** works now with tools0's existing tools: "@Zer0 add a Trello card 'Call Acme' to Sales"
+→ done at once with a link, no Confirm. "@Zer0 create a doc 'Acme notes'" → one Confirm card → a Docs link. "@Zer0 copy
+these 3 files to <folder>" (Drive links) → one "Confirm all (3)" card; a teammate presses it → "Copying 2/3…" then
+three ✅ lines on the same card. "@Zer0 what does this say about pricing? <Google Doc link>" → until tools0 ships
+`open_google_file`, one line saying it cannot open links directly yet, then an answer found by title; after, an
+answer from that doc. After tools0 ships `comment_google_doc`: "@Zer0 comment on <doc> that the Q3 numbers are out of
+date" → "Done:" with a link to the comment, no Confirm. `/admin/models` → switch the default to claude-sonnet-5-5 → the next answer's
 turn in `/admin/turns` shows the new model's cost.
 
 ## Phase 8: channel memory
@@ -290,39 +295,51 @@ something from last week → it remembers. "@Zer0 weekly update" → an on-deman
 
 | Slice | Owns | Depends on |
 |---|---|---|
-| `tracking` | `V12__proactive.sql`, `proactive/TrackedItems.java` (Linear / Trello / sales0 / Google refs from stored messages and Zer0's action results; asks and review requests from briefs), test `proactive/TrackedItemsTest.java` | — |
-| `nudges` | `proactive/Nudges.java` (stale and urgent rules, templates, once a week, twice at most), `proactive/Roundups.java` (weekly, lull, skip when empty), `web/TickController.java` (adds item checks, urgent nudges, roundups), tests `proactive/NudgesTest.java`, `proactive/RoundupsTest.java` | `tracking` (`TrackedItems` contract) |
+| `tracking` | `V12__proactive.sql`, `proactive/TrackedItems.java` (Linear / Trello / sales0 company / Google refs from stored messages and Zer0's action results; asks and review requests from briefs), test `proactive/TrackedItemsTest.java` | — |
+| `nudges` | `proactive/Nudges.java` (stale and urgent rules, templates, once a week, twice at most; skips Linear / Trello checks when the tool is not offered), `proactive/Roundups.java` (weekly, lull, skip when empty), `web/TickController.java` (adds item checks, urgent nudges, roundups), tests `proactive/NudgesTest.java`, `proactive/RoundupsTest.java` | `tracking` (`TrackedItems` contract) |
 | `proactive` | `proactive/ProactiveReplies.java` (prefilter, `consider_message`, restricted run, validation, limits), `agent/Zer0Agent.java` (`answerReadOnly`: read-only tools, max 3 steps), `agent/SystemPrompt.java` (the proactive variant), test `proactive/ProactiveRepliesTest.java` | — |
 | `wiring` | `slack/SlackHandler.java` (a SILENT, stored message is offered to `ProactiveReplies`), `log/ConversationLog.java` (`PROACTIVE` and `NUDGE` turns, cost 0; spend in `background_spend`), test `ProactiveFlowTest.java` | `proactive` contract |
 | `admin` | `web/ChannelsPageController.java` (nudges and unasked replies of the last 30 days per channel) | — |
-| `live` | `live/LiveProactiveCheck.java` (a thread about "the login bug" with a matching Linear issue in the fake → one reply linking it; an opinion → nothing), `support/FakeMcpServer.java` (the read tools below) | contracts |
+| `live` | `live/LiveProactiveCheck.java` (a thread about "the login bug" with a matching Linear issue in the fake → one reply linking it; an opinion → nothing), `support/FakeMcpServer.java` (the read tools below, and a mode without `linear_get_issue` / `trello_get_card`) | contracts |
 | `docs` | `README.md` | — |
 
-**Cross-repo dependencies (read-only, as the item's owner):**
+**sales0 (already offered, no change needed):** `due_follow_ups` (`owner`, `from`, `to`, `limit`) lists overdue and
+due-today follow-ups with company, assignee and due date. `company_details` (`company_id` or `name`) gives one
+company's next and open follow-ups and its last touch. Zer0 uses these for sales0 items.
+
+**Cross-repo dependencies (still missing in tools0; read-only, as the item's owner):**
 
 | Agent / tool | Arguments | Result | readOnlyHint |
 |---|---|---|---|
-| tools0 `linear_get_issue` | `issue` string | `identifier`, `title`, `url`, `state`, `state_type` (backlog, unstarted, started, completed, canceled), `assignee_email`, `updated_at`, `due_date` | true |
+| tools0 `linear_get_issue` | `issue` string (identifier or URL) | `identifier`, `title`, `url`, `state`, `state_type` (backlog, unstarted, started, completed, canceled), `assignee_email`, `updated_at`, `due_date` | true |
 | tools0 `trello_get_card` | `card` string (URL or id) | `title`, `url`, `list`, `closed`, `due`, `due_complete`, `member_emails`, `last_activity` | true |
-| sales0 `get_enquiry` | `enquiry` string (URL or id) | `id`, `title`, `url`, `stage`, `owner_email`, `created_at`, `last_follow_up_at`, `next_follow_up_date` | true |
 
-> **Assumed:** these do not exist yet unless an equivalent read tool is already there; the root session checks.
+**Decided (binding): graceful degradation.** When tools0 does not offer `linear_get_issue` or `trello_get_card`, Zer0
+skips the staleness check for those items. No error, no guessing. It still tracks the references. It nudges only on
+what it can verify: sales0 follow-ups, unanswered asks and unacknowledged review requests from thread history. The
+gate and the live check use `FakeMcpServer` only, so they do not wait for tools0.
 
 **Gate:**
 
 ```
 ./mvnw -B verify \
   && test -f target/surefire-reports/TEST-com.zer0.proactive.NudgesTest.xml \
+  && grep -q 'testcase name="skipsLinearAndTrelloWhenToolsAbsent' target/surefire-reports/TEST-com.zer0.proactive.NudgesTest.xml \
   && test -f target/surefire-reports/TEST-com.zer0.ProactiveFlowTest.xml \
   && set -a && . ./.env && set +a \
   && ZER0_LIVE=1 ZER0_LLM_MODEL=claude-haiku-5-5 ./mvnw -B test -Dtest='LiveChannelMannersCheck,LiveProactiveCheck' \
   && ! grep -q '<skipped' target/surefire-reports/TEST-com.zer0.live.LiveProactiveCheck.xml
 ```
 
+`NudgesTest.skipsLinearAndTrelloWhenToolsAbsent`: the fake offers no `linear_get_issue` / `trello_get_card` → the
+references are still tracked, no Linear or Trello nudge, no error; an overdue sales0 follow-up and an unanswered ask
+are still nudged. The other `NudgesTest` cases run with both tools offered by the fake.
+
 Boot check as in Phase 8 (health and one tick).
 
 **User test:** in a channel, a teammate writes "the login bug is back on mobile" while a Linear issue about it exists
-→ one thread reply linking the issue. Someone writes "I think we should redesign the homepage" → nothing. A Trello card
-mentioned in a thread is due yesterday → at the next tick in working hours a nudge in that thread mentioning the
-owner. "Zer0, quiet here" in a thread → no nudges there. After a week with stale items and a quiet afternoon → one
+→ one thread reply linking the issue. Someone writes "I think we should redesign the homepage" → nothing. A sales0
+company mentioned in a thread has a follow-up due yesterday → at the next tick in working hours a nudge in that thread
+mentioning the assignee. (A Trello card due yesterday gets the same nudge once tools0 offers `trello_get_card`; until
+then, no Trello nudge.) "Zer0, quiet here" in a thread → no nudges there. After a week with stale items and a quiet afternoon → one
 roundup; a week with nothing → none. `/admin/t/smalltech/channels` shows the nudges sent and the background spend.

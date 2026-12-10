@@ -4,11 +4,61 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 
 /** Every Zer0 setting, bound from {@code zer0.*} (environment variables ZER0_*). */
 @ConfigurationProperties(prefix = "zer0")
 public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
-        Identity identity) {
+        Identity identity, Actions actions) {
+
+    @ConstructorBinding
+    public Zer0Properties {}
+
+    /** The Phase 6 shape, without action settings (they then take their defaults). */
+    public Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
+            Identity identity) {
+        this(model, monthlyBudgetUsd, slack, mcp, adminToken, identity, null);
+    }
+
+    /**
+     * Actions (spec/agent.md › "Actions (Phase 7)"). {@code noConfirmTools} is ZER0_NO_CONFIRM_TOOLS: qualified tool
+     * names (agent__tool), comma separated, that run without Confirm as small writes. Null (unset) = the default
+     * list; an empty value = none (every write needs Confirm).
+     */
+    public record Actions(String noConfirmTools) {
+
+        public static final String DEFAULT_NO_CONFIRM_TOOLS = "tools0__linear_create_issue,tools0__trello_create_card,"
+                + "tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,"
+                + "tools0__trello_update_card,tools0__trello_comment";
+
+        public static final Actions DEFAULT = new Actions(DEFAULT_NO_CONFIRM_TOOLS);
+
+        /**
+         * The qualified names, in order, without blanks or duplicates. Drive tools (tool part starting {@code drive_})
+         * are dropped: copies and other Drive writes always need Confirm (spec/agent.md › "Actions (Phase 7)").
+         */
+        public java.util.Set<String> noConfirm() {
+            String value = noConfirmTools == null ? DEFAULT_NO_CONFIRM_TOOLS : noConfirmTools;
+            java.util.Set<String> out = new java.util.LinkedHashSet<>();
+            for (String name : value.split(",")) {
+                String n = name.strip();
+                if (!n.isEmpty() && !driveTool(n)) {
+                    out.add(n);
+                }
+            }
+            return java.util.Collections.unmodifiableSet(out);
+        }
+
+        private static boolean driveTool(String qualified) {
+            int sep = qualified.indexOf("__");
+            String tool = sep < 0 ? qualified : qualified.substring(sep + 2);
+            return tool.startsWith("drive_");
+        }
+    }
+
+    public Actions actions() {
+        return actions != null ? actions : Actions.DEFAULT;
+    }
 
     public record Model(String anthropicApiKey, String anthropicModel, String baseUrl, String model, String apiKey,
             BigDecimal inputPricePerMtok, BigDecimal outputPricePerMtok, int maxSteps) {

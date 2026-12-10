@@ -57,17 +57,32 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
 
     @Override
     public LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool) {
+        return oneShot(model, systemPrompt, userText, tool);
+    }
+
+    /** One small call on {@code model} (this client's own model when null or blank). */
+    @Override
+    public LlmTurn oneShot(String model, String systemPrompt, String userText, ToolSpec tool) {
         JsonArray messages = new JsonArray();
         messages.add(message("system", systemPrompt));
         messages.add(message("user", userText));
-        JsonObject body = request(messages, List.of(tool), ONE_SHOT_MAX_TOKENS);
+        JsonObject body = request(pick(model), messages, List.of(tool), ONE_SHOT_MAX_TOKENS);
         // Not a forced call: Claude Sonnet/Opus 5.5 reject tool_choice "required" or a named function with HTTP 400.
         // The system prompt asks for the tool; the caller treats "no tool call" as its default answer.
         body.addProperty("tool_choice", "auto");
         return toTurn(call(body)).turn();
     }
 
-    JsonObject request(JsonArray messages, List<ToolSpec> tools, int maxTokens) {
+    private String pick(String requested) {
+        return requested == null || requested.isBlank() ? model : requested.strip();
+    }
+
+    @Override
+    public String activeModel() {
+        return model;
+    }
+
+    JsonObject request(String model, JsonArray messages, List<ToolSpec> tools, int maxTokens) {
         JsonObject body = new JsonObject();
         body.addProperty("model", model);
         body.addProperty("max_tokens", maxTokens);
@@ -254,6 +269,7 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
 
         private final List<ToolSpec> tools;
         private final JsonArray messages = new JsonArray();
+        private volatile String sessionModel = model;
 
         Session(String systemPrompt, List<ToolSpec> tools) {
             this.tools = tools;
@@ -281,8 +297,13 @@ public class OpenAiCompatibleLlmClient implements LlmClient {
             return next();
         }
 
+        @Override
+        public void useModel(String model) {
+            sessionModel = pick(model);
+        }
+
         private LlmTurn next() {
-            Parsed parsed = toTurn(call(request(messages, tools, MAX_TOKENS)));
+            Parsed parsed = toTurn(call(request(sessionModel, messages, tools, MAX_TOKENS)));
             messages.add(parsed.assistantMessage());
             return parsed.turn();
         }

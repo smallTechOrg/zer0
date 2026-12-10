@@ -66,6 +66,8 @@ class SlackFlowTest {
         registry.add("zer0.model.anthropic-api-key", () -> "unused-by-the-scripted-model");
         registry.add("zer0.mcp.servers", () -> "tools0=" + tools0.url());
         registry.add("ZER0_MCP_TOKEN_TOOLS0", () -> "t0-mcp-test");
+        // linear_create_issue stays a proposal here (batch Confirm); the unannotated mystery_tool is the small write.
+        registry.add("ZER0_NO_CONFIRM_TOOLS", () -> "tools0__mystery_tool");
     }
 
     /** A model that asks tools0 once (trying to widen the audience itself) and then replies. */
@@ -84,6 +86,10 @@ class SlackFlowTest {
         /** What the addressing judgement answers: null means the call fails. */
         static volatile java.util.function.Function<String, LlmClient.LlmTurn> judge = null;
         static volatile boolean twoTools = false;
+        /** When above 0, the model proposes that many Linear issues in one answer (one batch). */
+        static volatile int batch = 0;
+        /** When set, the model runs the small write tools0__mystery_tool (no Confirm). */
+        static volatile boolean directWrite = false;
 
         @Bean
         @Primary
@@ -98,6 +104,18 @@ class SlackFlowTest {
                         @Override
                         public LlmTurn send(String userText) {
                             firstMessages.add(userText);
+                            if (batch > 0) {
+                                List<ToolCall> calls = new java.util.ArrayList<>();
+                                for (int i = 1; i <= batch; i++) {
+                                    calls.add(new ToolCall("b" + i, "tools0__linear_create_issue",
+                                            Map.of("team", "Engineering", "title", "Fix " + i)));
+                                }
+                                return new LlmTurn(StopReason.TOOL_USE, "", calls, 100, 10, "tool_use");
+                            }
+                            if (directWrite) {
+                                return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("d1",
+                                        "tools0__mystery_tool", Map.of("x", "note"))), 100, 10, "tool_use");
+                            }
                             if (createIssue) {
                                 return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c1",
                                         "tools0__linear_create_issue", Map.of("team", "Engineering", "title", "Fix login",
@@ -120,7 +138,7 @@ class SlackFlowTest {
                                 return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c2",
                                         "tools0__ask_docs", Map.of("question", "annual plans"))), 100, 10, "tool_use");
                             }
-                            return new LlmTurn(StopReason.END_TURN, createIssue
+                            return new LlmTurn(StopReason.END_TURN, batch > 0 || createIssue
                                     ? "I'll file that in Engineering once you confirm." : "Monthly customers have *21 days* to ask for a refund.",
                                     List.of(), 200, 20, "end_turn");
                         }
@@ -170,6 +188,8 @@ class SlackFlowTest {
         ScriptedModel.judge = null;
         ScriptedModel.judgeInputs.clear();
         ScriptedModel.twoTools = false;
+        ScriptedModel.batch = 0;
+        ScriptedModel.directWrite = false;
         slack.names.clear();
         tools0.results = FakeMcpServer::docsAnswer;
     }
@@ -184,106 +204,308 @@ class SlackFlowTest {
                 "classify_message", Map.of("action", action, "reason", "scripted"))), in, out, "tool_use");
     }
 
-    private void click(String user, String actionId, long id) throws Exception {
-        String payload = "{\"type\":\"block_actions\",\"user\":{\"id\":\"" + user + "\"},\"channel\":{\"id\":\"CPUB\"},"
-                + "\"container\":{\"thread_ts\":\"900.1\"},\"actions\":[{\"action_id\":\"" + actionId
-                + "\",\"value\":\"" + id + "\"}]}";
-        send("/slack/interactions", "payload=" + URLEncoder.encode(payload, StandardCharsets.UTF_8),
+    /** The reply card as Slack shows it now: the last chat.update that carried blocks (its ts, text and blocks). */
+    private static JsonObject card() {
+        var updates = slack.calls("chat.update").stream()
+                .filter(c -> c.body().has("blocks") && c.body().get("blocks").isJsonArray()).toList();
+        return updates.get(updates.size() - 1).body();
+    }
+
+    private static String cardBlocks() {
+        return card().get("blocks").toString();
+    }
+
+    /** A press on the card, with the card's message as Slack sends it in a block_actions payload. */
+    private void click(String user, String actionId, long value) throws Exception {
+        click(user, actionId, value, true);
+    }
+
+    private void click(String user, String actionId, long value, boolean withMessage) throws Exception {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("type", "block_actions");
+        JsonObject who = new JsonObject();
+        who.addProperty("id", user);
+        payload.add("user", who);
+        JsonObject channel = new JsonObject();
+        channel.addProperty("id", "CPUB");
+        payload.add("channel", channel);
+        JsonObject container = new JsonObject();
+        container.addProperty("type", "message");
+        container.addProperty("thread_ts", "900.1");
+        if (withMessage) {
+            JsonObject card = card();
+            container.addProperty("message_ts", card.get("ts").getAsString());
+            JsonObject message = new JsonObject();
+            message.addProperty("ts", card.get("ts").getAsString());
+            message.addProperty("text", card.get("text").getAsString());
+            message.add("blocks", card.get("blocks"));
+            payload.add("message", message);
+        }
+        payload.add("container", container);
+        JsonObject action = new JsonObject();
+        action.addProperty("action_id", actionId);
+        action.addProperty("value", String.valueOf(value));
+        com.google.gson.JsonArray actions = new com.google.gson.JsonArray();
+        actions.add(action);
+        payload.add("actions", actions);
+        send("/slack/interactions", "payload=" + URLEncoder.encode(payload.toString(), StandardCharsets.UTF_8),
                 MediaType.APPLICATION_FORM_URLENCODED_VALUE).andExpect(status().isOk());
     }
 
-    /** Asks for an issue; returns the pending id. Nothing has been created yet. */
+    /** Asks for an issue; returns the turn id (the batch's buttons carry it). Nothing has been created yet. */
     private long askForIssue() throws Exception {
         ScriptedModel.createIssue = true;
         event("EvC" + System.nanoTime(), mention("CPUB", "U1", "900.1", "file an issue: fix login"));
-        return jdbc.sql("SELECT id FROM pending_call").query(Long.class).single();
+        return jdbc.sql("SELECT turn_id FROM pending_call").query(Long.class).single();
     }
 
     private static List<FakeMcpServer.Call> creates() {
         return tools0.calls.stream().filter(c -> c.tool().equals("linear_create_issue")).toList();
     }
 
+    private static List<String> ephemerals() {
+        return slack.calls("chat.postEphemeral").stream().map(c -> c.body().get("text").getAsString()).toList();
+    }
+
+    /** The "sub" claim of an X-Zer0-Identity token (signature checks are SlackIdentityTest's job). */
+    private static String subject(String jwt) {
+        String payload = new String(java.util.Base64.getUrlDecoder().decode(jwt.split("\\.")[1]), StandardCharsets.UTF_8);
+        return JsonParser.parseString(payload).getAsJsonObject().get("sub").getAsString();
+    }
+
     @Test
-    void anActionNeedsConfirmationAndConfirmRunsItOnceWithZer0sContext() throws Exception {
-        long id = askForIssue();
+    void anActionNeedsConfirmationAndConfirmRunsItOnceWithResultsOnTheSameCard() throws Exception {
+        long turn = askForIssue();
 
         assertThat(creates()).isEmpty(); // the model could not run it
-        var updates = slack.calls("chat.update");
-        String blocks = updates.get(updates.size() - 1).body().get("blocks").toString();
+        String blocks = cardBlocks();
         assertThat(blocks).contains("Create Linear issue").contains("Engineering").contains("Fix login")
-                .contains("zer0_confirm").contains("zer0_cancel").contains("\"value\":\"" + id + "\"");
-        var row = jdbc.sql("SELECT status, requested_by, arguments::text AS a FROM pending_call").query().singleRow();
+                .contains("zer0_confirm_all").contains("zer0_cancel_all").contains("\"value\":\"" + turn + "\"")
+                .contains("\"text\":\"Confirm\"");
+        var row = jdbc.sql("SELECT status, requested_by, position, decided_by FROM pending_call").query().singleRow();
         assertThat(row.get("status")).isEqualTo("PENDING");
         assertThat(row.get("requested_by")).isEqualTo("U1");
+        assertThat(row.get("position")).isEqualTo(0);
+        assertThat(row.get("decided_by")).isNull();
+        String cardTs = card().get("ts").getAsString();
 
-        click("U1", "zer0_confirm", id);
-        click("U1", "zer0_confirm", id); // a double click
+        click("U1", "zer0_confirm_all", turn);
+        click("U1", "zer0_confirm_all", turn); // a double click
 
         assertThat(creates()).hasSize(1);
         JsonObject args = creates().get(0).arguments();
         assertThat(args.get("asker_slack_id").getAsString()).isEqualTo("U1"); // not the model's UEVIL
         assertThat(args.get("team").getAsString()).isEqualTo("Engineering");
-        var posted = slack.calls("chat.postMessage");
-        var last = posted.get(posted.size() - 1).body();
-        assertThat(last.get("text").getAsString()).isEqualTo("✅ Done: <https://linear.example/ENG-7|ENG-7>");
-        assertThat(last.get("thread_ts").getAsString()).isEqualTo("900.1");
-        assertThat(slack.calls("chat.postEphemeral")).hasSize(1).allMatch(c -> c.body().get("text").getAsString()
-                .contains("already handled"));
-        var after = jdbc.sql("SELECT status, result_url FROM pending_call").query().singleRow();
+        // The result is on the card itself, not a new message (SMA-189): only "Thinking…" was ever posted.
+        assertThat(slack.calls("chat.postMessage")).hasSize(1);
+        assertThat(card().get("ts").getAsString()).isEqualTo(cardTs);
+        assertThat(cardBlocks()).contains("✅ <https://linear.example/ENG-7|ENG-7>").contains("Confirmed by <@U1>.")
+                .doesNotContain("zer0_confirm_all").contains("I'll file that in Engineering").contains("zer0_feedback_up");
+        assertThat(ephemerals()).singleElement().satisfies(t -> assertThat(t).contains("already handled"));
+        var after = jdbc.sql("SELECT status, result_url, decided_by FROM pending_call").query().singleRow();
         assertThat(after.get("status")).isEqualTo("DONE");
         assertThat(after.get("result_url")).isEqualTo("https://linear.example/ENG-7");
+        assertThat(after.get("decided_by")).isEqualTo("U1");
     }
 
     @Test
-    void aFailedActionIsReportedAndRecorded() throws Exception {
-        long id = askForIssue();
+    void aFailedActionIsReportedOnTheCardAndRecorded() throws Exception {
+        long turn = askForIssue();
         tools0.results = call -> FakeMcpServer.result(JsonParser.parseString("{\"error\":\"Team <x> not found\"}")
                 .getAsJsonObject(), true);
 
-        click("U1", "zer0_confirm", id);
+        click("U1", "zer0_confirm_all", turn);
 
-        var posted = slack.calls("chat.postMessage");
-        assertThat(posted.get(posted.size() - 1).body().get("text").getAsString()).startsWith("❌ Couldn't do it:")
-                .contains("Team &lt;x&gt; not found");
+        assertThat(cardBlocks()).contains("❌ *Create Linear issue*").contains("Team &lt;x&gt; not found");
+        assertThat(slack.calls("chat.postMessage")).hasSize(1);
         assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("FAILED");
     }
 
     @Test
-    void onlyThePersonWhoAskedMayDecide() throws Exception {
-        long id = askForIssue();
+    void anyTeammateMayConfirmAndTheCallRunsAsThePersonWhoPressed() throws Exception {
+        long turn = askForIssue();
 
-        click("U2", "zer0_confirm", id);
-        click("U2", "zer0_cancel", id);
+        click("U2", "zer0_confirm_all", turn);
 
-        assertThat(creates()).isEmpty();
-        assertThat(slack.calls("chat.postEphemeral")).hasSize(2).allMatch(c -> c.body().get("text").getAsString()
-                .equals("Only <@U1> can confirm this.") || c.body().get("text").getAsString().equals("Only <@U1> can cancel this."));
-        assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("PENDING");
+        assertThat(creates()).singleElement().satisfies(c ->
+                assertThat(c.arguments().get("asker_slack_id").getAsString()).isEqualTo("U2"));
+        assertThat(cardBlocks()).contains("Confirmed by <@U2>.");
+        var row = jdbc.sql("SELECT status, requested_by, decided_by FROM pending_call").query().singleRow();
+        assertThat(row.get("status")).isEqualTo("DONE");
+        assertThat(row.get("requested_by")).isEqualTo("U1");
+        assertThat(row.get("decided_by")).isEqualTo("U2");
     }
 
     @Test
-    void aRequestOlderThanAnHourExpiresAndIsNotRun() throws Exception {
-        long id = askForIssue();
-        jdbc.sql("UPDATE pending_call SET created_at = now() - interval '61 minutes'").update();
+    void aBatchIsOneConfirmAllThatRunsEveryCallInOrderOnceWithProgressOnTheCard() throws Exception {
+        ScriptedModel.batch = 3;
+        event("EvBatch1", mention("CPUB", "U1", "910.1", "file these three"));
+        long turn = jdbc.sql("SELECT DISTINCT turn_id FROM pending_call").query(Long.class).single();
+        assertThat(jdbc.sql("SELECT position FROM pending_call ORDER BY id").query(Integer.class).list())
+                .containsExactly(0, 1, 2);
+        assertThat(cardBlocks()).contains("\"text\":\"Confirm all (3)\"").contains("1. *Create Linear issue*")
+                .contains("Fix 3");
+        int before = slack.calls("chat.update").size();
 
-        click("U1", "zer0_confirm", id);
+        // Two presses at the same moment: the batch is claimed once.
+        var first = java.util.concurrent.CompletableFuture.runAsync(() -> {
+            try {
+                click("U2", "zer0_confirm_all", turn);
+            } catch (Exception e) {
+                throw new IllegalStateException(e);
+            }
+        });
+        click("U3", "zer0_confirm_all", turn);
+        first.get(30, java.util.concurrent.TimeUnit.SECONDS);
+
+        assertThat(creates()).extracting(c -> c.arguments().get("title").getAsString())
+                .containsExactly("Fix 1", "Fix 2", "Fix 3");
+        String pressedBy = jdbc.sql("SELECT DISTINCT decided_by FROM pending_call").query(String.class).single();
+        assertThat(creates()).allSatisfy(c ->
+                assertThat(c.arguments().get("asker_slack_id").getAsString()).isEqualTo(pressedBy));
+        var updates = slack.calls("chat.update").subList(before, slack.calls("chat.update").size()).stream()
+                .map(c -> c.body().get("blocks").toString()).toList();
+        assertThat(updates).anySatisfy(b -> assertThat(b).contains("Creating 1/3…"))
+                .anySatisfy(b -> assertThat(b).contains("Creating 2/3…"))
+                .anySatisfy(b -> assertThat(b).contains("Creating 3/3…"));
+        String done = cardBlocks();
+        assertThat(done.split("✅", -1)).hasSize(4);
+        assertThat(done).contains("Confirmed by <@" + pressedBy + ">.").doesNotContain("Creating 3/3")
+                .doesNotContain("zer0_confirm_all");
+        assertThat(ephemerals()).singleElement().satisfies(t -> assertThat(t).contains("already handled"));
+        assertThat(jdbc.sql("SELECT count(*) FROM pending_call WHERE status = 'DONE'").query(Long.class).single())
+                .isEqualTo(3L);
+        assertThat(slack.calls("chat.postMessage")).hasSize(1);
+    }
+
+    @Test
+    void aTeammateWithoutEditorIsToldSoAndTheBatchWaitsForOneWhoHasIt() throws Exception {
+        String boss = com.zer0.support.IdentityData.user(jdbc, "boss@smalltech.in");
+        com.zer0.support.IdentityData.member(jdbc, "smalltech", boss, "owner");
+        jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T1', 'smalltech') ON CONFLICT DO NOTHING").update();
+        java.util.function.BiFunction<String, String, String> linked = (slackUser, role) -> {
+            String id = com.zer0.support.IdentityData.user(jdbc, slackUser.toLowerCase() + "@smalltech.in");
+            com.zer0.support.IdentityData.member(jdbc, "smalltech", id, "member");
+            com.zer0.support.IdentityData.role(jdbc, "smalltech", id, "tools0", role);
+            jdbc.sql("INSERT INTO slack_user_link (team_id, slack_user_id, user_id) VALUES ('T1', ?, ?)").param(slackUser)
+                    .param(id).update();
+            return id;
+        };
+        linked.apply("UBASK", "editor");
+        linked.apply("UBVIEW", "viewer");
+        String editor = linked.apply("UBEDIT", "editor");
+        ScriptedModel.batch = 2;
+        event("EvRole1", mention("CPUB", "UBASK", "920.1", "file these two"));
+        long turn = jdbc.sql("SELECT DISTINCT turn_id FROM pending_call").query(Long.class).single();
+
+        click("UBVIEW", "zer0_confirm_all", turn);
+        click("UBVIEW", "zer0_cancel_all", turn);
 
         assertThat(creates()).isEmpty();
-        assertThat(slack.calls("chat.postEphemeral")).singleElement().matches(c -> c.body().get("text").getAsString()
-                .contains("expired"));
+        assertThat(ephemerals()).hasSize(2).allSatisfy(t -> assertThat(t).startsWith("You need editor access to tools0"));
+        assertThat(jdbc.sql("SELECT DISTINCT status FROM pending_call").query(String.class).single()).isEqualTo("PENDING");
+        assertThat(cardBlocks()).contains("Confirm all (2)");
+
+        click("UBEDIT", "zer0_confirm_all", turn);
+
+        assertThat(creates()).hasSize(2).allSatisfy(c -> {
+            assertThat(subject(c.identity())).isEqualTo(editor); // the identity of the person who pressed
+            assertThat(c.arguments().get("asker_slack_id").getAsString()).isEqualTo("UBEDIT");
+        });
+        assertThat(cardBlocks()).contains("Confirmed by <@UBEDIT>.");
+    }
+
+    @Test
+    void aBatchOlderThanAnHourExpiresAndIsNotRun() throws Exception {
+        long turn = askForIssue();
+        jdbc.sql("UPDATE pending_call SET created_at = now() - interval '61 minutes'").update();
+
+        click("U1", "zer0_confirm_all", turn);
+        click("U1", "zer0_confirm_all", turn);
+
+        assertThat(creates()).isEmpty();
+        assertThat(ephemerals()).hasSize(2).allSatisfy(t -> assertThat(t).contains("expired"));
+        assertThat(cardBlocks()).contains("Expired").doesNotContain("zer0_confirm_all");
         assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("EXPIRED");
     }
 
     @Test
-    void cancelRunsNothingAndSaysSoPrivately() throws Exception {
-        long id = askForIssue();
+    void cancelRunsNothingAndSaysWhoCancelledOnTheCard() throws Exception {
+        long turn = askForIssue();
 
-        click("U1", "zer0_cancel", id);
-        click("U1", "zer0_confirm", id); // too late
+        click("U2", "zer0_cancel_all", turn);
+        click("U1", "zer0_confirm_all", turn); // too late
 
         assertThat(creates()).isEmpty();
-        assertThat(slack.calls("chat.postEphemeral").get(0).body().get("text").getAsString()).isEqualTo("Cancelled.");
+        assertThat(cardBlocks()).contains("Cancelled by <@U2>").doesNotContain("zer0_confirm_all");
+        assertThat(ephemerals()).singleElement().satisfies(t -> assertThat(t).contains("already handled"));
+        var row = jdbc.sql("SELECT status, decided_by FROM pending_call").query().singleRow();
+        assertThat(row.get("status")).isEqualTo("CANCELLED");
+        assertThat(row.get("decided_by")).isEqualTo("U2");
+    }
+
+    @Test
+    void aPressForAnUnknownOrMalformedBatchDoesNothing() throws Exception {
+        long turn = askForIssue();
+
+        click("U1", "zer0_confirm_all", turn + 1000);
+        send("/slack/interactions", "payload=" + URLEncoder.encode("{\"type\":\"block_actions\",\"user\":{\"id\":\"U1\"},"
+                + "\"channel\":{\"id\":\"CPUB\"},\"actions\":[{\"action_id\":\"zer0_confirm_all\",\"value\":\"x\"}]}",
+                StandardCharsets.UTF_8), MediaType.APPLICATION_FORM_URLENCODED_VALUE).andExpect(status().isOk());
+
+        assertThat(creates()).isEmpty();
+        assertThat(ephemerals()).singleElement().satisfies(t -> assertThat(t).contains("already handled"));
+        assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("PENDING");
+    }
+
+    @Test
+    void anOldCardsPerActionButtonsStillWorkAndUpdateTheCard() throws Exception {
+        long turn = askForIssue();
+        // A row and card from before Phase 7: no position, one Confirm / Cancel per action valued with its id.
+        jdbc.sql("UPDATE pending_call SET position = NULL").update();
+        long id = jdbc.sql("SELECT id FROM pending_call").query(Long.class).single();
+        slack.calls.clear();
+        String oldCard = "[{\"type\":\"section\",\"block_id\":\"x1\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"Filing it.\"}},"
+                + "{\"type\":\"section\",\"block_id\":\"x2\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*Create Linear issue*\"}},"
+                + "{\"type\":\"actions\",\"block_id\":\"zer0_pending_" + id + "\",\"elements\":[]},"
+                + "{\"type\":\"actions\",\"block_id\":\"zer0_feedback\",\"elements\":[]}]";
+        slack.calls.add(new FakeSlackServer.Call("chat.update", JsonParser.parseString(
+                "{\"ts\":\"" + jdbc.sql("SELECT reply_ts FROM turn WHERE id = ?").param(turn).query(String.class).single()
+                        + "\",\"text\":\"Filing it.\",\"blocks\":" + oldCard + "}").getAsJsonObject()));
+
+        click("U2", "zer0_confirm", id);
+        click("U2", "zer0_confirm", id);
+
+        assertThat(creates()).hasSize(1);
+        assertThat(cardBlocks()).contains("Filing it.").contains("✅ <https://linear.example/ENG-7|ENG-7>")
+                .contains("Confirmed by <@U2>.").doesNotContain("zer0_pending_" + id).doesNotContain("*Create Linear issue*");
+        assertThat(ephemerals()).singleElement().satisfies(t -> assertThat(t).contains("already handled"));
+        assertThat(slack.calls("chat.postMessage")).isEmpty();
+        assertThat(jdbc.sql("SELECT decided_by FROM pending_call").query(String.class).single()).isEqualTo("U2");
+    }
+
+    @Test
+    void anOldCancelButtonWithoutTheMessageInThePayloadStillCancels() throws Exception {
+        askForIssue();
+        long id = jdbc.sql("SELECT id FROM pending_call").query(Long.class).single();
+
+        click("U1", "zer0_cancel", id, false);
+
+        assertThat(creates()).isEmpty();
+        // Slack did not send the message: the card is rebuilt from the logged reply.
+        assertThat(cardBlocks()).contains("I'll file that in Engineering").contains("Cancelled by <@U1>");
         assertThat(jdbc.sql("SELECT status FROM pending_call").query(String.class).single()).isEqualTo("CANCELLED");
+    }
+
+    @Test
+    void aSmallWriteRunsAtOnceAndIsListedAsDoneUnderTheReply() throws Exception {
+        ScriptedModel.directWrite = true;
+
+        event("EvDone1", mention("CPUB", "U1", "930.1", "note it"));
+
+        assertThat(tools0.calls.stream().filter(c -> c.tool().equals("mystery_tool"))).hasSize(1);
+        assertThat(jdbc.sql("SELECT count(*) FROM pending_call").query(Long.class).single()).isZero();
+        assertThat(cardBlocks()).contains("Done:").contains("zer0_done").doesNotContain("zer0_confirm");
     }
 
     @Test
@@ -757,5 +979,30 @@ class SlackFlowTest {
         assertThat(statuses.get(0)).contains("tools0").doesNotContain("step");
         assertThat(statuses.get(1)).contains("tools0").contains("step 2");
         assertThat(updates.get(updates.size() - 1).body().get("blocks").toString()).contains("21 days");
+    }
+
+    @Test
+    void aTagOfAnotherUserWhoseIdStartsWithZer0sIsNotAMentionOfZer0() throws Exception {
+        saiAsks("3000.1");
+        // UZER01 is someone else: the message copy is decided on (not dropped as Zer0's app_mention duplicate) and
+        // it tags another person, so Zer0 stays silent and logs it.
+        event("EvM1", message("CPUB", "USAI", "3000.3", "3000.1", "<@" + FakeSlackServer.BOT + "1> can you check this?"));
+
+        assertThat(slack.calls("chat.postMessage")).hasSize(1);
+        assertThat(slack.calls("reactions.add")).isEmpty();
+        assertThat(turns()).extracting(r -> r.get("outcome")).containsExactly("REPLIED", "SILENT");
+    }
+
+    @Test
+    void aThreadWhereZer0OnlyReactedIsNotReadFromSlack() throws Exception {
+        event("EvR1", mentionEvent("CPUB", "USAI", "3100.2", "3100.1", "FYI <@" + FakeSlackServer.BOT + ">"));
+        assertThat(slack.reactions).hasSize(1); // 👀 only, logged as a decision row
+        int reads = slack.calls("conversations.replies").size();
+
+        event("EvR2", message("CPUB", "UVAR", "3100.3", "3100.1", "ok, looking at it now"));
+
+        assertThat(slack.calls("conversations.replies")).hasSize(reads);
+        assertThat(slack.calls("chat.postMessage")).isEmpty();
+        assertThat(ScriptedModel.judgeInputs).isEmpty();
     }
 }

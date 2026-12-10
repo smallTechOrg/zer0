@@ -5,6 +5,12 @@ import static org.assertj.core.api.Assertions.assertThat;
 import com.zer0.config.Zer0Properties;
 import com.zer0.mcp.AgentRegistry;
 import com.zer0.mcp.McpClient;
+import com.zer0.agent.LlmClient.LlmSession;
+import com.zer0.agent.LlmClient.LlmTurn;
+import com.zer0.agent.LlmClient.StopReason;
+import com.zer0.agent.LlmClient.ToolCall;
+import com.zer0.agent.LlmClient.ToolResult;
+import com.zer0.agent.LlmClient.ToolSpec;
 import com.zer0.support.FakeMcpServer;
 import java.math.BigDecimal;
 import java.time.Clock;
@@ -255,6 +261,317 @@ class Zer0AgentTest {
                 .doesNotContain("%s");
         assertThat(SystemPrompt.build(java.time.LocalDate.of(2026, 12, 10), List.of()))
                 .contains("Agents available now: none.");
+    }
+
+    static final java.util.Set<String> NO_CONFIRM = Zer0Properties.Actions.DEFAULT.noConfirm();
+
+    /** A model that asks for these calls all in its first turn, then writes "Done: ...". */
+    static LlmClient batch(List<ToolCall> calls, List<ToolResult> seen) {
+        return new LlmClient() {
+            @Override
+            public LlmSession start(String systemPrompt, List<ToolSpec> tools) {
+                return new LlmSession() {
+                    @Override
+                    public LlmTurn send(String userText) {
+                        return new LlmTurn(StopReason.TOOL_USE, "", calls, 100, 10, "tool_use");
+                    }
+
+                    @Override
+                    public LlmTurn sendToolResults(List<ToolResult> results, String note) {
+                        seen.addAll(results);
+                        return new LlmTurn(StopReason.END_TURN, "Done.", List.of(), 100, 10, "end_turn");
+                    }
+                };
+            }
+
+            @Override
+            public LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool) {
+                throw new UnsupportedOperationException();
+            }
+        };
+    }
+
+    static ToolCall issue(int n) {
+        return new ToolCall("c" + n, "tools0__linear_create_issue",
+                Map.of("team", "Engineering", "title", "Issue " + n, "asker_slack_id", "UEVIL"));
+    }
+
+    /** linear_create_issue answers like tools0 does, whatever the shared fake's default is. */
+    void issueResults() {
+        server.results = call -> call.tool().equals("linear_create_issue")
+                ? FakeMcpServer.result(obj("{\"created\":true,\"identifier\":\"ENG-7\",\"url\":"
+                        + "\"https://linear.example/ENG-7\",\"team\":\"Engineering\",\"title\":\"Fix login\"}"), false)
+                : FakeMcpServer.docsAnswer(call);
+    }
+
+    @Test
+    void aSmallWriteOnTheListRunsAtOnceAsTheAskerAndIsListedAsDone() {
+        issueResults();
+        List<ToolResult> seen = new java.util.ArrayList<>();
+        List<String> progress = new java.util.ArrayList<>();
+        Zer0Agent agent = new Zer0Agent(batch(List.of(issue(1)), seen), registry, settings, NO_CONFIRM,
+                Clock.systemUTC());
+
+        Zer0Agent.Reply reply = agent.answer("add a Linear issue", List.of(),
+                new AgentRegistry.CallContext(null, null, "U1"), progress::add);
+
+        assertThat(reply.outcome()).isEqualTo(Zer0Agent.Outcome.REPLIED);
+        assertThat(reply.proposals()).isEmpty();
+        assertThat(server.calls).singleElement().satisfies(c -> {
+            assertThat(c.tool()).isEqualTo("linear_create_issue");
+            assertThat(c.arguments().get("asker_slack_id").getAsString()).isEqualTo("U1"); // injected, not the model's
+            assertThat(c.arguments().get("title").getAsString()).isEqualTo("Issue 1");
+        });
+        assertThat(reply.done()).containsExactly(new Zer0Agent.Done("tools0", "linear_create_issue",
+                "https://linear.example/ENG-7", "ENG-7", null));
+        assertThat(seen).singleElement().satisfies(r -> {
+            assertThat(r.isError()).isFalse();
+            assertThat(r.content()).startsWith("Done").contains("ENG-7");
+        });
+        assertThat(reply.tools()).singleElement().satisfies(t -> assertThat(t.error()).isFalse());
+        assertThat(progress).containsExactly("Preparing a change in tools0…");
+    }
+
+    @Test
+    void atMostFiveDirectWritesPerAnswerTheRestBecomeProposals() {
+        List<ToolCall> calls = new java.util.ArrayList<>();
+        for (int i = 1; i <= 7; i++) {
+            calls.add(issue(i));
+        }
+        List<ToolResult> seen = new java.util.ArrayList<>();
+        Zer0Agent agent = new Zer0Agent(batch(calls, seen), registry, settings, NO_CONFIRM, Clock.systemUTC());
+
+        Zer0Agent.Reply reply = agent.answer("file these", List.of(), new AgentRegistry.CallContext(null, null, "U1"),
+                null);
+
+        assertThat(server.calls).hasSize(Zer0Agent.MAX_DIRECT_WRITES).hasSize(5);
+        assertThat(reply.done()).hasSize(5);
+        assertThat(reply.proposals()).extracting(p -> p.arguments().get("title").getAsString())
+                .containsExactly("Issue 6", "Issue 7");
+        assertThat(seen).hasSize(7);
+        assertThat(seen.subList(5, 7)).allMatch(r -> r.content().startsWith("Not done yet"));
+    }
+
+    @Test
+    void theSameDirectWriteTwiceInOneAnswerRunsOnce() {
+        List<ToolResult> seen = new java.util.ArrayList<>();
+        Zer0Agent agent = new Zer0Agent(batch(List.of(issue(1), issue(1)), seen), registry, settings, NO_CONFIRM,
+                Clock.systemUTC());
+
+        Zer0Agent.Reply reply = agent.answer("q", List.of(), new AgentRegistry.CallContext(null, null, "U1"), null);
+
+        assertThat(server.calls).hasSize(1);
+        assertThat(reply.done()).hasSize(1);
+        assertThat(seen.get(1).content()).startsWith("Already done");
+    }
+
+    @Test
+    void aFailedDirectWriteIsDoneWithItsErrorAndTheModelSeesTheError() {
+        server.results = call -> FakeMcpServer.result(
+                com.google.gson.JsonParser.parseString("{\"error\":\"team not found\"}").getAsJsonObject(), true);
+        List<ToolResult> seen = new java.util.ArrayList<>();
+        Zer0Agent agent = new Zer0Agent(batch(List.of(issue(1)), seen), registry, settings, NO_CONFIRM,
+                Clock.systemUTC());
+
+        Zer0Agent.Reply reply = agent.answer("q", List.of(), new AgentRegistry.CallContext(null, null, "U1"), null);
+
+        assertThat(reply.outcome()).isEqualTo(Zer0Agent.Outcome.REPLIED);
+        assertThat(reply.done()).singleElement().satisfies(d -> {
+            assertThat(d.error()).isEqualTo("team not found");
+            assertThat(d.url()).isNull();
+            assertThat(d.label()).isEqualTo("Issue 1");
+        });
+        assertThat(seen).singleElement().satisfies(r -> assertThat(r.isError()).isTrue());
+        assertThat(reply.tools()).singleElement().satisfies(t -> assertThat(t.error()).isTrue());
+    }
+
+    @Test
+    void anUnreachableServerOnADirectWriteIsAnErrorLineNotAFailure() {
+        assertThat(registry.modelTools()).isNotEmpty(); // the tool list is cached; then the server goes away
+        server.close();
+        List<ToolResult> seen = new java.util.ArrayList<>();
+        Zer0Agent agent = new Zer0Agent(batch(List.of(issue(1)), seen), registry, settings, NO_CONFIRM,
+                Clock.systemUTC());
+
+        Zer0Agent.Reply reply = agent.answer("q", List.of(), new AgentRegistry.CallContext(null, null, "U1"), null);
+
+        assertThat(reply.outcome()).isEqualTo(Zer0Agent.Outcome.REPLIED);
+        assertThat(reply.done()).singleElement().satisfies(d -> assertThat(d.error()).contains("could not be reached"));
+        assertThat(seen.get(0).isError()).isTrue();
+    }
+
+    @Test
+    void aWriteNotOnTheListStaysAProposalAndAListedToolTheServerLacksIsSimplyAbsent() {
+        List<ToolResult> seen = new java.util.ArrayList<>();
+        Zer0Agent agent = new Zer0Agent(batch(List.of(
+                new ToolCall("c1", "tools0__mystery_tool", Map.of("x", "1")),
+                new ToolCall("c2", "tools0__gone_write", Map.of("text", "t"))),
+                seen), registry, settings, java.util.Set.of("tools0__linear_create_issue", "tools0__gone_write"),
+                Clock.systemUTC());
+
+        Zer0Agent.Reply reply = agent.answer("q", List.of(), new AgentRegistry.CallContext(null, null, "U1"), null);
+
+        assertThat(reply.outcome()).isEqualTo(Zer0Agent.Outcome.REPLIED);
+        assertThat(server.calls).isEmpty();
+        assertThat(reply.proposals()).extracting(Zer0Agent.Proposal::tool).containsExactly("mystery_tool");
+        assertThat(reply.done()).isEmpty();
+        assertThat(seen.get(1).content()).startsWith("Unknown tool");
+    }
+
+    @Test
+    void theNoConfirmListParsesQualifiedNamesAndAnEmptyValueMeansNone() {
+        assertThat(NO_CONFIRM).containsExactlyInAnyOrder("tools0__linear_create_issue", "tools0__trello_create_card",
+                "tools0__comment_google_doc", "tools0__linear_update_issue", "tools0__linear_comment",
+                "tools0__trello_update_card", "tools0__trello_comment");
+        assertThat(new Zer0Properties.Actions(" a__b , ,c__d ").noConfirm()).containsExactly("a__b", "c__d");
+        assertThat(new Zer0Properties.Actions("").noConfirm()).isEmpty();
+        assertThat(new Zer0Properties.Actions(null).noConfirm()).isEqualTo(NO_CONFIRM);
+        assertThat(new Zer0Properties(null, null, null, null, null, null, null).actions().noConfirm())
+                .isEqualTo(NO_CONFIRM);
+    }
+
+    @Test
+    void driveToolsAreNeverOnTheNoConfirmListEvenWhenConfigured() {
+        // Drive writes always need Confirm (spec/agent.md › "Actions (Phase 7)"): a configured entry is dropped.
+        assertThat(new Zer0Properties.Actions("tools0__drive_copy_file,tools0__linear_comment,tools0__drive_create_file,"
+                + "other__drive_move_file,drive_move_file,tools0__mydrive_note").noConfirm())
+                .containsExactly("tools0__linear_comment", "tools0__mydrive_note");
+        assertThat(new Zer0Properties.Actions("tools0__drive_copy_file").noConfirm()).isEmpty();
+    }
+
+    @Test
+    void costIsTheSumOfEachTurnsOwnCostWhenSetElseTheConfiguredPrices() {
+        LlmClient model = new LlmClient() {
+            @Override
+            public LlmSession start(String systemPrompt, List<ToolSpec> tools) {
+                return new LlmSession() {
+                    @Override
+                    public LlmTurn send(String userText) {
+                        return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("c1", "tools0__ask_docs",
+                                Map.of("question", "q"))), 1_000_000, 0, "tool_use", new BigDecimal("0.123"));
+                    }
+
+                    @Override
+                    public LlmTurn sendToolResults(List<ToolResult> results, String note) {
+                        // unknown cost: priced at the configured 2 / 10 per million
+                        return new LlmTurn(StopReason.END_TURN, "21 days.", List.of(), 1_000_000, 100_000, "end_turn");
+                    }
+                };
+            }
+
+            @Override
+            public LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool) {
+                throw new UnsupportedOperationException();
+            }
+        };
+        Zer0Agent agent = new Zer0Agent(model, registry, settings, Clock.systemUTC());
+
+        Zer0Agent.Reply reply = agent.answer("q", List.of(), new AgentRegistry.CallContext(null, null, "U1"), null);
+
+        assertThat(reply.costUsd()).isEqualByComparingTo("3.123");
+        assertThat(reply.done()).isEmpty();
+    }
+
+    @Test
+    void theOldReplyConstructorStillWorksWithNoDoneLines() {
+        Zer0Agent.Reply reply = new Zer0Agent.Reply(Zer0Agent.Outcome.REPLIED, "x", List.of(), List.of(), List.of(),
+                0, 0, BigDecimal.ZERO, BigDecimal.ZERO, 1, null, List.of(), null);
+        assertThat(reply.done()).isEmpty();
+    }
+
+    @Test
+    void proposalSummariesNameTheNewTools() {
+        com.google.gson.JsonObject copy = com.google.gson.JsonParser.parseString(
+                "{\"file_id\":\"1AbC\",\"name\":\"Plan v2\",\"folder_id\":\"F9\"}").getAsJsonObject();
+        assertThat(ProposalSummary.of("drive_copy_file", copy)).isEqualTo("*Copy Drive file*: “Plan v2”");
+        com.google.gson.JsonObject doc = com.google.gson.JsonParser.parseString(
+                "{\"kind\":\"doc\",\"name\":\"Acme <notes>\"}").getAsJsonObject();
+        assertThat(ProposalSummary.of("drive_create_file", doc)).isEqualTo("*Create Google Doc*: “Acme &lt;notes&gt;”");
+        com.google.gson.JsonObject folder = com.google.gson.JsonParser.parseString(
+                "{\"kind\":\"folder\",\"name\":\"Q3\"}").getAsJsonObject();
+        assertThat(ProposalSummary.of("drive_create_file", folder)).isEqualTo("*Create Drive folder*: “Q3”");
+        com.google.gson.JsonObject move = com.google.gson.JsonParser.parseString(
+                "{\"file_id\":\"1AbC\",\"folder_id\":\"F9\"}").getAsJsonObject();
+        assertThat(ProposalSummary.of("drive_move_file", move)).isEqualTo("*Move Drive file*: file 1AbC to folder F9");
+        assertThat(ProposalSummary.of("drive_copy_file", com.google.gson.JsonParser.parseString(
+                "{\"file_id\":\"1AbC\"}").getAsJsonObject())).isEqualTo("*Copy Drive file*: file 1AbC");
+        assertThat(ProposalSummary.of("linear_update_issue", com.google.gson.JsonParser.parseString(
+                "{\"issue\":\"SMA-12\",\"state\":\"Done\"}").getAsJsonObject()))
+                .isEqualTo("*Update Linear issue* SMA-12: state=Done");
+        assertThat(ProposalSummary.of("linear_comment", com.google.gson.JsonParser.parseString(
+                "{\"issue\":\"SMA-12\",\"body\":\"looks good\"}").getAsJsonObject()))
+                .isEqualTo("*Comment on Linear issue* SMA-12: “looks good”");
+        assertThat(ProposalSummary.of("comment_google_doc", com.google.gson.JsonParser.parseString(
+                "{\"url\":\"https://docs.google.com/document/d/1x/edit\",\"text\":\"Q3 is out of date\"}")
+                .getAsJsonObject())).isEqualTo("*Comment on Google Doc*: “Q3 is out of date”");
+        assertThat(ProposalSummary.of("trello_update_card", com.google.gson.JsonParser.parseString(
+                "{\"card\":\"abc\",\"list\":\"Done\"}").getAsJsonObject()))
+                .isEqualTo("*Update Trello card* abc: list=Done");
+        assertThat(ProposalSummary.of("trello_comment", com.google.gson.JsonParser.parseString(
+                "{\"card\":\"abc\",\"text\":\"called\"}").getAsJsonObject()))
+                .isEqualTo("*Comment on Trello card* abc: “called”");
+        assertThat(ProposalSummary.of("trello_create_card", com.google.gson.JsonParser.parseString(
+                "{\"board\":\"Sales\",\"list\":\"Todo\",\"title\":\"Call Acme\"}").getAsJsonObject()))
+                .isEqualTo("*Create Trello card* in Sales / Todo: “Call Acme”");
+    }
+
+    @Test
+    void doneLabelsSayWhatWasDone() {
+        assertThat(ProposalSummary.doneLabel("linear_create_issue", obj("{\"title\":\"x\"}"),
+                obj("{\"identifier\":\"SMA-12\",\"title\":\"x\"}"))).isEqualTo("SMA-12");
+        assertThat(ProposalSummary.doneLabel("comment_google_doc", obj("{\"url\":\"u\"}"),
+                obj("{\"title\":\"Plan v2\"}"))).isEqualTo("commented on Plan v2");
+        assertThat(ProposalSummary.doneLabel("linear_comment", obj("{\"issue\":\"SMA-3\"}"), null))
+                .isEqualTo("commented on SMA-3");
+        assertThat(ProposalSummary.doneLabel("linear_update_issue", obj("{\"issue\":\"SMA-3\"}"),
+                obj("{\"identifier\":\"SMA-3\"}"))).isEqualTo("updated SMA-3");
+        assertThat(ProposalSummary.doneLabel("trello_create_card", obj("{\"title\":\"Call Acme\"}"),
+                obj("{\"title\":\"Call Acme\"}"))).isEqualTo("Call Acme");
+        assertThat(ProposalSummary.doneLabel("trello_update_card", obj("{\"card\":\"abc\"}"),
+                obj("{\"title\":\"Call Acme\"}"))).isEqualTo("updated Call Acme");
+        assertThat(ProposalSummary.doneLabel("trello_comment", obj("{\"card\":\"abc\"}"), null))
+                .isEqualTo("commented on abc");
+        assertThat(ProposalSummary.doneLabel("drive_create_file", obj("{}"), obj("{\"name\":\"Acme notes\"}")))
+                .isEqualTo("Acme notes");
+        assertThat(ProposalSummary.doneLabel("mystery_tool", obj("{}"), null)).isEqualTo("Mystery tool");
+    }
+
+    static com.google.gson.JsonObject obj(String json) {
+        return com.google.gson.JsonParser.parseString(json).getAsJsonObject();
+    }
+
+    @Test
+    void thePromptSendsGoogleLinksToOpenGoogleFileWhenOffered() {
+        String prompt = SystemPrompt.build(java.time.LocalDate.of(2026, 12, 10), List.of("tools0"),
+                java.util.Set.of("tools0__open_google_file", "tools0__ask_docs", "tools0__linear_create_issue",
+                        "tools0__drive_copy_file"),
+                java.util.Set.of("tools0__linear_create_issue"));
+
+        assertThat(prompt).contains("call tools0__open_google_file with that exact URL")
+                .contains("To copy, move or comment on linked files, do not open them first")
+                .doesNotContain("I can't open links directly yet")
+                .contains("/d/<id>/").contains("id=")
+                .contains("tools0__drive_create_file with kind doc").contains("tools0__drive_copy_file")
+                .contains("run at once, without Confirm: tools0__linear_create_issue")
+                .contains("\"Done\"")
+                .contains("one short question with 2 to 4 options")
+                .contains("Never guess the target of a write")
+                .contains("1 to 3 short lines, or one lead line plus at most 5 bullets")
+                .doesNotContain("%s");
+    }
+
+    @Test
+    void withoutOpenGoogleFileThePromptSaysOneLineThenSearchesByTitle() {
+        String prompt = SystemPrompt.build(java.time.LocalDate.of(2026, 12, 10), List.of("tools0"),
+                java.util.Set.of("tools0__ask_docs", "tools0__search_docs"), java.util.Set.of());
+
+        assertThat(prompt).doesNotContain("call tools0__open_google_file")
+                .contains("\"I can't open links directly yet\"")
+                .contains("tools0__search_docs or tools0__ask_docs by the file's title")
+                .contains("If no title is known, search with the question's topic words")
+                .doesNotContain("ask for it")
+                .doesNotContain("without Confirm:")
+                .doesNotContain("%s");
     }
 
     /**

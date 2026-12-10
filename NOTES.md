@@ -16,3 +16,14 @@ Journal of friction met while building SMA-191 (Zer0 in Slack as a teammate) wit
 - Phase 6: shared working tree + parallel generators means concurrent Maven runs clash on target/; worked around with a
   mkdir-lock wrapper (scratchpad mvn-locked.sh). Generators saw transient failures from each other's half-done files.
 - Phase 6 gate VERIFIED first time (280 tests, live 9/9 on claude-haiku-5-5). Auditor nits carried into Phase 7.
+- Phase 7: spec assumed tool names (copy_google_file, create_google_doc) that tools0 does not have; it already offers
+  drive_copy_file / drive_create_file by file_id. Caught by reading tools0's spec before building; a corrective spec
+  pass was needed. Lesson: the spec-writer should read sibling repos' MCP tool lists before naming cross-repo tools.
+- Phase 7: live checks caught three prompt bugs the scripted tests could not (ask-for-title instead of search; opening
+  every link before copying; dropping the "can't open links" line). Real-model gates earn their cost.
+- Phase 7: deploy/deploy.sh still pinned Sonnet as the production default; found by grepping deploy config, not by
+  any gate. Gates do not cover deploy defaults.
+- 5-hour usage limit hit mid Phase 7 audit; resumed after reset with at most 2 sub-agents in parallel.
+- ~22:55-23:02 IST: the root session ran the Phase 6 gate in another worktree against the same zer0_test database;
+  test failures in that window may be DB clashes, not code. Root now uses zer0_test_root. Friction: parallel
+  worktrees share one test DB by default.

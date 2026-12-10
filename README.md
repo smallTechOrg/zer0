@@ -73,6 +73,56 @@ and admins, linked from `/admin/t/<tenant>`: every channel Zer0 is in or has hea
 (no intro either) and cannot be switched back from Slack. A change applies to the next message and is logged with
 the admin's Zer0 user id.
 
+## In Slack: actions
+
+**Google links:** "@Zer0 what does this say about pricing? <Google Doc link>" opens the Doc, Sheet, Slides or Drive
+file through tools0's `open_google_file`, with the asker's own Google access. Until tools0 offers that tool, Zer0 says
+in one line that it cannot open links directly yet, then finds the file by title with `search_docs` / `ask_docs`;
+nothing fails.
+
+**Small writes run at once, without Confirm:** comments (Google Doc, Linear, Trello), a new Linear issue or Trello
+card, assigning, labels, due dates, status or list moves. The reply ends with what was done and links, e.g. "Done:
+<ENG-12>, commented on <Plan v2>". At most 5 per answer; the 6th and later join the Confirm batch below. Which tools
+count as small writes is `ZER0_NO_CONFIRM_TOOLS` (qualified `agent__tool` names, comma separated; empty = every write
+needs Confirm). Default: `tools0__linear_create_issue, tools0__trello_create_card, tools0__comment_google_doc,
+tools0__linear_update_issue, tools0__linear_comment, tools0__trello_update_card, tools0__trello_comment`. A listed
+tool that tools0 does not offer yet is simply absent.
+
+**Bigger writes need one Confirm per batch:** creating or copying documents (`drive_create_file` with kind doc,
+`drive_copy_file`), moving files and anything else not on the list. All proposals of one answer form one card,
+"Confirm all (n)" / "Cancel". **Any teammate** with editor access to every agent in the batch may press it, not only
+the asker; the calls run as the person who pressed, and the card says who did. The card shows "Copying 3/8…" while it
+works, then one ✅ / ❌ line per item on the same message. For copies Zer0 takes the Drive id from each link (the part
+after `/d/`, or the `id=` parameter). Requests expire after 1 hour.
+
+**When it is unclear** which board, team or file is meant, Zer0 asks one short question with options ("Which board:
+*Sales* or *Ops*?"). It never guesses the target of a write.
+
+### Model (`/admin/models`)
+
+The model is chosen at runtime, not at deploy: https://zer0.smalltech.in/admin/models (Zer0 operators
+only; every change is logged with who made it). The default model, **claude-haiku-5-5**, does everything (answers, the addressing check, correction
+checks). Optional **reasoning model** for multi-step work: after 2 tool rounds (editable) the rest of that answer
+switches to claude-sonnet-5-5 (the default), Opus, or none. The page also holds the price per million tokens of each
+model, so `/admin/turns` shows each turn's cost from the model that produced it. Only Anthropic models through router0.
+`ZER0_LLM_MODEL` only sets the starting default; a change on the page applies to the next answer without a restart
+or redeploy.
+
+### What Zer0 needs from tools0
+
+Used as they are today: `ask_docs`, `search_docs`, `read_document`, `linear_list_teams`, `linear_create_issue`,
+`trello_list_boards`, `trello_create_card`, `drive_create_file`, `drive_copy_file`, `drive_move_file`.
+
+Still missing in tools0 (contracts in `spec/roadmap.md` › Phase 7 › Cross-repo dependencies); each acts as the person
+in `X-Zer0-Identity`, and until it ships it is simply not offered:
+
+| Tool | Unlocks |
+|---|---|
+| `open_google_file` (read-only) | answering from a pasted Docs / Sheets / Slides / Drive link |
+| `comment_google_doc` | "comment on <doc> that …" without Confirm |
+| `linear_update_issue`, `linear_comment` | assign, label, due date, status, comments on Linear issues |
+| `trello_update_card`, `trello_comment` | move, members, due date, labels, comments on Trello cards |
+
 Zer0 is also the **identity hub** (`spec/identity.md`): one Google sign-in for Zer0 and every agent. It keeps
 tenants (smallTech is the first), members and per-agent roles (viewer / editor / admin), signs the agents' users in
 over OpenID Connect, and sends a signed `X-Zer0-Identity` token with every agent call. The model is offered only
@@ -131,6 +181,7 @@ has moved, **zer0-frontend-web's GitHub Pages deployment is retired**: remove it
 ./mvnw -B verify                                  # unit + integration (fake Slack, fake MCP server, scripted model)
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # real model + real tools0
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveChannelMannersCheck   # channel manners, real model
+set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveActionsCheck          # actions, real model
 ```
 
 `ChannelMannersTest` (part of `verify`) plays the channel-manners scenarios S1–S13 of `spec/roadmap.md` (Phase 6)
@@ -139,6 +190,12 @@ plays S1, S2, S5–S11 against the real model through router0 (`ZER0_LLM_BASE_UR
 `ZER0_LLM_API_KEY` from `.env`; default model `claude-haiku-5-5`), with a fake Slack and a fake tools0, prints each
 decision and reply, and checks reply / silent / 👀 and the length limits. It costs a few cents and is skipped
 without `ZER0_LIVE=1`.
+
+`LiveActionsCheck` sends Phase 7 requests through the app with the real model (default `claude-haiku-5-5`) and a fake
+tools0 that offers the missing tools too: a Docs link is opened with `open_google_file`; with that tool left out Zer0
+says it cannot open links directly yet and answers via `search_docs` / `ask_docs`; "comment on <doc> …" and "add a
+Linear issue …" run at once without Confirm and say "Done"; "copy these 8 files to <folder>" becomes one "Confirm all
+(8)" card of 8 `drive_copy_file` proposals whose `file_id`s come from the links. Skipped without `ZER0_LIVE=1`.
 
 ## Deploy (Cloud Run, via GitHub Actions)
 
@@ -168,6 +225,8 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_AGENT_LINK_SCOPES` | variable, optional | overrides the scopes each agent offers on the agent-links page; default: each registry agent's `offers_scopes` |
 | `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`, `_ACCOUNT0`, `_INBOX0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent: `account0-zer0-client-secret`, `inbox0-zer0-client-secret`); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
+| `ZER0_LLM_MODEL` | variable, optional | the **starting** default model (default `claude-haiku-5-5`); after that the model is chosen on `/admin/models` without a redeploy |
+| `ZER0_NO_CONFIRM_TOOLS` | variable, optional | small writes that run without Confirm: qualified tool names, comma separated (default in "In Slack: actions"); empty = every write needs Confirm |
 | `ZER0_MCP_SERVERS` | local runs only | overrides the registry's MCP servers: `name=url,...` (e.g. `tools0=http://localhost:8080/mcp`) |
 | `ZER0_AGENTS_FILE` | local runs only | another registry file instead of the one in the image; `none` = no agents |
 

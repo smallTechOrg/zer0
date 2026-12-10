@@ -136,6 +136,7 @@ public class AdminPagesController {
         body.append("</ul>");
         if (operator) {
             body.append("<h2>Zer0</h2><ul><li><a href=\"/admin/agents\">Agents</a></li>")
+                    .append("<li><a href=\"/admin/models\">Models</a> <span class=\"note\">(which Claude model Zer0 uses)</span></li>")
                     .append("<li><a href=\"/admin/clients\">Agents' sign-in (OIDC clients)</a></li>")
                     .append("<li><a href=\"/admin/turns?limit=50\">Recent turns (JSON)</a></li>")
                     .append("<li><a href=\"/admin/feedback/summary\">Ratings summary (JSON)</a></li></ul>");

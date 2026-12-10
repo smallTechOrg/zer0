@@ -21,6 +21,14 @@ public interface LlmClient {
     LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool);
 
     /**
+     * {@link #oneShot(String, String, ToolSpec)} on the named model. Clients that cannot switch models ignore
+     * {@code model} and use their own (the default).
+     */
+    default LlmTurn oneShot(String model, String systemPrompt, String userText, ToolSpec tool) {
+        return oneShot(systemPrompt, userText, tool);
+    }
+
+    /**
      * Cost in USD of these tokens at the active provider's prices, or null when this client does not know (callers
      * then fall back to the Anthropic prices from the environment).
      */
@@ -49,6 +57,12 @@ public interface LlmClient {
          * {@code note}, when not null, is appended as text after the results.
          */
         LlmTurn sendToolResults(List<ToolResult> results, String note);
+
+        /**
+         * Makes every later call of this session use {@code model} (the history is kept). Clients that cannot
+         * switch models ignore it.
+         */
+        default void useModel(String model) {}
     }
 
     /**
@@ -67,7 +81,8 @@ public interface LlmClient {
 
     /**
      * One model turn. Token counts are for this turn only; input tokens include cache reads
-     * and cache writes. {@code stopDetail} is the raw stop reason or refusal category, for logs.
+     * and cache writes. {@code stopDetail} is the raw stop reason or refusal category, for logs. {@code costUsd} is this turn's cost at the price of the model that produced it, or null
+     * when the client does not know (callers then use the configured prices).
      */
     record LlmTurn(
             StopReason stopReason,
@@ -75,7 +90,20 @@ public interface LlmClient {
             List<ToolCall> toolCalls,
             long inputTokens,
             long outputTokens,
-            String stopDetail) {}
+            String stopDetail,
+            java.math.BigDecimal costUsd) {
+
+        /** A turn whose cost is not known. */
+        public LlmTurn(StopReason stopReason, String text, List<ToolCall> toolCalls, long inputTokens,
+                long outputTokens, String stopDetail) {
+            this(stopReason, text, toolCalls, inputTokens, outputTokens, stopDetail, null);
+        }
+
+        /** This turn with its cost set. */
+        public LlmTurn withCost(java.math.BigDecimal cost) {
+            return new LlmTurn(stopReason, text, toolCalls, inputTokens, outputTokens, stopDetail, cost);
+        }
+    }
 
     /** A failed model call. {@code type} names the failure, e.g. "RateLimitException (rate_limit_error, HTTP 429)". */
     class LlmException extends RuntimeException {

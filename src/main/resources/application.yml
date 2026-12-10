@@ -44,14 +44,22 @@ zer0:
     # Anthropic (default): set ZER0_ANTHROPIC_API_KEY. OpenAI-compatible (e.g. router0): set ZER0_LLM_BASE_URL,
     # ZER0_LLM_MODEL and ZER0_LLM_API_KEY; the base URL wins when both are set.
     anthropic-api-key: ${ZER0_ANTHROPIC_API_KEY:}
-    anthropic-model: ${ZER0_ANTHROPIC_MODEL:claude-sonnet-5-5}
+    # Ignored for model choice: only echoed on /health?detail=1 in Anthropic mode. The model comes from ZER0_LLM_MODEL.
+    anthropic-model: ${ZER0_ANTHROPIC_MODEL:claude-haiku-5-5}
     base-url: ${ZER0_LLM_BASE_URL:}
-    model: ${ZER0_LLM_MODEL:}
+    # The starting default model (claude-haiku-5-5), on either endpoint; an operator changes it at runtime on
+    # /admin/models.
+    model: ${ZER0_LLM_MODEL:claude-haiku-5-5}
     api-key: ${ZER0_LLM_API_KEY:}
     # USD per million tokens, for the cost of each turn and the monthly cap.
-    input-price-per-mtok: ${ZER0_INPUT_PRICE:2.00}
-    output-price-per-mtok: ${ZER0_OUTPUT_PRICE:10.00}
+    # Used only when the model client does not price a turn itself (defaults: claude-haiku-5-5's prices).
+    input-price-per-mtok: ${ZER0_INPUT_PRICE:1.00}
+    output-price-per-mtok: ${ZER0_OUTPUT_PRICE:5.00}
     max-steps: ${ZER0_AGENT_MAX_STEPS:8}
+  actions:
+    # Small writes that run without Confirm (qualified agent__tool names, comma separated; at most 5 per answer).
+    # A listed tool an agent does not offer is simply absent. Empty = every write needs Confirm.
+    no-confirm-tools: ${ZER0_NO_CONFIRM_TOOLS:tools0__linear_create_issue,tools0__trello_create_card,tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,tools0__trello_update_card,tools0__trello_comment}
   # Hard monthly spend cap in USD (Zer0's own model calls). 0 disables the cap.
   monthly-budget-usd: ${ZER0_MONTHLY_BUDGET_USD:50}
   # Bearer token for the read-only /admin endpoints (recent turns, ratings). Empty: they are disabled (401).

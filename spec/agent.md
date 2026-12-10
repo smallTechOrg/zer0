@@ -106,8 +106,9 @@ judgement only for what rules cannot settle.
 ### Actions (Phase 7)
 
 - **Decided:** small writes run without Confirm when the qualified tool name is in `ZER0_NO_CONFIRM_TOOLS`. Default:
-  `tools0__linear_create_issue,tools0__linear_update_issue,tools0__linear_comment,tools0__trello_create_card,tools0__trello_update_card,tools0__trello_comment,tools0__comment_google_doc`.
-  Every other non-read-only tool still becomes a proposal. At most 5 direct writes per answer; the 6th and later
+  `tools0__linear_create_issue,tools0__trello_create_card,tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,tools0__trello_update_card,tools0__trello_comment`.
+  A listed tool the server does not offer is simply absent; nothing fails. Every other non-read-only tool still
+  becomes a proposal, including `tools0__drive_create_file`, `tools0__drive_copy_file` and `tools0__drive_move_file`. At most 5 direct writes per answer; the 6th and later
   become proposals. A direct write's result goes back to the model as the tool result, and its link is listed under
   the reply as "Done: ...". The agent enforces editor on the call (X-Zer0-Identity), as today.
 - **Decided:** proposals of one answer form one batch: one "Confirm all (n)" / "Cancel" pair. Any teammate may press;
@@ -115,7 +116,12 @@ judgement only for what rules cannot settle.
   person's identity, updating the card ("Copying 3/8…") and finally one ✅/❌ line per item on the same message.
 - **Decided:** Google links are opened through tools0's `open_google_file` (cross-repo contract in spec/roadmap.md ›
   Phase 7), which reads with the asker's own Google access. The system prompt tells the model to call it for any
-  docs.google.com / drive.google.com link in the message before answering about it.
+  docs.google.com / drive.google.com link in the message before answering about it. When the tool is not offered, the
+  prompt tells the model to say in one line that it cannot open links directly yet and to fall back to `search_docs` /
+  `ask_docs` by the file's title.
+- **Decided:** creating and copying use tools0's existing `drive_create_file` (kind doc) and `drive_copy_file`. The
+  prompt tells the model to take `file_id` from a link: the segment after `/d/` or the `id=` query parameter. Both
+  stay proposals (batch Confirm).
 - **Decided:** ambiguity is handled in the prompt: use thread and channel context; else ask one short question with
   2–4 options; never guess the target of a write.
 - **Decided: runtime model choice.** `RoutingLlmClient` wraps the configured client and reads `ModelSettings`
@@ -152,8 +158,9 @@ Options considered: (1) no brief, only the last N raw messages; (2) embeddings a
 
 ### (c) Proactive replies and nudges (Phase 9)
 
-- **Decided: nudges use no model.** Staleness and due dates are facts from the agents (Linear, Trello, sales0 read
-  tools) and from stored messages (replies, reactions). Rules decide; nudge and roundup texts are templates. This
+- **Decided: nudges use no model.** Staleness and due dates are facts from the agents (tools0 `linear_get_issue`
+  and `trello_get_card`, sales0 `due_follow_ups` and `company_details`) and from stored messages (replies,
+  reactions). If a tools0 read tool is not offered, those items are skipped, not guessed (spec/roadmap.md › Phase 9). Rules decide; nudge and roundup texts are templates. This
   keeps them concrete, predictable and free. Open asks come from the brief (a model output of Phase 8), so the
   model's part is only to notice asks.
 - **Decided: proactive replies use two cheap steps.** A code prefilter (channel On, thread not quiet, human author,

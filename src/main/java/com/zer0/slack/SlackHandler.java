@@ -109,7 +109,7 @@ public class SlackHandler {
         }
 
         boolean mentioned() {
-            return bot != null && raw.contains("<@" + bot);
+            return mentions(raw, bot);
         }
     }
 
@@ -143,10 +143,16 @@ public class SlackHandler {
         String raw = text(event, "text") == null ? "" : text(event, "text");
         boolean dm = "message".equals(type) && "im".equals(text(event, "channel_type"));
         // Slack sends a channel message that mentions Zer0 twice: the app_mention copy is the one decided on.
-        if ("message".equals(type) && !dm && bot != null && raw.contains("<@" + bot)) {
+        if ("message".equals(type) && !dm && mentions(raw, bot)) {
             return null;
         }
         return new Incoming(type, channel, user, ts, thread, raw, dm, teamId, bot);
+    }
+
+    /** True when {@code raw} @mentions exactly {@code bot} ("<@U1>" or "<@U1|name>", not "<@U12>"), as Addressing does. */
+    static boolean mentions(String raw, String bot) {
+        return bot != null && !bot.isEmpty() && raw != null
+                && (raw.contains("<@" + bot + ">") || raw.contains("<@" + bot + "|"));
     }
 
     /** Is it for Zer0? (spec/architecture.md, request flow step 3) Then acts on the decision. */
@@ -156,11 +162,13 @@ public class SlackHandler {
             return;
         }
         boolean mentioned = in.mentioned();
-        // Zer0's thread: only threads with a conversation row (or a mention) are worth a look at Slack's copy.
+        // Zer0's thread: only threads Zer0 has answered in (or a mention) are worth a look at Slack's copy. A thread
+        // with only 👀 / silent / Off decision rows is not: Zer0 never posted there.
         List<SlackApi.Message> replies = null;
         boolean repliesFailed = false;
-        boolean known = in.thread() != null && conversations.exists(in.channel(), in.thread());
-        if (in.thread() != null && (known || mentioned)) {
+        java.util.Optional<String> lastAsker = in.thread() != null
+                ? conversations.lastReplyAsker(in.channel(), in.thread()) : java.util.Optional.empty();
+        if (in.thread() != null && (lastAsker.isPresent() || mentioned)) {
             try {
                 replies = earlier(in, slack.threadReplies(in.channel(), in.thread(), THREAD_LINES + 1));
             } catch (RuntimeException e) {
@@ -168,8 +176,6 @@ public class SlackHandler {
                 log.info("Thread not read, deciding without it: channel={} error={}", in.channel(), e.getMessage());
             }
         }
-        java.util.Optional<String> lastAsker = known ? conversations.lastReplyAsker(in.channel(), in.thread())
-                : java.util.Optional.empty();
         boolean zer0Thread = in.thread() != null && (lastAsker.isPresent()
                 || (replies != null && replies.stream().anyMatch(m -> in.bot() != null && in.bot().equals(m.user()))));
         boolean follows;
@@ -442,10 +448,12 @@ public class SlackHandler {
         if (classifier[0] + classifier[1] > 0) {
             conversations.addCost(turn, classifier[0], classifier[1], props.model().cost(classifier[0], classifier[1]));
         }
+        // The answer's proposals are one batch: one Confirm all / Cancel pair, valued with the turn id.
         List<ReplyRenderer.Pending> waiting = new ArrayList<>();
         if (reply.outcome() == Zer0Agent.Outcome.REPLIED) {
+            int position = 0;
             for (Zer0Agent.Proposal p : reply.proposals()) {
-                waiting.add(new ReplyRenderer.Pending(pending.insert(turn, q.user(), p), p.summary()));
+                waiting.add(new ReplyRenderer.Pending(pending.insert(turn, q.user(), p, position++), p.summary()));
             }
         }
         boolean shown = reply.outcome() == Zer0Agent.Outcome.REPLIED && show(q.channel(), statusTs, reply, turn, waiting);
@@ -521,7 +529,7 @@ public class SlackHandler {
             List<ReplyRenderer.Pending> waiting) {
         try {
             slack.updateMessage(channel, ts, fallback(reply.text()), ReplyRenderer.render(reply.text(), reply.sources(),
-                    turn, reply.staleWarning(), waiting));
+                    turn, reply.staleWarning(), waiting, reply.done() == null ? List.of() : reply.done()));
             return true;
         } catch (RuntimeException e) {
             log.warn("Reply layout rejected, sending plain text: channel={} error={}", channel, e.getMessage());
@@ -621,15 +629,19 @@ public class SlackHandler {
 
     // ---- button clicks ----
 
-    /** Handles a {@code block_actions} payload: the feedback buttons and Confirm / Cancel. */
+    /** Handles a {@code block_actions} payload: feedback, a batch's Confirm all / Cancel, an old card's Confirm / Cancel. */
     public void interaction(JsonObject payload) {
         if (!"block_actions".equals(text(payload, "type")) || !(payload.get("actions") instanceof JsonArray actions)
                 || actions.isEmpty() || !(actions.get(0) instanceof JsonObject action)) {
             return;
         }
         String actionId = text(action, "action_id");
+        if (ReplyRenderer.CONFIRM_ALL.equals(actionId) || ReplyRenderer.CANCEL_ALL.equals(actionId)) {
+            decideBatch(payload, action, ReplyRenderer.CONFIRM_ALL.equals(actionId));
+            return;
+        }
         if (ReplyRenderer.CONFIRM.equals(actionId) || ReplyRenderer.CANCEL.equals(actionId)) {
-            decide(payload, action, ReplyRenderer.CONFIRM.equals(actionId));
+            decideOne(payload, action, ReplyRenderer.CONFIRM.equals(actionId));
             return;
         }
         String rating = ReplyRenderer.FEEDBACK_UP.equals(actionId) ? "up"
@@ -676,20 +688,147 @@ public class SlackHandler {
         }
     }
 
-    // ---- confirmation ----
+    // ---- confirmation (spec/agent.md › "Actions (Phase 7)") ----
 
-    private void decide(JsonObject payload, JsonObject action, boolean confirm) {
+    static final String EXPIRED = "This request expired. Ask me again if you still want it done.";
+    static final String HANDLED = "This was already handled.";
+
+    /** A press on a card: who, where, and the card's message as Slack sent it (blocks may be null). */
+    private record Press(String user, String team, String channel, String threadTs, String messageTs, JsonArray blocks,
+            String text) {}
+
+    /** The message to update: channel and ts, the blocks it had when pressed, its plain text. */
+    private record Card(String channel, String ts, JsonArray blocks, String text, String threadTs) {}
+
+    private static Press press(JsonObject payload) {
         String user = payload.get("user") instanceof JsonObject u ? text(u, "id") : null;
         String channel = payload.get("channel") instanceof JsonObject c ? text(c, "id") : null;
         JsonObject container = payload.get("container") instanceof JsonObject c ? c : null;
-        String threadTs = text(container, "thread_ts") != null ? text(container, "thread_ts") : text(container, "message_ts");
+        String messageTs = text(container, "message_ts");
+        String threadTs = text(container, "thread_ts") != null ? text(container, "thread_ts") : messageTs;
+        JsonObject message = payload.get("message") instanceof JsonObject m ? m : null;
+        JsonArray blocks = message != null && message.get("blocks") instanceof JsonArray b && !b.isEmpty() ? b : null;
+        return new Press(user, team(payload), channel, threadTs, messageTs, blocks, text(message, "text"));
+    }
+
+    /** The card of a turn: where Zer0 posted the reply (from the log), with the blocks Slack sent or rebuilt ones. */
+    private Card card(Press press, long turnId) {
+        var stored = pending.card(turnId);
+        String channel = stored.map(PendingCallLog.Card::channelId).orElse(press.channel());
+        String ts = stored.map(PendingCallLog.Card::replyTs).orElse(null);
+        if (ts == null) {
+            ts = press.messageTs();
+        }
+        String reply = stored.map(PendingCallLog.Card::reply).orElse(null);
+        JsonArray blocks = press.blocks() != null ? press.blocks()
+                : ReplyRenderer.render(reply == null ? " " : reply, List.of(), turnId);
+        String text = press.text() != null ? press.text() : reply == null ? "Zer0" : fallback(reply);
+        return new Card(channel, ts, blocks, text, press.threadTs());
+    }
+
+    /** Shows {@code blocks} on the card. False when it could not (no ts, or Slack refused). */
+    private boolean update(Card card, JsonArray blocks) {
+        if (card.channel() == null || card.ts() == null) {
+            return false;
+        }
+        try {
+            slack.updateMessage(card.channel(), card.ts(), card.text(), blocks);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn("Card not updated: channel={} error={}", card.channel(), e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * May this person run (or cancel) a change on {@code server}? With roles: editor on it, and an identity to send.
+     * Before the tenant has an owner: the legacy list for the agent.
+     */
+    private boolean mayChange(AskerAccess.Asker who, String server) {
+        if (who.legacy()) {
+            return agents.allowed(server, who.slackUserId());
+        }
+        return Roles.atLeast(who.roles().get(server), "editor") && access.identity(who, server) != null;
+    }
+
+    private static String denied(List<String> servers) {
+        return "You need editor access to " + String.join(" and ", servers) + " for this. Ask a teammate who has it, "
+                + "or a Zer0 admin.";
+    }
+
+    /**
+     * "Confirm all (n)" / "Cancel" (value: the turn id). Any teammate with editor on every agent in the batch may
+     * press; the batch is claimed in one statement, so a double click runs it once; the calls run in order as the
+     * person who pressed, with the card showing progress and then one ✅/❌ line per call.
+     */
+    private void decideBatch(JsonObject payload, JsonObject action, boolean confirm) {
+        Press press = press(payload);
+        long turnId;
+        try {
+            turnId = Long.parseLong(text(action, "value"));
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (press.user() == null) {
+            return;
+        }
+        List<PendingCallLog.Pending> batch = pending.batch(turnId);
+        if (batch.isEmpty()) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), HANDLED);
+            return;
+        }
+        List<PendingCallLog.Pending> open = batch.stream().filter(p -> "PENDING".equals(p.status())).toList();
+        if (open.isEmpty()) {
+            boolean expired = batch.stream().allMatch(p -> "EXPIRED".equals(p.status()));
+            ephemeral(press.channel(), press.threadTs(), press.user(), expired ? EXPIRED : HANDLED);
+            return;
+        }
+        // Roles are checked now, for the person pressing: access may have changed, and anyone may press.
+        AskerAccess.Asker presser = access.resolve(press.team(), press.user());
+        List<String> missing = open.stream().map(PendingCallLog.Pending::server).distinct()
+                .filter(server -> !mayChange(presser, server)).toList();
+        if (!missing.isEmpty()) {
+            log.info("Batch not decided: turn={} user={} lacks editor on {}", turnId, press.user(), missing);
+            ephemeral(press.channel(), press.threadTs(), press.user(), denied(missing));
+            return;
+        }
+        List<PendingCallLog.Pending> claimed = pending.claimBatch(turnId, press.user(), confirm ? "RUNNING" : "CANCELLED");
+        Card card = card(press, turnId);
+        if (claimed.isEmpty()) {
+            // Not claimable: it expired, or another press took it (a double click).
+            if (pending.expireBatch(turnId) > 0) {
+                update(card, ReplyRenderer.batchState(card.blocks(), "⌛ Expired: nothing was done."));
+                ephemeral(press.channel(), press.threadTs(), press.user(), EXPIRED);
+            } else {
+                ephemeral(press.channel(), press.threadTs(), press.user(), HANDLED);
+            }
+            return;
+        }
+        String who = "<@" + press.user() + ">";
+        if (!confirm) {
+            log.info("Batch cancelled: turn={} calls={} by={}", turnId, claimed.size(), press.user());
+            if (!update(card, ReplyRenderer.batchState(card.blocks(), "Cancelled by " + who + ": nothing was done."))) {
+                ephemeral(press.channel(), press.threadTs(), press.user(), "Cancelled.");
+            }
+            return;
+        }
+        run(claimed, presser, card, ReplyRenderer::batchState);
+    }
+
+    /**
+     * A Confirm / Cancel button of a card from before Phase 7 (value: one pending_call id). Treated as a batch of
+     * one: any teammate with editor may press. The asker who lost editor still gets the old answer (the call fails);
+     * anyone else without it is told so and the call stays open.
+     */
+    private void decideOne(JsonObject payload, JsonObject action, boolean confirm) {
+        Press press = press(payload);
         long id;
         try {
             id = Long.parseLong(text(action, "value"));
         } catch (RuntimeException e) {
             return;
         }
-        if (user == null || channel == null) {
+        if (press.user() == null || press.channel() == null) {
             return;
         }
         var found = pending.find(id);
@@ -697,51 +836,123 @@ public class SlackHandler {
             return;
         }
         var call = found.get();
-        if (!call.requestedBy().equals(user)) {
-            ephemeral(channel, threadTs, user, "Only <@" + call.requestedBy() + "> can " + (confirm ? "confirm" : "cancel")
-                    + " this.");
+        AskerAccess.Asker presser = access.resolve(press.team(), press.user());
+        boolean may = mayChange(presser, call.server());
+        if (!may && !call.requestedBy().equals(press.user())) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), denied(List.of(call.server())));
             return;
         }
-        if (!pending.claim(id, confirm ? "RUNNING" : "CANCELLED")) {
-            // Not claimable: it expired, or was already decided (a double click).
-            boolean expired = pending.expire(id) || "EXPIRED".equals(pending.find(id).map(PendingCallLog.Pending::status).orElse(""));
-            ephemeral(channel, threadTs, user, expired ? "This request expired. Ask me again if you still want it done."
-                    : "This was already handled.");
+        if (!pending.claim(id, press.user(), confirm ? "RUNNING" : "CANCELLED")) {
+            boolean expired = pending.expire(id)
+                    || "EXPIRED".equals(pending.find(id).map(PendingCallLog.Pending::status).orElse(""));
+            ephemeral(press.channel(), press.threadTs(), press.user(), expired ? EXPIRED : HANDLED);
             return;
         }
+        Card card = card(press, call.turnId());
+        java.util.function.BiFunction<JsonArray, String, JsonArray> place = (b, s) -> ReplyRenderer.pendingState(b, id, s);
+        String who = "<@" + press.user() + ">";
         if (!confirm) {
-            ephemeral(channel, threadTs, user, "Cancelled.");
-            return;
-        }
-        String message;
-        AskerAccess.Asker asker = access.resolve(team(payload), user);
-        String identity = access.identity(asker, call.server());
-        // The role is checked again now: access may have changed since the proposal. A change needs editor.
-        if (asker.enforced() && (identity == null || !Roles.atLeast(asker.roles().get(call.server()), "editor"))) {
-            String reason = "You need editor access to " + call.server() + " for this. Ask a Zer0 admin.";
-            pending.finish(id, false, null, reason);
-            ephemeral(channel, threadTs, user, "❌ Couldn't do it: " + ReplyRenderer.escape(reason));
-            return;
-        }
-        try {
-            McpResultView done = view(agents.callDirect(call.server(), call.tool(), call.arguments(), identity));
-            if (done.error() == null) {
-                pending.finish(id, true, done.url(), null);
-                message = "✅ Done: " + done.link();
-            } else {
-                pending.finish(id, false, null, done.error());
-                message = "❌ Couldn't do it: " + ReplyRenderer.escape(done.error());
+            if (!update(card, place.apply(card.blocks(), "Cancelled by " + who + ": nothing was done."))) {
+                ephemeral(press.channel(), press.threadTs(), press.user(), "Cancelled.");
             }
-        } catch (RuntimeException e) {
-            log.warn("Confirmed call failed: pending={} error={}", id, e.getMessage());
-            pending.finish(id, false, null, call.server() + " could not be reached right now.");
-            message = "❌ Couldn't do it: " + ReplyRenderer.escape(call.server() + " could not be reached right now.");
+            return;
+        }
+        if (!may) {
+            String reason = denied(List.of(call.server()));
+            pending.finish(id, false, null, reason);
+            ephemeral(press.channel(), press.threadTs(), press.user(), "❌ Couldn't do it: " + ReplyRenderer.escape(reason));
+            update(card, place.apply(card.blocks(), "❌ " + summary(call) + ": " + ReplyRenderer.escape(reason)));
+            return;
+        }
+        run(List.of(call), presser, card, place);
+    }
+
+    /**
+     * Runs claimed calls in order as {@code presser}: the card shows "Copying 2/3…" before each, then one ✅/❌ line
+     * per call and who confirmed. When the card cannot be updated, the lines are posted in the thread instead.
+     */
+    private void run(List<PendingCallLog.Pending> calls, AskerAccess.Asker presser, Card card,
+            java.util.function.BiFunction<JsonArray, String, JsonArray> place) {
+        String who = "<@" + presser.slackUserId() + ">";
+        List<String> lines = new ArrayList<>();
+        int n = calls.size();
+        boolean cardWorks = true;
+        for (int i = 0; i < n; i++) {
+            PendingCallLog.Pending call = calls.get(i);
+            if (cardWorks) {
+                String progress = verb(call.tool()) + (n > 1 ? " " + (i + 1) + "/" + n : "") + "…";
+                cardWorks = update(card, place.apply(card.blocks(), progress + " Confirmed by " + who + "."));
+            }
+            lines.add(runOne(call, presser));
+        }
+        String result = String.join("\n", lines) + "\nConfirmed by " + who + ".";
+        log.info("Batch run: turn={} calls={} by={} failed={}", calls.get(0).turnId(), n, presser.slackUserId(),
+                lines.stream().filter(l -> l.startsWith("❌")).count());
+        if (!update(card, place.apply(card.blocks(), result))) {
+            post(card.channel(), card.threadTs(), result);
+        }
+    }
+
+    /** One claimed call, as the person who pressed. Records the outcome; returns its ✅/❌ line. */
+    private String runOne(PendingCallLog.Pending call, AskerAccess.Asker presser) {
+        String identity = access.identity(presser, call.server());
+        if (identity == null && presser.enforced()) {
+            // Roles decide here: nothing is sent to an agent without saying who is asking.
+            String reason = denied(List.of(call.server()));
+            pending.finish(call.id(), false, null, reason);
+            return "❌ " + summary(call) + ": " + ReplyRenderer.escape(reason);
+        }
+        JsonObject args = call.arguments().deepCopy();
+        if (args.has("asker_slack_id")) {
+            args.addProperty("asker_slack_id", presser.slackUserId()); // it runs as the person who confirmed
         }
         try {
-            slack.postMessage(channel, threadTs, message, null);
+            McpResultView done = view(agents.callDirect(call.server(), call.tool(), args, identity));
+            if (done.error() == null) {
+                pending.finish(call.id(), true, done.url(), null);
+                return "✅ " + (done.link() != null ? done.link() : summary(call));
+            }
+            pending.finish(call.id(), false, null, done.error());
+            return "❌ " + summary(call) + ": " + ReplyRenderer.escape(done.error());
         } catch (RuntimeException e) {
-            log.warn("Outcome could not be posted: channel={} error={}", channel, e.getMessage());
+            log.warn("Confirmed call failed: pending={} error={}", call.id(), e.getMessage());
+            String reason = call.server() + " could not be reached right now.";
+            pending.finish(call.id(), false, null, reason);
+            return "❌ " + summary(call) + ": " + ReplyRenderer.escape(reason);
         }
+    }
+
+    /** The proposal's summary (already escaped mrkdwn) on one line. */
+    private static String summary(PendingCallLog.Pending call) {
+        String s = call.summary() == null ? call.tool() : call.summary().replaceAll("\\s*\\n\\s*", " ").strip();
+        return s.length() <= 300 ? s : s.substring(0, 299) + "…";
+    }
+
+    /** The progress verb for a tool: drive_copy_file → Copying, *_create_* → Creating, … else Working. */
+    static String verb(String tool) {
+        String t = tool == null ? "" : tool.toLowerCase(java.util.Locale.ROOT);
+        if (t.contains("copy")) {
+            return "Copying";
+        }
+        if (t.contains("move")) {
+            return "Moving";
+        }
+        if (t.contains("delete") || t.contains("remove")) {
+            return "Deleting";
+        }
+        if (t.contains("create") || t.contains("add")) {
+            return "Creating";
+        }
+        if (t.contains("comment")) {
+            return "Commenting";
+        }
+        if (t.contains("update") || t.contains("set")) {
+            return "Updating";
+        }
+        if (t.contains("collect")) {
+            return "Collecting";
+        }
+        return "Working";
     }
 
     private record McpResultView(String error, String url, String link) {}
@@ -756,12 +967,9 @@ public class SlackHandler {
         JsonObject s = result.structured();
         String url = text(s, "url");
         String label = text(s, "identifier") != null ? text(s, "identifier") : text(s, "title");
-        if (label == null) {
-            label = "the action";
-        }
-        String safe = ReplyRenderer.escape(label).replace("|", "¦");
-        String link = url != null && url.startsWith("http")
-                ? "<" + url.replace("|", "%7C").replace(">", "%3E") + "|" + safe + ">" : safe;
+        boolean web = url != null && url.startsWith("http");
+        // No label and no link: null, and the caller shows the proposal's summary instead.
+        String link = label == null && !web ? null : ReplyRenderer.link(url, label == null ? "the result" : label);
         return new McpResultView(null, url, link);
     }
 

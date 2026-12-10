@@ -99,6 +99,8 @@ DMs when you write to me." and change nothing.
   "quiet in this thread", "quiet in this channel", "stop chiming in" → quiet; "speak up here", "you can chime in
   (here)", "unquiet" → back to normal.
 - Scope: said inside a thread → that thread only, unless the text says "channel". Said at top level → the channel.
+- **Decided:** "speak up here" said in a thread of a channel set to Quiet also sets the channel back to On. A
+  thread-only unquiet would leave the thread silent, so the acknowledgement would be untrue.
 - Acknowledgement (one line, in the thread): thread: "OK, I'll stay quiet in this thread unless someone asks me
   directly." Channel: "OK, I'll stay quiet in this channel unless someone asks me directly." Back to normal: "OK,
   I'll chip in here again when it helps."
@@ -139,7 +141,10 @@ DMs when you write to me." and change nothing.
 ### Actions (Phase 7)
 
 - Zer0 opens a Google Doc, Sheet, Slides or Drive link given in the message directly, with the person's own Google
-  access (not only documents in tools0's index).
+  access (not only documents in tools0's index). Until tools0 offers `open_google_file`, Zer0 says plainly it cannot
+  open links directly yet and looks the file up by title with `search_docs` / `ask_docs` instead. Nothing breaks.
+- Creating a Google Doc uses tools0's `drive_create_file` (kind doc). Copying uses `drive_copy_file`; Zer0 takes the
+  `file_id` from the link: the segment after `/d/` (`.../d/<id>/edit`) or the `id=` parameter (`...open?id=<id>`).
 - **Small writes run without Confirm**: comments (Google Doc, Linear, Trello), create a Linear issue or Trello card,
   assign, label, due date, status / move to a list. At most 5 per answer; more become one batch Confirm. The reply
   says what was done with links: "Done: <SMA-12>, commented on <Plan v2>."
@@ -184,11 +189,13 @@ DMs when you write to me." and change nothing.
 
 ### Nudges (Phase 9)
 
-- Watched items: Linear issues, Trello cards, sales0 enquiries and Google Docs/Sheets that appeared in a channel
+- Watched items: Linear issues, Trello cards, sales0 companies and Google Docs/Sheets that appeared in a channel
   thread or that Zer0 created there, and open asks from the channel brief.
 - Stale rules: Linear issue not done with no update for 7 days; Trello card with no activity for 7 days and not in a
-  done list; sales0 enquiry without follow-up for 3 days; an ask or a review request with no reply or reaction from
-  the person asked for 2 working days.
+  done list; a watched sales0 company with an overdue follow-up (from sales0 `due_follow_ups` and
+  `company_details`); an ask or a review request with no reply or reaction from the person asked for 2 working days.
+- If tools0 does not offer `linear_get_issue` or `trello_get_card`, Zer0 skips the check for those items: no error,
+  no guessing. It still tracks them and nudges only on what it can verify (sales0 follow-ups, asks, review requests).
 - Urgent (a due date today or past, not done): posted at the next tick in working hours, in the original thread,
   mentioning the owner.
 - Everything else: only in the channel's roundup, at most weekly (6+ days since the last), at a lull (no message in
@@ -235,7 +242,8 @@ DMs when you write to me." and change nothing.
 > context.
 
 > **Assumed:** the Linear and Trello tools live in tools0 (as `linear_create_issue` and `trello_create_card` do today),
-> so the small-write list names `tools0__...` tools.
+> so the small-write list names `tools0__...` tools. A small write tools0 does not offer yet (an update or comment
+> tool) is simply absent from Zer0's tool list until tools0 ships it.
 
 > **Assumed:** working hours for nudges and roundups are Monday to Friday, 09:30–19:00 Asia/Kolkata.
 
@@ -266,7 +274,8 @@ through router0; scenarios in spec/roadmap.md › Phase 6):
 Phase 7:
 
 - [ ] A Google Doc link in "@Zer0 what does this doc say about pricing? <link>" → tools0 `open_google_file` called
-      with that URL, answer from its text.
+      with that URL, answer from its text. With `open_google_file` not offered → one line saying Zer0 cannot open
+      links directly yet, then an answer from `search_docs` / `ask_docs` by title; no error.
 - [ ] "comment on <doc> that the numbers are out of date" → `comment_google_doc` runs without a Confirm card; the reply
       shows "Done:" with the link.
 - [ ] Copying 8 files → one "Confirm all (8)" card; a teammate who is not the asker confirms; the card shows
@@ -286,5 +295,7 @@ Phase 9:
 - [ ] A thread message naming a topic that matches an existing Linear issue → one thread reply linking it; an opinion
       message → nothing.
 - [ ] An overdue Trello card watched from a thread → a nudge in that thread at the next tick in working hours, once.
+- [ ] `linear_get_issue` / `trello_get_card` not offered → no Linear or Trello nudge and no error; an overdue sales0
+      follow-up and an unanswered ask are still nudged.
 - [ ] A stale item that is not urgent → only in the weekly roundup at a lull; a channel with nothing → no roundup.
 - [ ] Quiet threads and Off channels get no unasked replies and no nudges.
