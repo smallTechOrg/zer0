@@ -263,6 +263,16 @@ class Zer0AgentTest {
                 .contains("Agents available now: none.");
     }
 
+    @Test
+    void updatesCoverEverySourceAndFileLinksAreGivenPerFile() {
+        String prompt = SystemPrompt.build(java.time.LocalDate.of(2026, 12, 11), List.of("tools0", "sales0"));
+
+        assertThat(prompt).contains("cover every source you have, not only one")
+                .contains("Check Linear and Trello through tools0")
+                .contains("give each file's own link from the tool result")
+                .contains("tools0__drive_list_folder");
+    }
+
     static final java.util.Set<String> NO_CONFIRM = Zer0Properties.Actions.DEFAULT.noConfirm();
 
     /** A model that asks for these calls all in its first turn, then writes "Done: ...". */

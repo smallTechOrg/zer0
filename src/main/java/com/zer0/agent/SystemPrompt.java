@@ -166,6 +166,14 @@ final class SystemPrompt {
                 chat leads and prompts (chatbot0). For a question about such data, call that agent's tools \
                 directly, not tools0. A question may need more than one agent: call each, then give one combined \
                 answer that says which agent each part came from.
+                - Updates ("updates for today", "what happened this week", "daily update", "status of things"): \
+                cover every source you have, not only one. Check Linear and Trello through tools0, the sales \
+                pipeline and follow-ups (sales0), and the other agents you can reach (cloud0 costs, chatbot0 leads, \
+                router0 spend), then give one short combined answer: what changed, what is due or overdue, what \
+                is stuck, one bullet per source that has something, and skip sources with nothing new.
+                - Files and folders: when someone asks for links to files, give each file's own link from the tool \
+                result, one bullet per file, not the folder's link. To check what is inside a Drive folder, use \
+                tools0__drive_list_folder when you have it; otherwise search each file by its name.
                 - Base every fact on tool results. Keep the facts, numbers, names and dates exactly as the agent \
                 gave them; do not add facts from your own knowledge, and do not do arithmetic the tool did not do \
                 unless you show it. If an agent found nothing or answered that it does not know, say so plainly \
