@@ -39,8 +39,14 @@ issuer configured refuses to start unless it is clearly on a developer machine. 
 * List tools take `limit`: default 20, maximum 50. The result has `total` (all matches) and `truncated`
   (`true` when more matched than were returned).
 * Every item an agent returns about a thing that has a page carries `url`, a full link into the agent's app.
-* Exceptions, kept on purpose: router0's model list (`limit` up to 200: there are hundreds of models) and cloud0's
-  weekly figures (`weeks` instead of `limit`).
+* Exceptions, kept on purpose:
+  * router0's model list: `limit` default 50, up to 200 (there are hundreds of models).
+  * cloud0's weekly tools: ISO weeks, `to` included, `limit` counts weeks (default 12, max 60). In cost results
+    `total` is the money total, so the match counts are `service_count` / `item_count` / `mover_count`.
+  * Rankings (cloud0 `get_top_movers`) keep a small default (5, max 20).
+  * Where `total` used to be a sum (chatbot0 `get_chat_activity`, router0 usage), the sums are now `totals`.
+* A tool refuses arguments it does not declare, or names the new argument, so an old name (`since`, `date_from`)
+  never silently returns unfiltered results.
 
 ## 4. Health
 
@@ -74,11 +80,13 @@ Kept up to date by the work that changes them (SMA-176, SMA-121, SMA-128).
 
 | Agent | Registry | Zer0-only sign-in | MCP conventions | `/health` | Settings |
 |---|---|---|---|---|---|
-| tools0 | yes | yes | limit 8/20; tokens per tenant in its DB | `{status:"UP"}` | yes |
-| sales0 | yes | yes, unused password columns | `date_from`/`date_to`; no `truncated` | `/api/health {status:"ok"}` | `SALES0_PUBLIC_BASE_URL` |
-| cloud0 | yes | yes | partly `total`/`truncated` | `/api/v1/health`, needs login | yes |
-| router0 | yes | yes, unused `password_hash` | partly `total`/`truncated` | `{status, db}` | `ROUTER0_DASHBOARD_URL` |
-| chatbot0 | yes | yes, unused `password_hash` | `since`/`until` | `{message:"Hello World"}` | unprefixed `PUBLIC_BASE_URL` |
-| account0 | yes | no-login mode when issuer unset | not checked | not checked | yes |
-| inbox0 | yes | legacy Google login switch | not checked | not checked | `AGENT_` prefix |
-| scraper0 | yes | yes | yes (SMA-128) | yes | yes |
+| tools0 | yes | yes | yes (`TOOLS0_MCP_TOKEN`; old per-tenant DB tokens still accepted) | yes | yes |
+| sales0 | yes | yes | yes | yes | yes (`SALES0_PUBLIC_BASE_URL` read as fallback) |
+| cloud0 | yes | yes | yes, with the weekly exceptions | yes | yes |
+| router0 | yes | yes | yes, with the model-list exception | yes | yes (`ROUTER0_DASHBOARD_URL` read as fallback) |
+| chatbot0 | yes | yes | yes | yes | public URL, MCP token, version prefixed; many older settings still unprefixed |
+| account0 | yes | yes (no-login mode only on a developer machine) | yes | yes | yes |
+| inbox0 | yes | yes | yes (`search_mail` `total` is Gmail's estimate) | yes | yes (`AGENT_` names read as fallback) |
+| scraper0 | yes | yes | yes | yes | yes |
+
+State on 2026-12-10. Fallback names are removed one release later.

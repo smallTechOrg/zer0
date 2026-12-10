@@ -57,7 +57,7 @@ public class AdminPagesController {
 
     private final com.zer0.agents.Agents registry;
     private final java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
-            .version(java.net.http.HttpClient.Version.HTTP_1_1).connectTimeout(java.time.Duration.ofSeconds(3))
+            .version(java.net.http.HttpClient.Version.HTTP_1_1).connectTimeout(java.time.Duration.ofSeconds(5))
             .followRedirects(java.net.http.HttpClient.Redirect.NEVER).build();
 
     public AdminPagesController(WebAuth auth, Directory directory, OidcClients clients, AgentRegistry agents,
@@ -613,7 +613,7 @@ public class AdminPagesController {
     private String health(com.zer0.agents.Agents.Agent a) {
         try {
             var response = http.send(java.net.http.HttpRequest.newBuilder(java.net.URI.create(a.healthUrl()))
-                    .timeout(java.time.Duration.ofSeconds(5)).GET().build(),
+                    .timeout(java.time.Duration.ofSeconds(15)).GET().build(),
                     java.net.http.HttpResponse.BodyHandlers.ofString());
             String body = response.body() == null ? "" : response.body();
             try {
