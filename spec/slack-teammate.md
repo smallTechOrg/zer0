@@ -211,7 +211,8 @@ DMs when you write to me." and change nothing.
   `ZER0_MONTHLY_BUDGET_USD` (default 50).
 - Background work (briefs, proactive checks, roundups): its own cap `ZER0_BACKGROUND_BUDGET_USD` (default 50), from
   Phase 8. When reached, background work stops until the next month (UTC); answers continue. Spend this month is shown
-  on the channels page.
+  on the channels page. **Decided:** 0 turns background work off (unlike `ZER0_MONTHLY_BUDGET_USD`, where 0 means no
+  cap).
 
 ### Access
 

@@ -41,6 +41,8 @@ settings:
       - message.groups
       - message.im
       - message.mpim
+      - reaction_added     # reactions on Zer0's messages feed the channel brief's answer style (Phase 8)
+      - reaction_removed
   interactivity:
     is_enabled: true
     request_url: https://zer0.smalltech.in/slack/interactions

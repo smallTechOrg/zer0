@@ -166,12 +166,21 @@ spec/roadmap.md.
   sent in the last 30 days.
 - `GET/POST /admin/models` (Phase 7): Zer0 operators only (ZER0_OPERATORS, or the bootstrap owner who owns the default
   tenant). Models offered: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`; anything else is refused.
+  **Decided:** prices must be > 0; zero or negative is refused.
 - `POST /internal/tick` (Phase 8): `Authorization: Bearer <ZER0_TICK_TOKEN>` (constant-time compare; empty setting =
-  404). Runs due work in order: retention purge, brief refreshes, (Phase 9) item checks, urgent nudges, roundups.
-  Each step checks the background budget first. Answers 200 with counts. Called every 15 minutes by a Cloud Scheduler
-  job that `deploy/deploy.sh` creates (secret `zer0-tick-token`).
+  404; wrong bearer = 401). Runs due work in order: retention purge, brief refreshes, (Phase 9) item checks, urgent
+  nudges, roundups. Each step checks the background budget first. Answers 200 with counts. **Decided:** one tick at a
+  time; a tick that arrives while one runs answers `{"skipped":"busy"}`.
+- **Decided:** `deploy/deploy.sh` step `tick` (in the default steps) creates or updates the Cloud Scheduler job
+  `zer0-tick` (`*/15 * * * *`, UTC, `POST <url>/internal/tick` with the bearer). It is skipped when secret
+  `zer0-tick-token` has no value.
+  > **Assumed:** the project has the Cloud Scheduler API enabled and the deployer has scheduler rights.
 - New settings: `ZER0_MESSAGE_RETENTION_DAYS` (0 = forever), `ZER0_BACKGROUND_BUDGET_USD` (50), `ZER0_TICK_TOKEN`
   (Phase 8); `ZER0_NO_CONFIRM_TOOLS` (Phase 7, comma-separated `agent__tool` names; default in spec/agent.md).
+- **Decided:** `ZER0_BACKGROUND_BUDGET_USD=0` turns background work off. This differs from
+  `ZER0_MONTHLY_BUDGET_USD=0`, which means no cap.
+- **Decided:** `drive_*` tools can never be on `ZER0_NO_CONFIRM_TOOLS`; the code drops them from the list. They always
+  need Confirm.
 
 ### Slack calls added
 

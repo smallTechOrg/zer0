@@ -48,8 +48,20 @@ public final class FakeSlackServer implements AutoCloseable {
     public final Map<String, List<SlackApi.Message>> threads = new ConcurrentHashMap<>();
     /** Reactions added, as "channel/ts/name"; adding one twice answers already_reacted, as Slack does. */
     public final Set<String> reactions = ConcurrentHashMap.newKeySet();
+    /**
+     * Channel histories by channel id, in any order: what conversations.history answers (top-level messages newer
+     * than {@code oldest}, newest first, {@link #historyPageSize} per page with a cursor).
+     */
+    public final Map<String, List<SlackApi.HistoryMessage>> history = new ConcurrentHashMap<>();
+    /** Messages per conversations.history page (Slack's limit applies too when smaller). */
+    public volatile int historyPageSize = 200;
     /** Methods that answer {"ok":false,"error":<code>} (e.g. conversations.replies → "ratelimited"). */
     public final Map<String, String> errors = new ConcurrentHashMap<>();
+    /** The workspace URL auth.test reports ({@code url}); null leaves the field out. */
+    public volatile String workspaceUrl = DEFAULT_WORKSPACE_URL;
+    public static final String DEFAULT_WORKSPACE_URL = "https://smalltech-hq.slack.com/";
+    /** The base of the links chat.getPermalink answers; null makes it fail (channel_not_found). */
+    public volatile String permalinkBase = DEFAULT_WORKSPACE_URL;
     private final AtomicInteger ts = new AtomicInteger(1000);
 
     public FakeSlackServer() throws IOException {
@@ -108,6 +120,10 @@ public final class FakeSlackServer implements AutoCloseable {
         threads.clear();
         reactions.clear();
         errors.clear();
+        history.clear();
+        historyPageSize = 200;
+        workspaceUrl = DEFAULT_WORKSPACE_URL;
+        permalinkBase = DEFAULT_WORKSPACE_URL;
     }
 
     private static String text(JsonObject body, String field) {
@@ -142,7 +158,12 @@ public final class FakeSlackServer implements AutoCloseable {
             return "{\"ok\":false,\"error\":" + GSON.toJson(error) + "}";
         }
         return switch (method) {
-            case "auth.test" -> "{\"ok\":true,\"user_id\":\"" + BOT + "\",\"team_id\":\"T1\",\"team\":\"smallTech HQ\"}";
+            case "auth.test" -> "{\"ok\":true,\"user_id\":\"" + BOT + "\",\"team_id\":\"T1\",\"team\":\"smallTech HQ\""
+                    + (workspaceUrl == null ? "" : ",\"url\":" + GSON.toJson(workspaceUrl)) + "}";
+            case "chat.getPermalink" -> permalinkBase == null ? "{\"ok\":false,\"error\":\"channel_not_found\"}"
+                    : "{\"ok\":true,\"channel\":" + GSON.toJson(text(body, "channel")) + ",\"permalink\":" + GSON.toJson(
+                            permalinkBase + "archives/" + text(body, "channel") + "/p"
+                                    + String.valueOf(text(body, "message_ts")).replace(".", "")) + "}";
             case "chat.postMessage" -> {
                 String posted = ts.incrementAndGet() + ".000";
                 String threadTs = text(body, "thread_ts");
@@ -178,6 +199,44 @@ public final class FakeSlackServer implements AutoCloseable {
                 }
                 yield "{\"ok\":true,\"messages\":" + GSON.toJson(messages)
                         + ",\"has_more\":false,\"response_metadata\":{\"next_cursor\":\"\"}}";
+            }
+            case "conversations.history" -> {
+                java.math.BigDecimal oldest = text(body, "oldest") == null ? null : new java.math.BigDecimal(text(body, "oldest"));
+                List<SlackApi.HistoryMessage> all = history.getOrDefault(text(body, "channel"), List.of()).stream()
+                        .filter(m -> oldest == null || new java.math.BigDecimal(m.ts()).compareTo(oldest) > 0)
+                        .sorted(java.util.Comparator.comparing((SlackApi.HistoryMessage m) -> new java.math.BigDecimal(m.ts()))
+                                .reversed())
+                        .toList();
+                int limit = text(body, "limit") == null ? 100 : Integer.parseInt(text(body, "limit"));
+                int size = Math.max(1, Math.min(limit, historyPageSize));
+                int from = text(body, "cursor") == null ? 0 : Integer.parseInt(text(body, "cursor"));
+                int to = Math.min(all.size(), from + size);
+                JsonArray messages = new JsonArray();
+                for (SlackApi.HistoryMessage m : all.subList(Math.min(from, all.size()), to)) {
+                    JsonObject o = new JsonObject();
+                    o.addProperty("ts", m.ts());
+                    o.addProperty("type", "message");
+                    if (m.threadTs() != null) {
+                        o.addProperty("thread_ts", m.threadTs());
+                    }
+                    if (m.user() != null) {
+                        o.addProperty("user", m.user());
+                    }
+                    if (m.botId() != null) {
+                        o.addProperty("bot_id", m.botId());
+                    }
+                    if (m.subtype() != null) {
+                        o.addProperty("subtype", m.subtype());
+                    }
+                    if (m.replyCount() > 0) {
+                        o.addProperty("reply_count", m.replyCount());
+                    }
+                    o.addProperty("text", m.text() == null ? "" : m.text());
+                    messages.add(o);
+                }
+                String next = to < all.size() ? Integer.toString(to) : "";
+                yield "{\"ok\":true,\"messages\":" + GSON.toJson(messages) + ",\"has_more\":" + !next.isEmpty()
+                        + ",\"response_metadata\":{\"next_cursor\":\"" + next + "\"}}";
             }
             case "conversations.info" -> {
                 String c = body.get("channel").getAsString();

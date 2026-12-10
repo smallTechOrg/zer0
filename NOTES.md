@@ -27,3 +27,7 @@ Journal of friction met while building SMA-191 (Zer0 in Slack as a teammate) wit
 - ~22:55-23:02 IST: the root session ran the Phase 6 gate in another worktree against the same zer0_test database;
   test failures in that window may be DB clashes, not code. Root now uses zer0_test_root. Friction: parallel
   worktrees share one test DB by default.
+- Phase 8: the auditor caught a prompt-injection escape (only the exact </background> was defused) and a user-test
+  step that could not work (open asks had raw ts, no thread link). Both were invisible to the generators' own green
+  tests. Independent review keeps paying for itself.
+- Phase 8: oneShot's 1000-token cap silently truncated real briefs (MAX_TOKENS); only the live check showed it.

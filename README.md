@@ -98,6 +98,47 @@ after `/d/`, or the `id=` parameter). Requests expire after 1 hour.
 **When it is unclear** which board, team or file is meant, Zer0 asks one short question with options ("Which board:
 *Sales* or *Ops*?"). It never guesses the target of a write.
 
+## In Slack: channel memory
+
+Zer0 remembers each channel as one ongoing conversation, and each DM with it.
+
+- **Stored messages:** every message of the channels and group DMs Zer0 is in is stored (table `slack_message`)
+  before Zer0 decides whether it is addressed, whether or not it then says anything, in any mode (On, Quiet, Off).
+  Edits are applied and deleted messages removed. Messages from bots and apps (Trello, Linear, GitHub notifications, Zer0
+  itself) and Slack's system messages are stored but marked noise and never reach the model. Zer0's DMs are never
+  stored there, and Zer0 never sees DMs between people. Storing never delays or blocks an answer: a failure is
+  logged and the reply goes on.
+- **On joining a channel** Zer0 posts its intro (not in an Off channel) and then reads back the last 30 days
+  (top-level messages and the replies of up to 100 threads). The read-back runs while Slack's request is held open,
+  because Cloud Run only gives CPU to open requests; the intro is posted first, so it never waits for it.
+- **Retention:** `ZER0_MESSAGE_RETENTION_DAYS` (default 0 = keep forever). When above 0, older messages are deleted at
+  the next tick.
+- **Channel brief:** a short model-written summary per channel (at most ~1500 characters): purpose, people and their
+  roles, up to 5 ongoing topics, open asks (who asked whom, what, when, with the thread), and how the channel likes
+  answers. Refreshed at a tick once 30 new messages have arrived, or 24 h after the last refresh when there are new
+  ones. Every answer in that channel gets the brief plus the thread's last 20 stored messages (noise left out); a
+  channel's brief is never used in another channel. Admins read it on the channels page.
+- **Learning answer style:** 👍/👎, any reaction on Zer0's messages (`reaction_added` / `reaction_removed`) and
+  replies like "too long" in Zer0's threads feed "how the channel likes answers" at the next refresh. Example: react
+  👎 and reply "too long" to an answer twice; after the next refresh answers there are shorter.
+- **DMs:** the last 10 exchanges verbatim plus a DM brief that summarises older ones (refreshed after 10 more), so "the
+  thing we talked about last week" works.
+- **Updates on demand only:** "@Zer0 what's still open here?" lists the open asks from the brief with thread links;
+  "@Zer0 weekly update" (or "daily update", "metrics for X") answers from channel memory and the agents. Zer0 never
+  posts a scheduled report.
+- **Background budget:** brief refreshes are background work with their own monthly cap,
+  `ZER0_BACKGROUND_BUDGET_USD` (default **$50/month**; **0 = no background work**, so no briefs). When it is reached,
+  refreshes stop until the next month (UTC); answers carry on under `ZER0_MONTHLY_BUDGET_USD`. The channels page shows
+  this month's background spend.
+- **The tick:** `POST /internal/tick` with `Authorization: Bearer $ZER0_TICK_TOKEN` runs the retention purge, then due
+  brief refreshes (at most 5 channels and 5 DMs per tick). Cloud Scheduler job `zer0-tick` calls it every 15 minutes.
+  `ZER0_TICK_TOKEN` empty = the endpoint answers 404 (no purge, no briefs). Locally:
+
+  ```bash
+  ZER0_TICK_TOKEN=local-tick ./mvnw spring-boot:run
+  curl -sf localhost:8090/health && curl -sf -X POST -H 'Authorization: Bearer local-tick' localhost:8090/internal/tick
+  ```
+
 ### Model (`/admin/models`)
 
 The model is chosen at runtime, not at deploy: https://zer0.smalltech.in/admin/models (Zer0 operators
@@ -182,7 +223,15 @@ has moved, **zer0-frontend-web's GitHub Pages deployment is retired**: remove it
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # real model + real tools0
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveChannelMannersCheck   # channel manners, real model
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveActionsCheck          # actions, real model
+set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveChannelBriefCheck     # channel brief, real model
 ```
+
+`ChannelMemoryTest` (part of `verify`) sends signed Slack events through the app: messages, edits and deletes are
+stored, Trello notifications are stored as noise and kept out of the model's context, a DM is answered with the DM
+brief but not stored, Zer0's join reads the channel back, a reaction on Zer0's reply is recorded, the brief and the
+thread's messages reach the model, and a failing store does not stop the reply. `LiveChannelBriefCheck` has the real
+model write a brief from a 60-message fixture with 20 Trello notifications (purpose and an open ask present, no
+Trello noise, at most 1500 characters); skipped without `ZER0_LIVE=1`.
 
 `ChannelMannersTest` (part of `verify`) plays the channel-manners scenarios S1–S13 of `spec/roadmap.md` (Phase 6)
 with a scripted model and checks that the model check runs exactly where the table says. `LiveChannelMannersCheck`
@@ -227,6 +276,9 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
 | `ZER0_LLM_MODEL` | variable, optional | the **starting** default model (default `claude-haiku-5-5`); after that the model is chosen on `/admin/models` without a redeploy |
 | `ZER0_NO_CONFIRM_TOOLS` | variable, optional | small writes that run without Confirm: qualified tool names, comma separated (default in "In Slack: actions"); empty = every write needs Confirm |
+| `ZER0_TICK_TOKEN` | Secret Manager (`zer0-tick-token`) | bearer of `POST /internal/tick` (retention purge, brief refreshes), e.g. `openssl rand -hex 32`; the deploy's `tick` step creates the Cloud Scheduler job `zer0-tick` (every 15 minutes) with it. Unset = 404, no briefs |
+| `ZER0_BACKGROUND_BUDGET_USD` | variable, optional | monthly cap on background model work (briefs), default 50; 0 = no background work. Separate from `ZER0_MONTHLY_BUDGET_USD` |
+| `ZER0_MESSAGE_RETENTION_DAYS` | variable, optional | days to keep stored channel messages; default 0 = forever |
 | `ZER0_MCP_SERVERS` | local runs only | overrides the registry's MCP servers: `name=url,...` (e.g. `tools0=http://localhost:8080/mcp`) |
 | `ZER0_AGENTS_FILE` | local runs only | another registry file instead of the one in the image; `none` = no agents |
 
@@ -322,3 +374,10 @@ Done by hand in Slack by a workspace admin, once, after the channel-manners rele
    give every member a role on each agent.
 4. **Try it:** `/invite @Zer0` in a test channel (one intro line), "@Zer0 what's our refund window?" (short answer
    in the thread), then in that thread "Thanks <name>" to a teammate (silent) and "FYI @Zer0" (👀 only).
+
+## Manual Slack steps (channel memory)
+
+After the channel-memory release is deployed: https://api.slack.com/apps → Zer0 → App Manifest → paste
+`slack/manifest.yml` again (adds the bot events `reaction_added` and `reaction_removed`; no new scope) → Save →
+**Reinstall to Workspace**. Until then reactions on Zer0's messages are not seen; everything else works. The root
+session creates the `zer0-tick-token` secret and runs the deploy that creates the `zer0-tick` scheduler job.

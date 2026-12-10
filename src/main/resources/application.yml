@@ -62,6 +62,15 @@ zer0:
     no-confirm-tools: ${ZER0_NO_CONFIRM_TOOLS:tools0__linear_create_issue,tools0__trello_create_card,tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,tools0__trello_update_card,tools0__trello_comment}
   # Hard monthly spend cap in USD (Zer0's own model calls). 0 disables the cap.
   monthly-budget-usd: ${ZER0_MONTHLY_BUDGET_USD:50}
+  # Channel memory (Phase 8): stored channel messages, channel and DM briefs, the background budget.
+  memory:
+    # Days to keep stored channel messages; older ones are deleted at the next tick. 0 = keep forever.
+    message-retention-days: ${ZER0_MESSAGE_RETENTION_DAYS:0}
+    # Monthly cap in USD on background model work (brief refreshes), separate from the answering cap. When reached,
+    # background work stops until the next month (UTC); answers continue. 0 = no background work.
+    background-budget-usd: ${ZER0_BACKGROUND_BUDGET_USD:50}
+    # Bearer token of POST /internal/tick (Cloud Scheduler, every 15 minutes). Empty: the endpoint answers 404.
+    tick-token: ${ZER0_TICK_TOKEN:}
   # Bearer token for the read-only /admin endpoints (recent turns, ratings). Empty: they are disabled (401).
   admin-token: ${ZER0_ADMIN_TOKEN:}
   slack:

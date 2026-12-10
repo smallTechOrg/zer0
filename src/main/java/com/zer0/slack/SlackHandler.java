@@ -11,6 +11,10 @@ import com.zer0.log.ConversationLog;
 import com.zer0.log.PendingCallLog;
 import com.zer0.identity.Roles;
 import com.zer0.mcp.AgentRegistry;
+import com.zer0.memory.Backfill;
+import com.zer0.memory.ChannelBriefs;
+import com.zer0.memory.ChannelFeedback;
+import com.zer0.memory.ChannelMessages;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -21,6 +25,12 @@ import org.springframework.stereotype.Component;
 /**
  * What Zer0 does with a Slack event or button click: answer @mentions, DMs and follow-ups in threads it is already
  * in, and record 👍/👎 (forwarded to the agents that answered). Every question is logged.
+ *
+ * <p>Channel memory (Phase 8): every channel message event is stored ({@link ChannelMessages}; edits applied,
+ * deletes removed) before Zer0 decides whether it is addressed; a store failure is logged and never stops the reply.
+ * DMs are never stored there (DM memory is the logged turns and the DM brief). When Zer0 joins a channel it reads
+ * back the last 30 days ({@link Backfill}); reactions on its messages go to {@link ChannelFeedback}; every answer gets
+ * the channel's brief (or the DM brief) and the thread's stored messages ({@link Zer0Agent.Memory}).
  */
 @Component
 public class SlackHandler {
@@ -42,12 +52,14 @@ public class SlackHandler {
     static final long STATUS_INTERVAL_MS = 1000;
     /** Thread messages the judgement sees. */
     static final int THREAD_LINES = 8;
+    /** Stored thread messages an answer gets as memory (spec/agent.md › "(b) Channel briefs": at most 20). */
+    static final int MEMORY_THREAD_LINES = 20;
     private static final Pattern MENTION = Pattern.compile("<@[A-Z0-9]+(\\|[^>]*)?>");
     private static final Pattern MENTION_ID = Pattern.compile("<@([A-Z0-9]+)(?:\\|[^>]*)?>");
 
     /** One question to answer. {@code replyThreadTs} is where the reply goes (null: top level of a DM). */
     record Question(String channel, String user, String text, String threadKey, String replyThreadTs, boolean dm,
-            String teamId) {}
+            String teamId, String ts) {}
 
     private final SlackApi slack;
     private final AudienceBuilder audiences;
@@ -60,10 +72,19 @@ public class SlackHandler {
     private final AskerAccess access;
     private final ChannelSettings settings;
     private final AddressClassifier classifier;
+    private final ChannelMessages messages;
+    private final Backfill backfill;
+    private final ChannelBriefs briefs;
+    private final ChannelFeedback feedback;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
             AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections,
-            AskerAccess access, ChannelSettings settings, AddressClassifier classifier) {
+            AskerAccess access, ChannelSettings settings, AddressClassifier classifier, ChannelMessages messages,
+            Backfill backfill, ChannelBriefs briefs, ChannelFeedback feedback) {
+        this.messages = messages;
+        this.backfill = backfill;
+        this.briefs = briefs;
+        this.feedback = feedback;
         this.settings = settings;
         this.classifier = classifier;
         this.access = access;
@@ -87,13 +108,89 @@ public class SlackHandler {
         }
         String team = text(envelope, "team_id") != null ? text(envelope, "team_id") : text(event, "team");
         String type = text(event, "type");
+        // Stored first, whatever Zer0 then decides (and even when it says nothing).
+        remember(event, type);
         if ("member_joined_channel".equals(type)) {
             joined(event, team);
+            return;
+        }
+        if ("reaction_added".equals(type) || "reaction_removed".equals(type)) {
+            reacted(event, "reaction_added".equals(type));
             return;
         }
         Incoming in = incoming(event, team);
         if (in != null) {
             handle(in);
+        }
+    }
+
+    /**
+     * Stores a channel message event in channel memory: a new message (an @mention's {@code app_mention} and its
+     * {@code message} copy are one row), an edit ({@code message_changed}) or a delete ({@code message_deleted}). Bot,
+     * app and system messages are stored as noise. DMs are never stored. Never throws and never posts: a failure only
+     * costs that message its memory.
+     */
+    void remember(JsonObject event, String type) {
+        if (!"message".equals(type) && !"app_mention".equals(type)) {
+            return;
+        }
+        String channel = text(event, "channel");
+        if ("im".equals(text(event, "channel_type")) || ChannelMessages.isDm(channel)) {
+            return;
+        }
+        try {
+            String subtype = text(event, "subtype");
+            if ("message_deleted".equals(subtype)) {
+                String deleted = text(event, "deleted_ts");
+                if (deleted == null && event.get("previous_message") instanceof JsonObject prev) {
+                    deleted = text(prev, "ts");
+                }
+                messages.delete(channel, deleted);
+                return;
+            }
+            if ("message_changed".equals(subtype)) {
+                if (event.get("message") instanceof JsonObject m && text(m, "ts") != null) {
+                    String body = text(m, "text") == null ? "" : text(m, "text");
+                    if (!messages.edit(channel, text(m, "ts"), body)) {
+                        // An edit of a message from before Zer0 was here: kept as it is now.
+                        messages.store(new ChannelMessages.Message(channel, text(m, "ts"), text(m, "thread_ts"),
+                                text(m, "user"), text(m, "bot_id"), text(m, "subtype"), body));
+                    }
+                }
+                return;
+            }
+            if (event.get("hidden") instanceof JsonElement h && h.isJsonPrimitive() && h.getAsBoolean()) {
+                return; // Slack's hidden bookkeeping events (message_replied, …) carry no new message
+            }
+            messages.store(new ChannelMessages.Message(channel, text(event, "ts"), text(event, "thread_ts"),
+                    text(event, "user"), text(event, "bot_id"), subtype, text(event, "text")));
+        } catch (RuntimeException e) {
+            log.warn("Message not stored: channel={} error={}", channel, e.toString());
+        }
+    }
+
+    /** A reaction added or removed: feedback when it is on one of Zer0's messages. */
+    private void reacted(JsonObject event, boolean added) {
+        JsonObject item = event.get("item") instanceof JsonObject i ? i : null;
+        if (item == null || !"message".equals(text(item, "type"))) {
+            return;
+        }
+        String bot;
+        try {
+            bot = slack.botUserId();
+        } catch (RuntimeException e) {
+            log.info("Reaction not handled: bot user unknown ({})", e.getMessage());
+            return;
+        }
+        String channel = text(item, "channel");
+        String ts = text(item, "ts");
+        String itemUser = text(event, "item_user");
+        String user = text(event, "user");
+        String reaction = text(event, "reaction");
+        if (added) {
+            feedback.added(channel, ts, itemUser, user, reaction, bot);
+        } else {
+            feedback.removed(channel, ts, itemUser, user, reaction, bot);
         }
     }
 
@@ -213,7 +310,7 @@ public class SlackHandler {
         String clean = clean(in.raw());
         switch (action) {
             case REPLY -> answer(new Question(in.channel(), in.user(), clean, in.threadKey(), in.threadKey(), false,
-                    in.teamId()), judged);
+                    in.teamId(), in.ts()), judged);
             case HINT -> post(in.channel(), in.threadKey(), HINT);
             case EYES -> {
                 try {
@@ -269,10 +366,16 @@ public class SlackHandler {
         }
         // A DM: the whole DM is one conversation unless the message is in a thread.
         answer(new Question(in.channel(), in.user(), clean, in.thread() != null ? in.thread() : "", in.thread(), true,
-                in.teamId()), new long[] {0, 0});
+                in.teamId(), in.ts()), new long[] {0, 0});
     }
 
-    /** Zer0 was added to a channel: one intro line, once per channel ever, never in an Off channel. */
+    /**
+     * Zer0 was added to a channel: one intro line, once per channel ever, never in an Off channel; then the last 30
+     * days are read back into channel memory. The read-back runs here, on the event's worker thread while Slack's
+     * request is held open (Cloud Run gives CPU only while a request is open, so work started after the response would
+     * crawl); the intro is posted first so it never waits for it. A read-back longer than the hold-open time carries on
+     * after the 200, as any held work does.
+     */
     private void joined(JsonObject event, String team) {
         String channel = text(event, "channel");
         String user = text(event, "user");
@@ -289,12 +392,39 @@ public class SlackHandler {
         touch(channel, team);
         if (ChannelSettings.OFF.equals(settings.mode(channel))) {
             log.info("Joined channel={} (Off: no intro)", channel);
-            return;
-        }
-        if (settings.markIntroduced(channel, team)) {
+        } else if (settings.markIntroduced(channel, team)) {
             post(channel, null, INTRO);
             log.info("Joined channel={}: intro posted", channel);
         }
+        try {
+            backfill.run(channel, team);
+        } catch (RuntimeException e) {
+            log.warn("Backfill failed: channel={} error={}", channel, e.toString());
+        }
+    }
+
+    /**
+     * The memory an answer gets: the channel's brief (a DM: the DM brief, keyed by the DM channel) and, in a channel,
+     * the thread's stored messages without the one being answered (at most {@link #MEMORY_THREAD_LINES}; noise left
+     * out). Anything that fails is left out: memory never stops an answer.
+     */
+    Zer0Agent.Memory memory(Question q) {
+        String brief = null;
+        List<String> lines = List.of();
+        try {
+            brief = (q.dm() ? briefs.dmBrief(q.channel()) : briefs.brief(q.channel()))
+                    .map(ChannelBriefs.Brief::text).orElse(null);
+        } catch (RuntimeException e) {
+            log.warn("Brief not read: channel={} error={}", q.channel(), e.toString());
+        }
+        if (!q.dm() && !q.threadKey().isEmpty()) {
+            try {
+                lines = messages.recentThreadLines(q.channel(), q.threadKey(), q.ts(), MEMORY_THREAD_LINES);
+            } catch (RuntimeException e) {
+                log.warn("Thread memory not read: channel={} error={}", q.channel(), e.toString());
+            }
+        }
+        return new Zer0Agent.Memory(brief, lines);
     }
 
     /**
@@ -440,7 +570,7 @@ public class SlackHandler {
                 access.identities(asker));
         Zer0Agent.Reply reply;
         try {
-            reply = agent.answer(q.text(), conversations.history(conversation, 10), context, status);
+            reply = agent.answer(q.text(), conversations.history(conversation, 10), memory(q), context, status);
         } finally {
             status.close(); // nothing held back may overwrite the answer
         }

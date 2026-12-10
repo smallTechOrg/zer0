@@ -54,7 +54,7 @@ class ChannelsPageTest {
     @BeforeEach
     void reset() {
         IdentityData.reset(jdbc);
-        jdbc.sql("TRUNCATE channel_setting, quiet_thread").update();
+        jdbc.sql("TRUNCATE channel_setting, quiet_thread, channel_brief, background_spend").update();
         owner = IdentityData.user(jdbc, "owner@smalltech.in");
         admin = IdentityData.user(jdbc, "admin@smalltech.in");
         member = IdentityData.user(jdbc, "member@smalltech.in");
@@ -208,5 +208,40 @@ class ChannelsPageTest {
         // Names are escaped.
         settings.touch("C3", "T1", "<script>x</script>");
         assertThat(page(adminBrowser)).doesNotContain("<script>x").contains("&lt;script&gt;");
+    }
+
+    /** Phase 8: each channel's brief (escaped, line breaks kept) and the background spend this month. */
+    @Test
+    void thePageShowsEachChannelsBriefAndTheBackgroundSpend() throws Exception {
+        settings.touch("C1", "T1", "zer0-test");
+        settings.touch("C2", "T1", "general");
+        String empty = page(adminBrowser);
+        assertThat(empty).contains("Background spend this month (channel briefs): $0.00 of $50.00.")
+                .contains("No brief yet");
+
+        jdbc.sql("""
+                INSERT INTO channel_brief (channel_id, kind, brief, text, last_ts, updated_at)
+                VALUES ('C1', 'channel', '{}', ?, '1.000001', '2026-12-10T08:30:00Z')""")
+                .param("Purpose: launch the <b>pricing</b> page.\nOpen asks: Vartika asked Ravi for the logs (thread 1.1)")
+                .update();
+        // A DM brief never shows on the channels page.
+        jdbc.sql("INSERT INTO channel_brief (channel_id, kind, text) VALUES ('DSAI', 'dm', 'Sai DM summary')").update();
+        jdbc.sql("INSERT INTO background_spend (kind, channel_id, cost_usd) VALUES ('brief', 'C1', 12.345)").update();
+
+        String page = page(ownerBrowser);
+        String row = page.substring(page.indexOf("#zer0-test"));
+        row = row.substring(0, row.indexOf("</tr>"));
+        assertThat(row).contains("Purpose: launch the &lt;b&gt;pricing&lt;/b&gt; page.<br>Open asks: Vartika asked Ravi")
+                .contains("Updated 2026-12-10 08:30 UTC");
+        String general = page.substring(page.indexOf("#general"));
+        assertThat(general.substring(0, general.indexOf("</tr>"))).contains("No brief yet");
+        assertThat(page).doesNotContain("Sai DM summary").contains("$12.35 of $50.00.")
+                .doesNotContain("The cap is reached");
+
+        jdbc.sql("INSERT INTO background_spend (kind, channel_id, cost_usd) VALUES ('brief', 'C1', 40)").update();
+        assertThat(page(adminBrowser)).contains("$52.35 of $50.00.").contains("The cap is reached")
+                .contains("Answers continue.");
+        // Members still may not see it.
+        mvc.perform(get(PAGE).cookie(memberBrowser.cookie())).andExpect(status().isForbidden());
     }
 }

@@ -3,6 +3,8 @@ package com.zer0.web;
 import com.zer0.identity.Directory;
 import com.zer0.identity.Roles;
 import com.zer0.identity.WebSessions;
+import com.zer0.memory.BackgroundBudget;
+import com.zer0.memory.ChannelBriefs;
 import com.zer0.slack.ChannelSettings;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.ZoneOffset;
@@ -22,7 +24,9 @@ import org.springframework.web.bind.annotation.RestController;
 /**
  * The channels page (spec/slack-teammate.md › "Admin channel switch"): tenant owners and admins see every channel Zer0
  * is in or has heard from in the tenant's Slack workspaces and switch each On / Quiet / Off. CSRF on every POST; every
- * change is logged by {@link ChannelSettings} with {@code zer0:<user id>}.
+ * change is logged by {@link ChannelSettings} with {@code zer0:<user id>}. From Phase 8 each channel shows its brief
+ * (purpose, people, topics, open asks, answer style; {@link ChannelBriefs}) and the page shows the background spend
+ * this month against ZER0_BACKGROUND_BUDGET_USD ({@link BackgroundBudget}).
  */
 @RestController
 public class ChannelsPageController {
@@ -39,11 +43,16 @@ public class ChannelsPageController {
     private final WebAuth auth;
     private final Directory directory;
     private final ChannelSettings settings;
+    private final ChannelBriefs briefs;
+    private final BackgroundBudget budget;
 
-    public ChannelsPageController(WebAuth auth, Directory directory, ChannelSettings settings) {
+    public ChannelsPageController(WebAuth auth, Directory directory, ChannelSettings settings, ChannelBriefs briefs,
+            BackgroundBudget budget) {
         this.auth = auth;
         this.directory = directory;
         this.settings = settings;
+        this.briefs = briefs;
+        this.budget = budget;
     }
 
     private Optional<ResponseEntity<String>> refuse(WebSessions.Session session, String tenant) {
@@ -78,12 +87,15 @@ public class ChannelsPageController {
                 .append("<p class=\"note\">On: Zer0 answers when asked and may chip in. Quiet: it answers only when "
                         + "asked directly. Off: it does not post in the channel at all, and Slack cannot switch it "
                         + "back on.</p>");
+        b.append(spendLine());
 
         List<ChannelSettings.Channel> channels = settings.tenantChannels(tenant);
         if (channels.isEmpty()) {
             b.append("<p>No channels yet: Zer0 lists a channel once it is added to it or hears from it.</p>");
         } else {
-            b.append("<table><tr><th>Channel</th><th>Mode</th><th>Set by</th></tr>");
+            Map<String, ChannelBriefs.Brief> byChannel = briefs.briefs(channels.stream().map(ChannelSettings.Channel::id)
+                    .toList());
+            b.append("<table><tr><th>Channel</th><th>Mode</th><th>Set by</th><th>Brief</th></tr>");
             for (ChannelSettings.Channel c : channels) {
                 b.append("<tr><td>").append(c.name() == null ? "" : "#" + Html.e(c.name()))
                         .append(" <span class=\"note\">").append(Html.e(c.id())).append("</span></td><td>")
@@ -98,11 +110,41 @@ public class ChannelsPageController {
                 b.append("<button>Save</button></form></td><td>").append(Html.e(who(c.setBy())))
                         .append("<br><span class=\"note\">")
                         .append(c.setAt() == null ? "" : Html.e(WHEN.format(c.setAt().atZoneSameInstant(ZoneOffset.UTC))))
-                        .append("</span></td></tr>");
+                        .append("</span></td><td>").append(brief(byChannel.get(c.id()))).append("</td></tr>");
             }
             b.append("</table>");
         }
         return Html.page(HttpStatus.OK, "Channels · " + t.name(), b.toString(), Html.nav(true));
+    }
+
+    /** Background spend this month against the cap; a note when the cap is reached. */
+    private String spendLine() {
+        try {
+            java.math.BigDecimal spent = budget.spentThisMonth();
+            java.math.BigDecimal cap = budget.cap();
+            String line = "<p class=\"note\">Background spend this month (channel briefs): $"
+                    + Html.e(spent.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString()) + " of $"
+                    + Html.e(cap.setScale(2, java.math.RoundingMode.HALF_UP).toPlainString()) + ".";
+            if (cap.signum() <= 0) {
+                line += " <b>Background work is off (ZER0_BACKGROUND_BUDGET_USD is 0).</b>";
+            } else if (spent.compareTo(cap) >= 0) {
+                line += " <b>The cap is reached: briefs are not refreshed until next month (UTC). Answers continue.</b>";
+            }
+            return line + "</p>";
+        } catch (RuntimeException e) {
+            return "<p class=\"err\">Background spend could not be read.</p>";
+        }
+    }
+
+    /** A channel's brief as escaped text with line breaks, and when it was refreshed; a note when there is none. */
+    private static String brief(ChannelBriefs.Brief brief) {
+        if (brief == null || brief.text() == null || brief.text().isBlank()) {
+            return "<span class=\"note\">No brief yet: written after 30 messages or a day with new messages.</span>";
+        }
+        return "<div class=\"brief\">" + Html.e(brief.text()).replace("\n", "<br>") + "</div><span class=\"note\">"
+                + (brief.updatedAt() == null ? ""
+                        : "Updated " + Html.e(WHEN.format(brief.updatedAt().atZoneSameInstant(ZoneOffset.UTC))))
+                + "</span>";
     }
 
     /** Who set a mode: a Zer0 user's email for {@code zer0:<id>}, "Slack <id>" for a Slack user, "-" when never set. */

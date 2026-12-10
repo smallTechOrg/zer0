@@ -9,15 +9,53 @@ import org.springframework.boot.context.properties.bind.ConstructorBinding;
 /** Every Zer0 setting, bound from {@code zer0.*} (environment variables ZER0_*). */
 @ConfigurationProperties(prefix = "zer0")
 public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
-        Identity identity, Actions actions) {
+        Identity identity, Actions actions, Memory memory) {
 
     @ConstructorBinding
     public Zer0Properties {}
 
+    /** The Phase 7 shape, without channel-memory settings (they then take their defaults). */
+    public Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
+            Identity identity, Actions actions) {
+        this(model, monthlyBudgetUsd, slack, mcp, adminToken, identity, actions, null);
+    }
+
     /** The Phase 6 shape, without action settings (they then take their defaults). */
     public Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
             Identity identity) {
-        this(model, monthlyBudgetUsd, slack, mcp, adminToken, identity, null);
+        this(model, monthlyBudgetUsd, slack, mcp, adminToken, identity, null, null);
+    }
+
+    /**
+     * Channel memory (spec/slack-teammate.md › "Channel memory", "Budgets"; Phase 8).
+     * {@code messageRetentionDays} is ZER0_MESSAGE_RETENTION_DAYS: stored channel messages older than this many days
+     * are deleted at the tick; 0 (the default) keeps them forever. {@code backgroundBudgetUsd} is
+     * ZER0_BACKGROUND_BUDGET_USD (default 50): the monthly cap on background model work (briefs; later proactive
+     * checks and roundups), separate from the answering cap; 0 or less turns background work off. {@code tickToken}
+     * is ZER0_TICK_TOKEN, the bearer of {@code POST /internal/tick}; empty disables the endpoint (404).
+     */
+    public record Memory(Integer messageRetentionDays, BigDecimal backgroundBudgetUsd, String tickToken) {
+
+        public static final BigDecimal DEFAULT_BACKGROUND_BUDGET_USD = new BigDecimal("50");
+        public static final Memory DEFAULT = new Memory(0, DEFAULT_BACKGROUND_BUDGET_USD, "");
+
+        /** Days to keep stored messages; 0 = forever (negative values count as 0). */
+        public int retentionDays() {
+            return messageRetentionDays == null ? 0 : Math.max(0, messageRetentionDays);
+        }
+
+        /** The background cap in USD; unset = 50. */
+        public BigDecimal backgroundBudget() {
+            return backgroundBudgetUsd == null ? DEFAULT_BACKGROUND_BUDGET_USD : backgroundBudgetUsd;
+        }
+
+        public boolean tickEnabled() {
+            return hasText(tickToken);
+        }
+    }
+
+    public Memory memory() {
+        return memory != null ? memory : Memory.DEFAULT;
     }
 
     /**
