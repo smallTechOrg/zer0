@@ -76,17 +76,17 @@ An old name may be read as a fallback for one release while deploys move over.
 
 ## Agents against this page
 
-Kept up to date by the work that changes them (SMA-176, SMA-121, SMA-128).
+Kept up to date by the work that changes them (SMA-176, SMA-121, SMA-128, SMA-188).
 
 | Agent | Registry | Zer0-only sign-in | MCP conventions | `/health` | Settings |
 |---|---|---|---|---|---|
 | tools0 | yes | yes | yes (`TOOLS0_MCP_TOKEN`; old per-tenant DB tokens still accepted) | yes | yes |
-| sales0 | yes | yes | yes | yes | yes (`SALES0_PUBLIC_BASE_URL` read as fallback) |
+| sales0 | yes | yes | yes | yes | yes |
 | cloud0 | yes | yes | yes, with the weekly exceptions | yes | yes |
-| router0 | yes | yes | yes, with the model-list exception | yes | yes (`ROUTER0_DASHBOARD_URL` read as fallback) |
-| chatbot0 | yes | yes | yes | yes | public URL, MCP token, version prefixed; many older settings still unprefixed |
+| router0 | yes | yes | yes, with the model-list exception | yes | partly: the gateway still reads `DATABASE_URL`, `JWT_SECRET`, `AES_KEY`, `DB_MAX_CONNS`, `LOG_LEVEL` unprefixed |
+| chatbot0 | yes | yes | yes | yes | yes |
 | account0 | yes | yes (no-login mode only on a developer machine) | yes | yes | yes |
-| inbox0 | yes | yes | yes (`search_mail` `total` is Gmail's estimate) | yes | yes (`AGENT_` names read as fallback) |
+| inbox0 | yes | yes | yes (`search_mail` `total` is Gmail's estimate) | yes | yes |
 | scraper0 | yes | yes | yes | yes | yes |
 
-State on 2026-12-10. Fallback names are removed one release later.
+State on 2026-12-10. No agent reads an old setting name any more. Every agent's `/health` has an uptime check (infra `monitoring_alerts.tf`).
