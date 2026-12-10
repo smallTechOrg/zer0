@@ -54,7 +54,8 @@ class ChannelsPageTest {
     @BeforeEach
     void reset() {
         IdentityData.reset(jdbc);
-        jdbc.sql("TRUNCATE channel_setting, quiet_thread, channel_brief, background_spend").update();
+        jdbc.sql("TRUNCATE channel_setting, quiet_thread, channel_brief, background_spend, nudge_post, tracked_item")
+                .update();
         owner = IdentityData.user(jdbc, "owner@smalltech.in");
         admin = IdentityData.user(jdbc, "admin@smalltech.in");
         member = IdentityData.user(jdbc, "member@smalltech.in");
@@ -243,5 +244,44 @@ class ChannelsPageTest {
                 .contains("Answers continue.");
         // Members still may not see it.
         mvc.perform(get(PAGE).cookie(memberBrowser.cookie())).andExpect(status().isForbidden());
+    }
+
+    /** Phase 9: the nudges, roundups and unasked replies of the last 30 days per channel. */
+    @Test
+    void thePageShowsTheUnaskedPostsOfTheLast30DaysPerChannel() throws Exception {
+        settings.touch("C1", "T1", "zer0-test");
+        settings.touch("C2", "T1", "general");
+        String empty = page(adminBrowser);
+        String row = empty.substring(empty.indexOf("#zer0-test"));
+        assertThat(row.substring(0, row.indexOf("</tr>"))).contains("0 nudges, 0 roundups, 0 unasked replies");
+        assertThat(empty).contains("<th>Unasked (30 days)</th>");
+
+        jdbc.sql("""
+                INSERT INTO nudge_post (kind, channel_id, thread_ts, items, text, message_ts, created_at) VALUES
+                ('nudge', 'C1', '1.1', 1, '<@USAI> SMA-12 “Fix <login>” was due 8 Dec. Still on?', '9.1', now() - interval '1 day'),
+                ('roundup', 'C1', NULL, 3, 'Weekly roundup: 3 open items here may need a look.', '9.2', now() - interval '2 days'),
+                ('nudge', 'C1', '1.2', 1, 'An old nudge from long ago', '9.3', now() - interval '40 days'),
+                ('nudge', 'C2', '2.1', 1, 'General nudge', '9.4', now() - interval '3 days')""").update();
+        // An unasked (PROACTIVE) reply in C1, and one in a DM that is not on this page.
+        long conv = jdbc.sql("""
+                INSERT INTO conversation (channel_id, thread_ts, is_dm) VALUES ('C1', '1.5', false) RETURNING id""")
+                .query(Long.class).single();
+        jdbc.sql("INSERT INTO turn (conversation_id, question, reply, outcome) VALUES (?, 'q', 'r', 'PROACTIVE')")
+                .param(conv).update();
+        jdbc.sql("INSERT INTO turn (conversation_id, question, reply, outcome) VALUES (?, 'q', 'r', 'REPLIED')")
+                .param(conv).update();
+
+        String page = page(ownerBrowser);
+        String c1 = page.substring(page.indexOf("#zer0-test"));
+        c1 = c1.substring(0, c1.indexOf("</tr>"));
+        assertThat(c1).contains("1 nudge, 1 roundup, 1 unasked reply")
+                .contains("nudge</span> &lt;@USAI&gt; SMA-12 “Fix &lt;login&gt;” was due 8 Dec. Still on?")
+                .contains("roundup (3)</span> Weekly roundup: 3 open items here may need a look.")
+                .doesNotContain("An old nudge").doesNotContain("General nudge");
+        assertThat(c1.indexOf("SMA-12")).isLessThan(c1.indexOf("Weekly roundup"));
+        String c2 = page.substring(page.indexOf("#general"));
+        assertThat(c2.substring(0, c2.indexOf("</tr>"))).contains("1 nudge, 0 roundups, 0 unasked replies")
+                .contains("General nudge");
+        jdbc.sql("TRUNCATE turn, conversation RESTART IDENTITY CASCADE").update();
     }
 }

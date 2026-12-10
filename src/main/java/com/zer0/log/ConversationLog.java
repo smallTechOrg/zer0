@@ -199,6 +199,31 @@ public class ConversationLog {
                 .query(Long.class).single();
     }
 
+    /** The outcome of an unasked thread reply (Phase 9; {@code ProactiveReplies.TURN_OUTCOME}). */
+    public static final String PROACTIVE = "PROACTIVE";
+
+    /**
+     * An unasked reply Zer0 posted in a thread (spec/slack-teammate.md › "Proactive input (Phase 9)"): the person's
+     * message as the question, Zer0's reply and where it was posted ({@code reply_ts}), the read-only look-up's tool
+     * calls for the audit. Cost and tokens are 0: the model spend is in {@code background_spend}, so it never counts
+     * against the monthly answering budget. The proactive limits count these rows.
+     */
+    public long insertProactive(long conversationId, String slackUserId, String text, String reply, String replyTs,
+            List<Zer0Agent.ToolUse> tools) {
+        if (reply == null || reply.isBlank()) {
+            throw new IllegalArgumentException("a proactive turn needs its reply");
+        }
+        return jdbc.sql("""
+                        INSERT INTO turn (conversation_id, slack_user_id, question, reply, outcome, tool_calls,
+                                          reply_ts, input_tokens, output_tokens, cost_usd)
+                        VALUES (:c, :u, :q, :r, :o, CAST(:tools AS jsonb), :ts, 0, 0, 0) RETURNING id
+                        """)
+                .param("c", conversationId).param("u", slackUserId).param("q", text == null ? "" : text)
+                .param("r", reply).param("o", PROACTIVE).param("tools", GSON.toJson(tools == null ? List.of() : tools))
+                .param("ts", replyTs)
+                .query(Long.class).single();
+    }
+
     /** Who asked the question of the thread's newest replied turn, or empty when Zer0 has not answered there. */
     public Optional<String> lastReplyAsker(String channelId, String threadTs) {
         return jdbc.sql("""

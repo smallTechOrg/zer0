@@ -185,12 +185,15 @@ Options considered: (1) no brief, only the last N raw messages; (2) embeddings a
   reactions). If a tools0 read tool is not offered, those items are skipped, not guessed (spec/roadmap.md › Phase 9). Rules decide; nudge and roundup texts are templates. This
   keeps them concrete, predictable and free. Open asks come from the brief (a model output of Phase 8), so the
   model's part is only to notice asks.
-- **Decided: proactive replies use two cheap steps.** A code prefilter (channel On, thread not quiet, human author,
-  ≥ 6 words or a link/identifier, not addressed to Zer0, per-channel limits, background budget left), then `oneShot`
+- **Decided: proactive replies use two cheap steps.** A code prefilter (order and hook words in
+  spec/slack-teammate.md › Proactive input), then `oneShot` on the default model (runtime setting `model.default`)
   with tool `consider_message` {`action`: `none` | `look_up`, `kind`: `existing_item` | `duplicate` |
   `missed_date` | `number`, `query`: string}. On `look_up`, a restricted `Zer0Agent` run: read-only tools only, max 3
-  steps, prompt "answer NONE unless a tool result gives a concrete item". Code then requires a URL or identifier from
-  a tool result in the reply and ≤ 2 lines; otherwise nothing is posted.
+  model turns, prompt "answer NONE unless a tool result gives a concrete item". Code then validates the reply
+  (rules in spec/slack-teammate.md › Proactive input: every link must come from a successful tool result of that
+  run); otherwise nothing is posted. Spend is logged with kind `proactive`.
+- **Decided: tag hardening.** Before matching tags and mentions, text is NFKC-normalised, format characters are
+  stripped, angle-bracket lookalikes and numeric entities are folded, and matching uses UNICODE_CASE.
 - **Decided: background identity.** Background reads run on behalf of a real person: the owner of the watched item or
   the author of the message being considered, if linked to a Zer0 account, with only read-only tools; nothing is
   posted outside the thread it came from. No linked person → skipped. No new agent contract is needed.

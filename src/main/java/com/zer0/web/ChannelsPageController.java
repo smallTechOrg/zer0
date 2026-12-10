@@ -5,6 +5,7 @@ import com.zer0.identity.Roles;
 import com.zer0.identity.WebSessions;
 import com.zer0.memory.BackgroundBudget;
 import com.zer0.memory.ChannelBriefs;
+import com.zer0.proactive.Nudges;
 import com.zer0.slack.ChannelSettings;
 import jakarta.servlet.http.HttpServletRequest;
 import java.time.ZoneOffset;
@@ -26,7 +27,9 @@ import org.springframework.web.bind.annotation.RestController;
  * is in or has heard from in the tenant's Slack workspaces and switch each On / Quiet / Off. CSRF on every POST; every
  * change is logged by {@link ChannelSettings} with {@code zer0:<user id>}. From Phase 8 each channel shows its brief
  * (purpose, people, topics, open asks, answer style; {@link ChannelBriefs}) and the page shows the background spend
- * this month against ZER0_BACKGROUND_BUDGET_USD ({@link BackgroundBudget}).
+ * this month against ZER0_BACKGROUND_BUDGET_USD ({@link BackgroundBudget}). From Phase 9 each channel shows what Zer0
+ * posted unasked in the last 30 days: nudges and roundups ({@link Nudges#sentSince}) and the number of unasked replies
+ * (PROACTIVE turns).
  */
 @RestController
 public class ChannelsPageController {
@@ -45,14 +48,20 @@ public class ChannelsPageController {
     private final ChannelSettings settings;
     private final ChannelBriefs briefs;
     private final BackgroundBudget budget;
+    private final Nudges nudges;
+
+    /** Unasked posts shown per channel: the last 30 days, the newest few listed. */
+    static final java.time.Duration UNASKED_WINDOW = java.time.Duration.ofDays(30);
+    static final int UNASKED_LISTED = 5;
 
     public ChannelsPageController(WebAuth auth, Directory directory, ChannelSettings settings, ChannelBriefs briefs,
-            BackgroundBudget budget) {
+            BackgroundBudget budget, Nudges nudges) {
         this.auth = auth;
         this.directory = directory;
         this.settings = settings;
         this.briefs = briefs;
         this.budget = budget;
+        this.nudges = nudges;
     }
 
     private Optional<ResponseEntity<String>> refuse(WebSessions.Session session, String tenant) {
@@ -93,9 +102,21 @@ public class ChannelsPageController {
         if (channels.isEmpty()) {
             b.append("<p>No channels yet: Zer0 lists a channel once it is added to it or hears from it.</p>");
         } else {
-            Map<String, ChannelBriefs.Brief> byChannel = briefs.briefs(channels.stream().map(ChannelSettings.Channel::id)
-                    .toList());
-            b.append("<table><tr><th>Channel</th><th>Mode</th><th>Set by</th><th>Brief</th></tr>");
+            List<String> ids = channels.stream().map(ChannelSettings.Channel::id).toList();
+            Map<String, ChannelBriefs.Brief> byChannel = briefs.briefs(ids);
+            Map<String, List<Nudges.Sent>> sent;
+            Map<String, Long> unasked;
+            boolean unaskedKnown = true;
+            try {
+                sent = nudges.sentSince(ids, UNASKED_WINDOW);
+                unasked = nudges.unaskedRepliesSince(ids, UNASKED_WINDOW);
+            } catch (RuntimeException e) {
+                sent = Map.of();
+                unasked = Map.of();
+                unaskedKnown = false;
+            }
+            b.append("<table><tr><th>Channel</th><th>Mode</th><th>Set by</th><th>Brief</th>"
+                    + "<th>Unasked (30 days)</th></tr>");
             for (ChannelSettings.Channel c : channels) {
                 b.append("<tr><td>").append(c.name() == null ? "" : "#" + Html.e(c.name()))
                         .append(" <span class=\"note\">").append(Html.e(c.id())).append("</span></td><td>")
@@ -110,7 +131,11 @@ public class ChannelsPageController {
                 b.append("<button>Save</button></form></td><td>").append(Html.e(who(c.setBy())))
                         .append("<br><span class=\"note\">")
                         .append(c.setAt() == null ? "" : Html.e(WHEN.format(c.setAt().atZoneSameInstant(ZoneOffset.UTC))))
-                        .append("</span></td><td>").append(brief(byChannel.get(c.id()))).append("</td></tr>");
+                        .append("</span></td><td>").append(brief(byChannel.get(c.id()))).append("</td><td>")
+                        .append(unaskedKnown ? unasked(sent.getOrDefault(c.id(), List.of()),
+                                unasked.getOrDefault(c.id(), 0L))
+                                : "<span class=\"err\">Could not be read.</span>")
+                        .append("</td></tr>");
             }
             b.append("</table>");
         }
@@ -145,6 +170,31 @@ public class ChannelsPageController {
                 + (brief.updatedAt() == null ? ""
                         : "Updated " + Html.e(WHEN.format(brief.updatedAt().atZoneSameInstant(ZoneOffset.UTC))))
                 + "</span>";
+    }
+
+    /** Nudges, roundups and unasked replies of one channel in the last 30 days; the newest few nudges listed. */
+    static String unasked(List<Nudges.Sent> sent, long replies) {
+        long nudgeCount = sent.stream().filter(x -> "nudge".equals(x.kind())).count();
+        long roundupCount = sent.size() - nudgeCount;
+        StringBuilder b = new StringBuilder();
+        b.append(nudgeCount).append(nudgeCount == 1 ? " nudge, " : " nudges, ").append(roundupCount)
+                .append(roundupCount == 1 ? " roundup, " : " roundups, ").append(replies)
+                .append(replies == 1 ? " unasked reply" : " unasked replies");
+        if (!sent.isEmpty()) {
+            b.append("<ul class=\"nudges\">");
+            for (Nudges.Sent x : sent.subList(0, Math.min(UNASKED_LISTED, sent.size()))) {
+                String text = x.text() == null ? "" : x.text();
+                if (text.length() > 300) {
+                    text = text.substring(0, 299) + "…";
+                }
+                b.append("<li><span class=\"note\">")
+                        .append(Html.e(WHEN.format(x.at().atZoneSameInstant(ZoneOffset.UTC)))).append(" · ")
+                        .append("nudge".equals(x.kind()) ? "nudge" : "roundup (" + x.items() + ")")
+                        .append("</span> ").append(Html.e(text)).append("</li>");
+            }
+            b.append("</ul>");
+        }
+        return b.toString();
     }
 
     /** Who set a mode: a Zer0 user's email for {@code zer0:<id>}, "Slack <id>" for a Slack user, "-" when never set. */

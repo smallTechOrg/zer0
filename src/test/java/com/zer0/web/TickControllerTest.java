@@ -107,7 +107,8 @@ class TickControllerTest {
 
     @BeforeEach
     void reset() {
-        jdbc.sql("TRUNCATE slack_message, channel_brief, zer0_reaction, background_spend").update();
+        jdbc.sql("TRUNCATE slack_message, channel_brief, zer0_reaction, background_spend, nudge_post, tracked_item, "
+                + "tracked_scan, channel_roundup RESTART IDENTITY CASCADE").update();
         Model.calls.set(0);
     }
 
@@ -167,11 +168,75 @@ class TickControllerTest {
         for (int i = 0; i < 40; i++) {
             store("C2", Instant.now().minusSeconds(600 - i), i, "launch step " + i);
         }
+        store("C2", Instant.now().minusSeconds(60), 99, "https://linear.app/smalltech/issue/SMA-12");
         JsonObject r = tick();
         assertThat(r.get("channelBriefs").getAsInt()).isZero();
         assertThat(r.get("backgroundBudgetReached").getAsBoolean()).isTrue();
         assertThat(briefs.brief("C2")).isEmpty();
         assertThat(Model.calls.get()).isZero();
+        // Phase 9 steps stop too (background work), so nothing is tracked or nudged.
+        assertThat(r.get("proactive").getAsString()).isEqualTo("budget");
+        assertThat(jdbc.sql("SELECT count(*) FROM tracked_item").query(Long.class).single()).isZero();
+    }
+
+    /** Phase 9: after the purge and briefs, the tick tracks references and asks and reports the proactive steps. */
+    @Test
+    void aTickTracksReferencesAndReportsTheProactiveSteps() throws Exception {
+        store("C5", Instant.now().minusSeconds(60), 1, "bug: https://linear.app/smalltech/issue/SMA-12 and "
+                + "https://trello.com/c/Card1234");
+        JsonObject r = tick();
+        assertThat(r.get("trackedRefs").getAsInt()).isEqualTo(2);
+        assertThat(r.get("trackedAsks").getAsInt()).isZero();
+        assertThat(r.get("proactive").getAsString()).isIn("done", "outside working hours");
+        assertThat(jdbc.sql("SELECT kind || ' ' || ref || ' ' || owner_slack_id FROM tracked_item ORDER BY id")
+                .query(String.class).list()).containsExactly("linear SMA-12 USAI", "trello https://trello.com/c/Card1234 USAI");
+        // Seen once: the next tick finds nothing new.
+        assertThat(tick().get("trackedRefs").getAsInt()).isZero();
+    }
+
+    @Autowired
+    com.zer0.mcp.AgentRegistry agents;
+
+    @Autowired
+    com.zer0.slack.AskerAccess access;
+
+    @Autowired
+    com.zer0.slack.SlackApi slackApi;
+
+    @Autowired
+    com.zer0.slack.ChannelSettings channelSettings;
+
+    TickController at(Instant now) {
+        java.time.Clock clock = java.time.Clock.fixed(now, java.time.ZoneOffset.UTC);
+        var items = new com.zer0.proactive.TrackedItems(jdbc, briefs, slackApi, clock);
+        var nudges = new com.zer0.proactive.Nudges(jdbc, items, agents, access, slackApi, channelSettings, clock);
+        var roundups = new com.zer0.proactive.Roundups(jdbc, items, nudges, slackApi, clock);
+        return new TickController(new Zer0Properties(null, null, null, null, null, null, null,
+                new Zer0Properties.Memory(0, new BigDecimal("1"), TOKEN)), messages, briefs, budget, items, nudges,
+                roundups);
+    }
+
+    @Test
+    void checksNudgesAndRoundupsRunOnlyInWorkingHoursAndSurviveSlackBeingDown() {
+        // A watched item whose last check says it is overdue; Slack is not reachable in this context.
+        jdbc.sql("""
+                INSERT INTO tracked_item (kind, ref, channel_id, thread_ts, owner_slack_id, state, last_checked)
+                VALUES ('linear', 'SMA-13', 'C7', '1765200000.000001', 'USAI',
+                        '{"urgent":true,"stale":true,"mention":"USAI","line":"SMA-13 was due 8 Dec"}', now())""")
+                .update();
+        // Saturday afternoon in Kolkata: tracking only.
+        Map<String, Object> weekend = at(Instant.parse("2026-12-12T09:30:00Z")).tick("Bearer " + TOKEN).getBody();
+        assertThat(weekend).containsEntry("proactive", "outside working hours").doesNotContainKey("nudges");
+        // Wednesday 15:00 in Kolkata: checks, urgent nudges and roundups run; the failed posts are skipped, not errors.
+        Map<String, Object> wednesday = at(Instant.parse("2026-12-09T09:30:00Z")).tick("Bearer " + TOKEN).getBody();
+        assertThat(wednesday).containsEntry("proactive", "done").containsEntry("nudges", 0)
+                .containsEntry("roundups", 0).containsKeys("itemsChecked", "itemsSkipped", "trackedRefs");
+        assertThat(jdbc.sql("SELECT count(*) FROM nudge_post").query(Long.class).single()).isZero();
+        assertThat(jdbc.sql("SELECT nudges FROM tracked_item").query(Integer.class).single()).isZero();
+        // The Phase 8 constructor has no watched items.
+        assertThat(new TickController(new Zer0Properties(null, null, null, null, null, null, null,
+                new Zer0Properties.Memory(0, new BigDecimal("1"), TOKEN)), messages, briefs, budget)
+                .tick("Bearer " + TOKEN).getBody()).containsEntry("proactive", "off");
     }
 
     @Test
