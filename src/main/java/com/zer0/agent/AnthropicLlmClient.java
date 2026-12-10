@@ -46,19 +46,26 @@ public class AnthropicLlmClient implements LlmClient {
     @Override
     public LlmSession start(String systemPrompt, List<ToolSpec> tools) {
         List<Tool> sdkTools = tools.stream().map(AnthropicLlmClient::toTool).toList();
-        return new Session(client(), model, systemPrompt, sdkTools);
+        return new Session(client(), model, systemPrompt, sdkTools, this::pick);
     }
 
     @Override
     public LlmTurn oneShot(String systemPrompt, String userText, ToolSpec tool) {
+        return oneShot(model, systemPrompt, userText, tool);
+    }
+
+    /** One small call on {@code model} (this client's own model when null or blank). */
+    @Override
+    public LlmTurn oneShot(String model, String systemPrompt, String userText, ToolSpec tool) {
         MessageCreateParams.Builder params = MessageCreateParams.builder()
-                .model(model)
+                .model(pick(model))
                 .maxTokens(ONE_SHOT_MAX_TOKENS)
                 .outputConfig(OutputConfig.builder().effort(OutputConfig.Effort.LOW).build())
                 .system(systemPrompt)
                 .addUserMessage(userText)
                 .addTool(toTool(tool))
-                .toolChoice(com.anthropic.models.messages.ToolChoiceTool.builder().name(tool.name()).build());
+                // Not forced: Claude Sonnet/Opus 5.5 reject a forced tool_choice (see LlmClient#oneShot).
+                .toolChoice(com.anthropic.models.messages.ToolChoiceAuto.builder().build());
         Message response;
         try {
             response = client().messages().create(params.build());
@@ -70,6 +77,15 @@ public class AnthropicLlmClient implements LlmClient {
             throw new LlmException(e.getClass().getSimpleName(), e.getMessage(), e);
         }
         return toTurn(response);
+    }
+
+    private String pick(String requested) {
+        return requested == null || requested.isBlank() ? model : requested.strip();
+    }
+
+    @Override
+    public String activeModel() {
+        return model;
     }
 
     private static String serviceFailure(AnthropicServiceException e) {
@@ -161,16 +177,24 @@ public class AnthropicLlmClient implements LlmClient {
     private static final class Session implements LlmSession {
 
         private final AnthropicClient client;
-        private final String model;
         private final String systemPrompt;
         private final List<Tool> tools;
+        private final java.util.function.UnaryOperator<String> pick;
         private final List<MessageParam> messages = new ArrayList<>();
+        private volatile String model;
 
-        Session(AnthropicClient client, String model, String systemPrompt, List<Tool> tools) {
+        Session(AnthropicClient client, String model, String systemPrompt, List<Tool> tools,
+                java.util.function.UnaryOperator<String> pick) {
             this.client = client;
             this.model = model;
             this.systemPrompt = systemPrompt;
             this.tools = tools;
+            this.pick = pick;
+        }
+
+        @Override
+        public void useModel(String model) {
+            this.model = pick.apply(model);
         }
 
         @Override

@@ -4,11 +4,99 @@ import java.math.BigDecimal;
 import java.math.RoundingMode;
 import java.time.Duration;
 import org.springframework.boot.context.properties.ConfigurationProperties;
+import org.springframework.boot.context.properties.bind.ConstructorBinding;
 
 /** Every Zer0 setting, bound from {@code zer0.*} (environment variables ZER0_*). */
 @ConfigurationProperties(prefix = "zer0")
 public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
-        Identity identity) {
+        Identity identity, Actions actions, Memory memory) {
+
+    @ConstructorBinding
+    public Zer0Properties {}
+
+    /** The Phase 7 shape, without channel-memory settings (they then take their defaults). */
+    public Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
+            Identity identity, Actions actions) {
+        this(model, monthlyBudgetUsd, slack, mcp, adminToken, identity, actions, null);
+    }
+
+    /** The Phase 6 shape, without action settings (they then take their defaults). */
+    public Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack slack, Mcp mcp, String adminToken,
+            Identity identity) {
+        this(model, monthlyBudgetUsd, slack, mcp, adminToken, identity, null, null);
+    }
+
+    /**
+     * Channel memory (spec/slack-teammate.md › "Channel memory", "Budgets"; Phase 8).
+     * {@code messageRetentionDays} is ZER0_MESSAGE_RETENTION_DAYS: stored channel messages older than this many days
+     * are deleted at the tick; 0 (the default) keeps them forever. {@code backgroundBudgetUsd} is
+     * ZER0_BACKGROUND_BUDGET_USD (default 50): the monthly cap on background model work (briefs; later proactive
+     * checks and roundups), separate from the answering cap; 0 or less turns background work off. {@code tickToken}
+     * is ZER0_TICK_TOKEN, the bearer of {@code POST /internal/tick}; empty disables the endpoint (404).
+     */
+    public record Memory(Integer messageRetentionDays, BigDecimal backgroundBudgetUsd, String tickToken) {
+
+        public static final BigDecimal DEFAULT_BACKGROUND_BUDGET_USD = new BigDecimal("50");
+        public static final Memory DEFAULT = new Memory(0, DEFAULT_BACKGROUND_BUDGET_USD, "");
+
+        /** Days to keep stored messages; 0 = forever (negative values count as 0). */
+        public int retentionDays() {
+            return messageRetentionDays == null ? 0 : Math.max(0, messageRetentionDays);
+        }
+
+        /** The background cap in USD; unset = 50. */
+        public BigDecimal backgroundBudget() {
+            return backgroundBudgetUsd == null ? DEFAULT_BACKGROUND_BUDGET_USD : backgroundBudgetUsd;
+        }
+
+        public boolean tickEnabled() {
+            return hasText(tickToken);
+        }
+    }
+
+    public Memory memory() {
+        return memory != null ? memory : Memory.DEFAULT;
+    }
+
+    /**
+     * Actions (spec/agent.md › "Actions (Phase 7)"). {@code noConfirmTools} is ZER0_NO_CONFIRM_TOOLS: qualified tool
+     * names (agent__tool), comma separated, that run without Confirm as small writes. Null (unset) = the default
+     * list; an empty value = none (every write needs Confirm).
+     */
+    public record Actions(String noConfirmTools) {
+
+        public static final String DEFAULT_NO_CONFIRM_TOOLS = "tools0__linear_create_issue,tools0__trello_create_card,"
+                + "tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,"
+                + "tools0__trello_update_card,tools0__trello_comment";
+
+        public static final Actions DEFAULT = new Actions(DEFAULT_NO_CONFIRM_TOOLS);
+
+        /**
+         * The qualified names, in order, without blanks or duplicates. Drive tools (tool part starting {@code drive_})
+         * are dropped: copies and other Drive writes always need Confirm (spec/agent.md › "Actions (Phase 7)").
+         */
+        public java.util.Set<String> noConfirm() {
+            String value = noConfirmTools == null ? DEFAULT_NO_CONFIRM_TOOLS : noConfirmTools;
+            java.util.Set<String> out = new java.util.LinkedHashSet<>();
+            for (String name : value.split(",")) {
+                String n = name.strip();
+                if (!n.isEmpty() && !driveTool(n)) {
+                    out.add(n);
+                }
+            }
+            return java.util.Collections.unmodifiableSet(out);
+        }
+
+        private static boolean driveTool(String qualified) {
+            int sep = qualified.indexOf("__");
+            String tool = sep < 0 ? qualified : qualified.substring(sep + 2);
+            return tool.startsWith("drive_");
+        }
+    }
+
+    public Actions actions() {
+        return actions != null ? actions : Actions.DEFAULT;
+    }
 
     public record Model(String anthropicApiKey, String anthropicModel, String baseUrl, String model, String apiKey,
             BigDecimal inputPricePerMtok, BigDecimal outputPricePerMtok, int maxSteps) {

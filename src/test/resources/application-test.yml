@@ -24,6 +24,10 @@ zer0:
     max-steps: 8
   monthly-budget-usd: 50
   admin-token: ""
+  memory:
+    message-retention-days: 0
+    background-budget-usd: 50
+    tick-token: ""
   slack:
     bot-token: ""
     signing-secret: ""

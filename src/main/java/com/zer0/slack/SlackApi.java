@@ -70,6 +70,7 @@ public class SlackApi {
     private final HttpClient http;
     private final java.util.function.LongConsumer sleeper;
     private volatile String botUserId;
+    private volatile String workspaceUrl;
 
     @Autowired
     public SlackApi(Zer0Properties props) {
@@ -117,6 +118,119 @@ public class SlackApi {
             body.addProperty("thread_ts", threadTs);
         }
         call("chat.postEphemeral", body);
+    }
+
+    /** A message as conversations.replies reports it. {@code user} or {@code botId} may be null. */
+    public record Message(String ts, String user, String botId, String text) {}
+
+    /**
+     * The newest {@code newest} messages of a thread (all of them when {@code newest <= 0}), oldest first, the parent
+     * included. Throws {@link SlackException} when Slack refuses (the caller falls back).
+     */
+    public List<Message> threadReplies(String channel, String threadTs, int newest) {
+        List<Message> messages = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < 10; page++) {
+            JsonObject body = new JsonObject();
+            body.addProperty("channel", channel);
+            body.addProperty("ts", threadTs);
+            body.addProperty("limit", 200);
+            if (cursor != null) {
+                body.addProperty("cursor", cursor);
+            }
+            JsonObject response = call("conversations.replies", body);
+            if (response.get("messages") instanceof JsonArray array) {
+                for (JsonElement e : array) {
+                    if (e instanceof JsonObject m && string(m, "ts") != null) {
+                        messages.add(new Message(string(m, "ts"), string(m, "user"), string(m, "bot_id"),
+                                string(m, "text")));
+                    }
+                }
+            }
+            cursor = response.get("response_metadata") instanceof JsonObject meta ? string(meta, "next_cursor") : null;
+            if (cursor == null || cursor.isEmpty()) {
+                break;
+            }
+        }
+        return newest > 0 && messages.size() > newest ? List.copyOf(messages.subList(messages.size() - newest,
+                messages.size())) : List.copyOf(messages);
+    }
+
+    /**
+     * A message as conversations.history reports it. {@code threadTs} is set on a thread parent (equal to {@code ts})
+     * and on a broadcast reply; {@code replyCount} is the number of replies of a thread parent (0 otherwise).
+     */
+    public record HistoryMessage(String ts, String threadTs, String user, String botId, String subtype, String text,
+            int replyCount) {}
+
+    /** Most pages read by {@link #channelHistory} (200 messages each). */
+    static final int MAX_HISTORY_PAGES = 50;
+
+    /**
+     * The channel's top-level messages since {@code oldestTs} (exclusive; null = all), oldest first, paged with the
+     * cursor (at most {@link #MAX_HISTORY_PAGES} pages of 200). Thread replies are not included: read them with
+     * {@link #threadReplies}. Throws {@link SlackException} when Slack refuses.
+     */
+    public List<HistoryMessage> channelHistory(String channel, String oldestTs) {
+        List<HistoryMessage> messages = new ArrayList<>();
+        String cursor = null;
+        for (int page = 0; page < MAX_HISTORY_PAGES; page++) {
+            JsonObject body = new JsonObject();
+            body.addProperty("channel", channel);
+            body.addProperty("limit", 200);
+            if (oldestTs != null && !oldestTs.isBlank()) {
+                body.addProperty("oldest", oldestTs);
+            }
+            if (cursor != null) {
+                body.addProperty("cursor", cursor);
+            }
+            JsonObject response = call("conversations.history", body);
+            if (response.get("messages") instanceof JsonArray array) {
+                for (JsonElement e : array) {
+                    if (e instanceof JsonObject m && string(m, "ts") != null) {
+                        int replies = m.get("reply_count") instanceof JsonElement r && r.isJsonPrimitive()
+                                && r.getAsJsonPrimitive().isNumber() ? r.getAsInt() : 0;
+                        messages.add(new HistoryMessage(string(m, "ts"), string(m, "thread_ts"), string(m, "user"),
+                                string(m, "bot_id"), string(m, "subtype"), string(m, "text"), replies));
+                    }
+                }
+            }
+            cursor = response.get("response_metadata") instanceof JsonObject meta ? string(meta, "next_cursor") : null;
+            if (cursor == null || cursor.isEmpty()) {
+                break;
+            }
+        }
+        // Slack answers newest first.
+        messages.sort(java.util.Comparator.comparing(m -> new java.math.BigDecimal(m.ts())));
+        return List.copyOf(messages);
+    }
+
+    /** Adds the reaction {@code name} (e.g. "eyes") to a message. Slack's already_reacted is not an error here. */
+    public void addReaction(String channel, String ts, String name) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        body.addProperty("timestamp", ts);
+        body.addProperty("name", name);
+        try {
+            call("reactions.add", body);
+        } catch (SlackException e) {
+            if (!"already_reacted".equals(e.code())) {
+                throw e;
+            }
+        }
+    }
+
+    /** The channel's name (conversations.info), without "#"; null when unknown (a DM, or Slack refuses). */
+    public String channelName(String channel) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        try {
+            JsonObject info = call("conversations.info", body).getAsJsonObject("channel");
+            String name = string(info, "name");
+            return name == null || name.isBlank() ? null : name;
+        } catch (SlackException | ClassCastException e) {
+            return null;
+        }
     }
 
     public Privacy privacy(String channel) {
@@ -207,6 +321,39 @@ public class SlackApi {
     public String workspaceName(String teamId) {
         JsonObject auth = call("auth.test", new JsonObject());
         return teamId != null && teamId.equals(string(auth, "team_id")) ? string(auth, "team") : null;
+    }
+
+    /**
+     * The workspace URL from auth.test ({@code url}, e.g. "https://smalltech.slack.com/", always ending in "/"), cached
+     * once known; null when Slack does not say or the call fails (tried again next time).
+     */
+    public String workspaceUrl() {
+        String url = workspaceUrl;
+        if (url == null) {
+            try {
+                String u = string(call("auth.test", new JsonObject()), "url");
+                if (u != null && u.startsWith("https://") && !u.isBlank()) {
+                    url = u.endsWith("/") ? u : u + "/";
+                    workspaceUrl = url;
+                }
+            } catch (SlackException e) {
+                return null;
+            }
+        }
+        return url;
+    }
+
+    /** A message's permalink (chat.getPermalink), or null when Slack cannot give one. */
+    public String permalink(String channel, String messageTs) {
+        JsonObject body = new JsonObject();
+        body.addProperty("channel", channel);
+        body.addProperty("message_ts", messageTs);
+        try {
+            String link = string(call("chat.getPermalink", body), "permalink");
+            return link != null && link.startsWith("https://") ? link : null;
+        } catch (SlackException e) {
+            return null;
+        }
     }
 
     public String botUserId() {

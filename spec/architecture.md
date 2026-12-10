@@ -17,19 +17,27 @@ src/main/java/com/zer0/
   config/       Zer0Properties (all ZER0_* settings), DatabaseBootstrap (create the DB on first boot)
   slack/        SlackSignature, SlackApi (Web API over HTTP), SlackEventsController (/slack/events,
                 /slack/interactions, hold-open), AudienceBuilder, ReplyRenderer, SlackHandler,
-                AskerAccess (Slack user -> tenant, linked Zer0 user, agent roles; mints X-Zer0-Identity)
+                AskerAccess (Slack user -> tenant, linked Zer0 user, agent roles; mints X-Zer0-Identity),
+                Addressing (Phase 6: reply / silent / 👀 rules), ChannelSettings (Phase 6: On / Quiet / Off,
+                quiet threads, intro posted)
+  memory/       (Phase 8) ChannelMessages, NoiseFilter, Backfill, ChannelBriefs, ChannelFeedback, BackgroundBudget
+  proactive/    (Phase 9) ProactiveReplies, TrackedItems, Nudges, Roundups
   identity/     Directory (tenants, people, memberships, roles, invites, Slack links), SignInService,
                 GoogleSignIn, WebSessions (cookie sessions, CSRF, sign-in state), OidcClients, AuthCodes,
                 SigningKeys, IdentityTokens, Roles, Secrets
   mcp/          McpClient (Streamable HTTP, JSON responses), AgentRegistry (configured MCP servers)
-  agent/        LlmClient + Anthropic/OpenAI-compatible clients, Zer0Agent (tool loop), SystemPrompt
+  agent/        LlmClient + Anthropic/OpenAI-compatible clients, Zer0Agent (tool loop), SystemPrompt,
+                AddressClassifier (Phase 6: judged messages), RoutingLlmClient + ModelSettings (Phase 7: runtime
+                model choice)
   log/          ConversationLog (threads, turns and ratings in Postgres; the queries behind /admin), Budget
   web/          HealthController, AdminController (/admin/turns, /admin/feedback/summary), AuthController
                 (/login, Google callback, /logout), OidcProviderController (discovery, JWKS, authorize, token),
                 MeController (/me, invitations), SlackLinkController (/link/slack), AdminPagesController (/admin
                 pages), Html, WebAuth, SecurityHeadersFilter, AppHeadersInterceptor, StaticSite +
-                StaticSiteController (the website)
-src/main/resources/db/migration/   Flyway V1..
+                StaticSiteController (the website), ChannelsPageController (Phase 6: /admin/t/<tenant>/channels),
+                ModelsPageController (Phase 7: /admin/models), TickController (Phase 8: POST /internal/tick)
+src/main/resources/db/migration/   Flyway V1..V7; SMA-191 adds V8..V12 (see "Slack teammate (SMA-191)")
+slack/manifest.yml                 the Slack app manifest (scopes, events); pasted by hand in Slack
 web/            git submodule smallTechOrg/zer0-frontend-web: the zer0.smalltech.in website (Next.js app in web/code)
 ```
 
@@ -39,14 +47,23 @@ web/            git submodule smallTechOrg/zer0-frontend-web: the zer0.smalltech
    answered. A known event id is answered 200 at once.
 2. On Cloud Run (request-based CPU) the request is **held open** until the reply is posted (up to
    `ZER0_SLACK_HOLD_OPEN_SECONDS`, default 280); Slack's retries of an event already in flight are dropped.
-3. `SlackHandler` resolves the asker (`AskerAccess`: workspace → tenant, Slack user → Zer0 user by profile email,
+3. **Is it for Zer0? (Phase 6)** `SlackHandler` builds the input for `Addressing.decide` (event type, DM or not,
+   text, thread, whether Zer0 has posted in the thread, the thread's last 8 messages from `conversations.replies`,
+   the channel's mode and the thread's quiet flag from `ChannelSettings`). The rules (spec/slack-teammate.md) give
+   REPLY, SILENT, EYES, QUIET / UNQUIET, OFF, HINT or JUDGE. JUDGE calls `AddressClassifier` (one cheap model call,
+   spec/agent.md) which turns into REPLY, SILENT or EYES. Only REPLY continues to step 4. EYES adds the 👀 reaction;
+   QUIET / UNQUIET updates `ChannelSettings` and posts the one-line acknowledgement; OFF posts the private note to an
+   @mention. Decisions on messages in Zer0's reach are logged as turns with the judgement's tokens and cost. From
+   Phase 8 every channel message is stored (`ChannelMessages`) before this step, and from Phase 9 a SILENT message
+   may be handed to `ProactiveReplies`. A `member_joined_channel` event for Zer0 itself posts the intro once.
+4. `SlackHandler` resolves the asker (`AskerAccess`: workspace → tenant, Slack user → Zer0 user by profile email,
    agent roles), posts a status message in the thread, builds the audience, loads the thread's history and runs
    `Zer0Agent`. (Slack users are linked to Zer0 accounts by a one-time link, `SlackLinkController`, or all at once by an owner,
    `SlackMembers`.)
-4. `Zer0Agent` offers the model the tools of the agents the asker has at least `viewer` on, minus the arguments
+5. `Zer0Agent` offers the model the tools of the agents the asker has at least `viewer` on, minus the arguments
    Zer0 fills in itself (`audience`, `conversation`, `asker_slack_id`). It calls tools until the model writes its
    reply (max `ZER0_AGENT_MAX_STEPS`); each call carries a fresh `X-Zer0-Identity` JWT for that agent.
-5. The status message is replaced by the reply, sources and feedback buttons; the turn is logged.
+6. The status message is replaced by the reply, sources and feedback buttons; the turn is logged.
 
 ## Identity hub
 
@@ -101,6 +118,77 @@ the token is never logged. The HTML admin pages (`/admin`) are described in `spe
   (`userId`, `rating`, `time`).
 - `GET /admin/feedback/summary`: `last7Days` and `last30Days` (by the time of the rating), each with `up`, `down`
   and `byAgent` (every agent called in the rated turn; `(no agent)` when none was).
+
+## Slack teammate (SMA-191)
+
+Behaviour: spec/slack-teammate.md. Model design: spec/agent.md › "Slack teammate (SMA-191)". Phases 6–9:
+spec/roadmap.md.
+
+### Tables
+
+- **V8__channel_manners.sql (Phase 6)**
+  - `channel_setting`: `channel_id` TEXT PK, `team_id` TEXT, `name` TEXT (last seen), `mode` TEXT NOT NULL DEFAULT
+    'on' CHECK (mode IN ('on','quiet','off')), `mode_set_by` TEXT (Slack user id, or `zer0:<user id>` from the admin
+    page), `mode_set_at` TIMESTAMPTZ, `introduced_at` TIMESTAMPTZ, `created_at` TIMESTAMPTZ DEFAULT now(). A row is
+    created the first time Zer0 hears from a channel or joins it.
+  - `quiet_thread`: (`channel_id`, `thread_ts`) PK, `set_by` TEXT, `created_at` TIMESTAMPTZ DEFAULT now(). A row means
+    the thread is quiet; unquiet deletes it.
+  - `turn.outcome` gains the values `SILENT`, `EYES`, `QUIET`, `OFF` (TEXT, no constraint today; the column comment
+    is updated). `ConversationLog.history` and `latestAgentTurn` already read only `REPLIED` turns.
+- **V9__batch_confirm.sql (Phase 7):** `pending_call` + `decided_by` TEXT (Slack user who pressed), `position` INT
+  (order in the batch). The batch is all `pending_call` rows of one `turn_id`; the buttons carry the turn id.
+- **V10__model_settings.sql (Phase 7):** `app_setting`: `key` TEXT PK, `value` TEXT NOT NULL, `updated_by` TEXT,
+  `updated_at` TIMESTAMPTZ. Keys: `model.default` (default `ZER0_LLM_MODEL`, claude-haiku-5-5), `model.reasoning`
+  (default claude-sonnet-5-5; `none` allowed), `model.escalate_after_rounds` (default 2), `price.<model>.in`,
+  `price.<model>.out` (USD per million tokens).
+- **V11__channel_memory.sql (Phase 8)**
+  - `slack_message`: (`channel_id`, `ts`) PK, `thread_ts` TEXT, `user_id` TEXT, `bot_id` TEXT, `subtype` TEXT, `text`
+    TEXT, `noise` BOOLEAN NOT NULL, `edited_at` TIMESTAMPTZ, `created_at` TIMESTAMPTZ (from `ts`). Index (`channel_id`,
+    `thread_ts`, `ts`) and (`created_at`).
+  - `channel_brief`: `channel_id` TEXT PK (a DM channel id for DM memory), `kind` TEXT ('channel' | 'dm'), `brief`
+    JSONB, `text` TEXT, `last_ts` TEXT (newest message included), `updated_at` TIMESTAMPTZ.
+  - `zer0_reaction`: (`channel_id`, `message_ts`, `user_id`, `reaction`) PK, `turn_id` BIGINT NULL, `created_at`.
+  - `background_spend`: `id` BIGSERIAL, `kind` TEXT ('brief' | 'proactive' | 'roundup'), `channel_id` TEXT,
+    `model` TEXT, `input_tokens`, `output_tokens` BIGINT, `cost_usd` NUMERIC(12,6), `created_at` TIMESTAMPTZ. The
+    background cap sums this table for the month; the answering cap keeps summing `turn.cost_usd`.
+- **V12__proactive.sql (Phase 9)**
+  - `tracked_item`: `id` BIGSERIAL, `kind` TEXT ('linear' | 'trello' | 'sales0' | 'gdoc' | 'ask' | 'review'), `ref`
+    TEXT (URL or identifier), `channel_id`, `thread_ts` TEXT (the original thread), `owner_slack_id` TEXT, `due` DATE,
+    `state` JSONB (last snapshot), `first_seen`, `last_checked`, `last_nudged_at` TIMESTAMPTZ, `nudges` INT DEFAULT 0,
+    `closed` BOOLEAN DEFAULT false; UNIQUE (`kind`, `ref`, `channel_id`).
+  - `channel_roundup`: `channel_id` TEXT PK, `last_posted_at` TIMESTAMPTZ.
+
+### Endpoints and settings
+
+- `GET/POST /admin/t/<tenant>/channels` (Phase 6): owners and admins of the tenant; lists `channel_setting` rows
+  whose `team_id` maps to the tenant (`Directory.workspaceTenant`); POST changes `mode` (CSRF, audit log line). Linked
+  from `/admin/t/<tenant>`. From Phase 8 shows each channel's brief and the background spend; from Phase 9 the nudges
+  sent in the last 30 days.
+- `GET/POST /admin/models` (Phase 7): Zer0 operators only (ZER0_OPERATORS, or the bootstrap owner who owns the default
+  tenant). Models offered: `claude-haiku-5-5`, `claude-sonnet-5-5`, `claude-opus-5-5`; anything else is refused.
+  **Decided:** prices must be > 0; zero or negative is refused.
+- `POST /internal/tick` (Phase 8): `Authorization: Bearer <ZER0_TICK_TOKEN>` (constant-time compare; empty setting =
+  404; wrong bearer = 401). Runs due work in order: retention purge, brief refreshes, (Phase 9) item checks, urgent
+  nudges, roundups. Each step checks the background budget first. Answers 200 with counts. **Decided:** one tick at a
+  time; a tick that arrives while one runs answers `{"skipped":"busy"}`.
+- **Decided:** `deploy/deploy.sh` step `tick` (in the default steps) creates or updates the Cloud Scheduler job
+  `zer0-tick` (`*/15 * * * *`, UTC, `POST <url>/internal/tick` with the bearer). It is skipped when secret
+  `zer0-tick-token` has no value.
+  > **Assumed:** the project has the Cloud Scheduler API enabled and the deployer has scheduler rights.
+- New settings: `ZER0_MESSAGE_RETENTION_DAYS` (0 = forever), `ZER0_BACKGROUND_BUDGET_USD` (50), `ZER0_TICK_TOKEN`
+  (Phase 8); `ZER0_NO_CONFIRM_TOOLS` (Phase 7, comma-separated `agent__tool` names; default in spec/agent.md).
+- **Decided:** `ZER0_BACKGROUND_BUDGET_USD=0` turns background work off. This differs from
+  `ZER0_MONTHLY_BUDGET_USD=0`, which means no cap.
+- **Decided:** `drive_*` tools can never be on `ZER0_NO_CONFIRM_TOOLS`; the code drops them from the list. They always
+  need Confirm.
+
+### Slack calls added
+
+`reactions.add` (Phase 6, scope `reactions:write`; `already_reacted` ignored), `conversations.replies` (Phase 6,
+newest 8 messages of a thread, `channels:history` / `groups:history`), `conversations.info` channel name (Phase 6),
+`conversations.history` (Phase 8 backfill). Events added to `slack/manifest.yml`: `member_joined_channel` (Phase 6),
+`reaction_added`, `reaction_removed` (Phase 8). Slack sends a message that mentions Zer0 twice (`app_mention` and
+`message`); the `message` copy is skipped for answering (as today) and, from Phase 8, is the one that is stored.
 
 ## Conventions
 

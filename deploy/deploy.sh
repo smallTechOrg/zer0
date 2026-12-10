@@ -4,9 +4,9 @@
 #
 #   deploy/deploy.sh                 DRY RUN (default): prints every command, executes nothing
 #   deploy/deploy.sh --apply         runs them
-#   deploy/deploy.sh --step deploy   only one step (repeatable): wif | db-user | deploy | verify | domain
+#   deploy/deploy.sh --step deploy   only one step (repeatable): wif | db-user | deploy | tick | verify | domain
 #
-# Default steps: db-user deploy verify. `wif` (one-time GitHub Actions trust) and `domain` only run when asked.
+# Default steps: db-user deploy tick verify. `wif` (one-time GitHub Actions trust) and `domain` only run when asked.
 # Secrets live in Secret Manager (SECRET_ENV below: env name ZER0_FOO_BAR <- secret zer0-foo-bar, mounted with
 # --set-secrets) and the service runs as zer0-run, which can read only those (infra repo, SMA-118). Rotate a value by
 # adding a secret version and redeploying. Other settings are plain env vars from THIS process's environment (GitHub
@@ -16,6 +16,9 @@
 #   (Zer0's router0 token, mounted as ZER0_LLM_API_KEY; the model is called only through router0). Identity hub:
 #   zer0-google-client-secret once
 #   ZER0_GOOGLE_CLIENT_ID is set.
+# Phase 8: zer0-tick-token (mounted as ZER0_TICK_TOKEN), the bearer of POST /internal/tick; the `tick` step creates or
+#   updates the Cloud Scheduler job zer0-tick (every 15 minutes) with it. Without that secret the step is skipped and
+#   /internal/tick answers 404 (no purge, no brief refreshes).
 # Optional per agent in src/main/resources/agents.json (deploys without them; the agent is simply not called / its
 #   secret is managed on the admin page): zer0-mcp-token-<agent> and zer0-oidc-secret-<agent>.
 set -euo pipefail
@@ -72,7 +75,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ ${#STEPS[@]} -eq 0 ] && STEPS=(db-user deploy verify)
+[ ${#STEPS[@]} -eq 0 ] && STEPS=(db-user deploy tick verify)
 
 if [ "$APPLY" -eq 1 ]; then echo "# MODE: APPLY (executing)"; else echo "# MODE: DRY RUN (nothing is executed; pass --apply to run)"; fi
 echo "# project=$PROJECT region=$REGION instance=$INSTANCE service=$SERVICE db=$DB_NAME role=$DB_USER"
@@ -82,7 +85,8 @@ note() { echo "# $*"; }
 
 REQUIRED_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY)
 OPTIONAL_ENV=(ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
-  ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX ZER0_ADMIN_TOKEN
+  ZER0_INPUT_PRICE ZER0_OUTPUT_PRICE ZER0_MONTHLY_BUDGET_USD ZER0_AGENT_MAX_STEPS ZER0_DB_POOL_MAX ZER0_ADMIN_TOKEN ZER0_NO_CONFIRM_TOOLS
+  ZER0_MESSAGE_RETENTION_DAYS ZER0_BACKGROUND_BUDGET_USD ZER0_TICK_TOKEN
   "${MCP_TOKEN_ENV[@]}"
   ZER0_PUBLIC_URL ZER0_GOOGLE_CLIENT_ID ZER0_GOOGLE_CLIENT_SECRET ZER0_SIGNING_KEY_ID
   ZER0_DEFAULT_TENANT ZER0_BOOTSTRAP_OWNERS ZER0_OPERATORS ZER0_OIDC_CLIENTS ZER0_AGENT_LINK_SCOPES "${OIDC_SECRET_ENV[@]}")
@@ -90,12 +94,12 @@ FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=r
   "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_VERSION=$ZER0_VERSION")
 # Taken from Secret Manager (secret = lower-case name with dashes), never from this process's environment.
 SECRET_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY ZER0_LLM_API_KEY
-  ZER0_ADMIN_TOKEN ZER0_GOOGLE_CLIENT_SECRET "${MCP_TOKEN_ENV[@]}" "${OIDC_SECRET_ENV[@]}")
+  ZER0_ADMIN_TOKEN ZER0_GOOGLE_CLIENT_SECRET ZER0_TICK_TOKEN "${MCP_TOKEN_ENV[@]}" "${OIDC_SECRET_ENV[@]}")
 REQUIRED_SECRETS=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY ZER0_LLM_API_KEY)
 # ZER0_LLM_API_KEY is Zer0's router0 service token (secret zer0-router0-api-key); every other secret is the lower-case name.
 secret_name() { if [ "$1" = ZER0_LLM_API_KEY ]; then echo zer0-router0-api-key; else echo "$1" | tr '[:upper:]_' '[:lower:]-'; fi; }
-DEFAULT_ENV=("ZER0_LLM_BASE_URL=https://api.router0.smalltech.in/v1" "ZER0_LLM_MODEL=claude-sonnet-5-5" "ZER0_INPUT_PRICE=3.00" "ZER0_OUTPUT_PRICE=15.00"
-  "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_DB_POOL_MAX=3" "ZER0_PUBLIC_URL=$SERVICE_URL" "ZER0_DEFAULT_TENANT=smalltech")
+DEFAULT_ENV=("ZER0_LLM_BASE_URL=https://api.router0.smalltech.in/v1" "ZER0_LLM_MODEL=claude-haiku-5-5" "ZER0_INPUT_PRICE=1.00" "ZER0_OUTPUT_PRICE=5.00"
+  "ZER0_MONTHLY_BUDGET_USD=50" "ZER0_BACKGROUND_BUDGET_USD=50" "ZER0_MESSAGE_RETENTION_DAYS=0" "ZER0_DB_POOL_MAX=3" "ZER0_PUBLIC_URL=$SERVICE_URL" "ZER0_DEFAULT_TENANT=smalltech")
 
 ENVFILE="<env-file>"
 SECRETS_FLAG="<secrets>"
@@ -191,6 +195,18 @@ step_deploy() {
     --env-vars-file \"\$ENVFILE\" --set-secrets \"\$SECRETS_FLAG\""
 }
 
+step_tick() {
+  local job=zer0-tick secret=zer0-tick-token
+  note "step: tick: Cloud Scheduler job $job, every 15 minutes, POST $SERVICE_URL/internal/tick with the bearer from secret $secret"
+  if ! secret_ready "$secret"; then
+    note "skipped: secret $secret has no value yet (create it: openssl rand -hex 32 | gcloud secrets versions add $secret --data-file=-, then deploy so the service mounts it)"
+    return 0
+  fi
+  # The token is read inside the executed command only; it is never printed (the echoed command shows the \$(...)).
+  local common="--project $PROJECT --location $REGION --schedule '*/15 * * * *' --time-zone UTC --uri $SERVICE_URL/internal/tick --http-method POST --attempt-deadline 300s"
+  run "if gcloud scheduler jobs describe $job --project $PROJECT --location $REGION >/dev/null 2>&1; then gcloud scheduler jobs update http $job $common --update-headers \"Authorization=Bearer \$(gcloud secrets versions access latest --secret $secret --project $PROJECT)\" >/dev/null; else gcloud scheduler jobs create http $job $common --headers \"Authorization=Bearer \$(gcloud secrets versions access latest --secret $secret --project $PROJECT)\" >/dev/null; fi"
+}
+
 step_verify() {
   note "step: verify (read-only)"
   run "curl -fsS -m 60 $SERVICE_URL/health"
@@ -208,7 +224,8 @@ step_domain() {
 export REQUIRED_NAMES="${REQUIRED_ENV[*]}" OPTIONAL_NAMES="${OPTIONAL_ENV[*]}" SECRET_NAMES="${SECRET_ENV[*]}"
 for s in "${STEPS[@]}"; do
   case "$s" in
-    wif) step_wif ;; db-user) step_db_user ;; deploy) step_deploy ;; verify) step_verify ;; domain) step_domain ;;
+    wif) step_wif ;; db-user) step_db_user ;; deploy) step_deploy ;; tick) step_tick ;; verify) step_verify ;;
+    domain) step_domain ;;
     *) echo "unknown step: $s" >&2; exit 2 ;;
   esac
 done

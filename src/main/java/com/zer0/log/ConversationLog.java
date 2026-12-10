@@ -176,6 +176,41 @@ public class ConversationLog {
                 .query(Long.class).single();
     }
 
+    /** Decision outcomes that end without an answer (spec/slack-teammate.md › "When Zer0 replies"). */
+    public static final java.util.Set<String> DECISIONS = java.util.Set.of("SILENT", "EYES", "QUIET", "OFF");
+
+    /**
+     * A message in Zer0's reach that it did not answer (silent, 👀, quiet/unquiet, Off): logged as a turn with the
+     * judgement's tokens and cost, so the owner can audit manners and the monthly budget counts the judgement.
+     */
+    public long insertDecision(long conversationId, String slackUserId, String text, String outcome, long inputTokens,
+            long outputTokens, BigDecimal costUsd) {
+        if (outcome == null || !DECISIONS.contains(outcome)) {
+            throw new IllegalArgumentException("outcome must be one of SILENT, EYES, QUIET, OFF");
+        }
+        return jdbc.sql("""
+                        INSERT INTO turn (conversation_id, slack_user_id, question, outcome, input_tokens,
+                                          output_tokens, cost_usd)
+                        VALUES (:c, :u, :q, :o, :i, :out, :cost) RETURNING id
+                        """)
+                .param("c", conversationId).param("u", slackUserId).param("q", text == null ? "" : text)
+                .param("o", outcome).param("i", inputTokens).param("out", outputTokens)
+                .param("cost", costUsd == null ? BigDecimal.ZERO : costUsd)
+                .query(Long.class).single();
+    }
+
+    /** Who asked the question of the thread's newest replied turn, or empty when Zer0 has not answered there. */
+    public Optional<String> lastReplyAsker(String channelId, String threadTs) {
+        return jdbc.sql("""
+                        SELECT t.slack_user_id FROM turn t JOIN conversation c ON c.id = t.conversation_id
+                        WHERE c.channel_id = :c AND c.thread_ts = :t AND t.outcome = 'REPLIED'
+                          AND t.slack_user_id IS NOT NULL
+                        ORDER BY t.id DESC LIMIT 1
+                        """)
+                .param("c", channelId).param("t", threadTs)
+                .query(String.class).optional();
+    }
+
     /**
      * Recent turns, newest first. {@code rating} is "up", "down", "none" (no rating yet) or null for all;
      * {@code since} may be null. Replies longer than {@code maxReplyChars} are cut.

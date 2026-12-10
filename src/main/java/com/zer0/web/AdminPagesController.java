@@ -136,6 +136,7 @@ public class AdminPagesController {
         body.append("</ul>");
         if (operator) {
             body.append("<h2>Zer0</h2><ul><li><a href=\"/admin/agents\">Agents</a></li>")
+                    .append("<li><a href=\"/admin/models\">Models</a> <span class=\"note\">(which Claude model Zer0 uses)</span></li>")
                     .append("<li><a href=\"/admin/clients\">Agents' sign-in (OIDC clients)</a></li>")
                     .append("<li><a href=\"/admin/turns?limit=50\">Recent turns (JSON)</a></li>")
                     .append("<li><a href=\"/admin/feedback/summary\">Ratings summary (JSON)</a></li></ul>");
@@ -271,6 +272,8 @@ public class AdminPagesController {
         b.append("<h2>Agent links</h2><p><a href=\"").append(base).append("/agent-links\">Agent links</a> "
                 + "<span class=\"note\">Which agent may act for a person with another agent, and with which scopes "
                 + "(e.g. account0 → inbox0, read invoices).</span></p>");
+        b.append("<h2>Slack channels</h2><p><a href=\"").append(base).append("/channels\">Channels</a> "
+                + "<span class=\"note\">Switch Zer0 On, Quiet or Off per Slack channel.</span></p>");
 
         b.append("<h2>Auto-join and default roles</h2><form method=\"post\" action=\"").append(base)
                 .append("/settings\">").append(Html.csrf(session))
