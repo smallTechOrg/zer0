@@ -57,7 +57,7 @@
       "name": "scraper0",
       "title": "scraper0: web scraping",
       "url": "https://scraper0.smalltech.in",
-      "mcp": null,
+      "mcp": "https://scraper0.smalltech.in/mcp",
       "redirect_uris": [
         "https://scraper0.smalltech.in/auth/zer0/callback",
         "https://scraper0-staging-web-a23rjysfbq-uc.a.run.app/auth/zer0/callback"
