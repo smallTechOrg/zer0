@@ -31,3 +31,13 @@ Journal of friction met while building SMA-191 (Zer0 in Slack as a teammate) wit
   step that could not work (open asks had raw ts, no thread link). Both were invisible to the generators' own green
   tests. Independent review keeps paying for itself.
 - Phase 8: oneShot's 1000-token cap silently truncated real briefs (MAX_TOKENS); only the live check showed it.
+- Root session verified Phases 6-8, merged PR #33 (e9f551e) and deployed to production (Haiku). Branch fast-forwarded
+  to origin/main; Phase 9 goes to a new PR. Friction: a merged PR mid-build means the "one PR per build" model
+  splits; the handoff must name both PRs.
+- Second usage-limit cut-off during Phase 9: the wiring generator and the spec pass both died before writing a file,
+  so all their work was lost and they were re-run. Friction: sub-agents should write files early so a cut-off keeps
+  partial progress.
+- Phase 9: the auditor caught Slack mrkdwn injection in nudges/roundups (tool titles pasted unescaped: <!channel>
+  pings, forged links). Generators' tests were green; the security review found it.
+- 2026-12-11: Phase 9 gate VERIFIED (416 tests; live manners 9/9, proactive 3/3 on claude-haiku-5-5). New PR because
+  PR #33 was merged by the root session mid-build.

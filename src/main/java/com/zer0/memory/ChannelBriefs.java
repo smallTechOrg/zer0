@@ -54,9 +54,14 @@ public class ChannelBriefs {
     private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'");
     static final String MESSAGES_START = "<messages>";
     static final String MESSAGES_END = "</messages>";
-    /** Any messages tag in message text (any case, spacing, attributes, Slack-escaped brackets). */
+    /**
+     * Any messages tag in message text (any case, Unicode-aware; spacing, attributes, Slack-escaped brackets), matched
+     * on {@link com.zer0.agent.Zer0Agent#unmask(String) the unmasked text}: lookalike, zero-width and numeric-entity
+     * variants are caught too.
+     */
     private static final Pattern MESSAGES_TAG = Pattern.compile(
-            "(?i)(?:<|&lt;)\\s*/?\\s*messages\\b(?:[^>&\n]|&(?!gt;)){0,200}(?:>|&gt;)?");
+            "(?:<|&lt;)\\s*/?\\s*messages\\b(?:[^>&\n]|&(?!gt;)){0,200}(?:>|&gt;)?",
+            Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
     /** "thread 1765360000.123456" (also thread_ts / thread: / thread=) in the model's brief text. */
     private static final Pattern THREAD_REF = Pattern.compile("(?i)\\bthread(?:_ts)?[\\s:=#]*<?(\\d{1,12}\\.\\d{1,8})>?");
     private static final Pattern MENTION = Pattern.compile("<@([UW][A-Z0-9]+)(?:\\|[^>]*)?>");
@@ -664,9 +669,13 @@ public class ChannelBriefs {
         return out.toString();
     }
 
-    /** Message text cannot open or close the messages block. */
-    static String defuse(String s) {
-        return s == null ? "" : MESSAGES_TAG.matcher(s).replaceAll("[messages tag removed]");
+    /**
+     * Message text cannot open or close the messages block: every variant (also fullwidth or other NFKC lookalikes,
+     * zero-width characters inside the tag, numeric entities like {@code &#60;}) is replaced. Text without a tag comes
+     * back unchanged.
+     */
+    public static String defuse(String s) {
+        return com.zer0.agent.Zer0Agent.neutralise(s, MESSAGES_TAG, "[messages tag removed]");
     }
 
     private static String shorten(String s, int max) {

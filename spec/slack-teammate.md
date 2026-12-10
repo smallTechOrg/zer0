@@ -186,6 +186,16 @@ DMs when you write to me." and change nothing.
 - Not in quiet threads or channels, not in Off channels. At most 3 unasked replies per channel per day, and none
   within 2 h of the previous one in that channel.
 - Each unasked reply is at most 2 lines and links the concrete item.
+- **Decided:** a message is considered only if it passes, in order: not noise, not a DM, not blank, not addressed to
+  Zer0 ("zer0" or "docs0"; "zero" does not count here), a concrete hook, an author linked to a Zer0 account (the
+  read runs as that person), channel mode exactly On, thread not quiet, the limits, the background budget.
+- **Decided:** a concrete hook is a link, a tracker id (ENG-42, #123), or 6+ words with a digit or a concrete-thing
+  word (bug, issue, card, doc, proposal, invoice, deadline, due, pricing, customer, follow-up, weekdays, months,
+  again, back, broken and similar).
+- **Decided:** limits: at most 1 unasked reply per thread, ever; at most 3 per channel per UTC day; at least 2 h
+  between two in a channel; one check per thread at a time.
+- **Decided:** a reply is dropped if it is NONE, longer than 2 lines or 600 characters, contains @here, @channel,
+  @everyone or a user-group ping, has no link, or has a link that did not appear in a successful tool result of that run.
 
 ### Nudges (Phase 9)
 
@@ -204,6 +214,31 @@ DMs when you write to me." and change nothing.
 - An item is nudged at most once a week and at most twice in total.
 - Nudge text is short and concrete: "<@Sai> SMA-12 “Fix login” has had no update for 9 days (In Progress). Still
   on?"
+- **Decided (security):** nudge and roundup texts escape every outside value (titles, list names, company names,
+  assignees, ask text) for Slack mrkdwn, and link only https URLs with no "|", "<", ">" or spaces. Unasked replies
+  and nudges never contain @here, @channel, @everyone or user-group pings.
+- **Decided:** what is watched. Linear only from linear.app URLs (bare ids are not matched); Trello from `/c/` card
+  URLs; sales0 from `/companies/<id>` links and from companies named as a whole word in the channel in the last 30
+  days; Google files are tracked but never nudged.
+- **Decided:** sales0 company names found in channel text count only if at least 4 characters, not on the stop-list
+  (linear, google, slack, notion, trello, apple, stripe, figma, zoom, open, team, sales), and present as written in
+  sales0 (capitalised) as a whole word.
+- **Decided:** asks. The person asked is the brief's Slack id, else the only person mentioned; otherwise the ask is
+  skipped. An ask closes on a reply from that person or when a newer brief drops it. A review request is an ask with
+  review, PR, take a look, approve or sign-off in it. Unanswered asks have no due date, so they only go to the roundup.
+- **Decided:** owner. Calls run as the item's owner: the linked author who posted it, or for Zer0's own result the
+  newest human before it in the thread. Owner not linked, or no role on the agent → the item is skipped.
+- **Decided:** who is mentioned. Linear/Trello: the assignee, matched by email to a linked Slack user, else the owner.
+  sales0: the assignee if their name matches exactly one Slack user in the thread, else the owner with ", assigned to
+  X".
+- **Decided:** sales0 gets one `due_follow_ups` call per item owner per tick, run as that owner and cached per owner;
+  one person's list is never used for another person's item. `company_details` only when that owner's list was cut
+  off.
+- **Decided:** timing. Scanning runs every tick; checks, urgent nudges and roundups only in working hours (constants
+  in code). Every step checks the background budget first; a cap of 0 or a spent cap also stops nudges. An item is
+  re-checked at most every 4 h, at most 40 per tick, and acted on only if checked in the last 24 h. At most 3 urgent
+  nudges per channel per tick.
+- **Decided:** a lull is 2 h with no non-noise human message. Being listed in a roundup counts as a nudge.
 
 ### Budgets
 

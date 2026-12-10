@@ -10,6 +10,7 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -22,6 +23,11 @@ import java.util.function.Function;
  * write tools plus the ones still missing in tools0 (open_google_file, comment_google_doc, linear_update_issue,
  * linear_comment, trello_update_card, trello_comment), each with its readOnlyHint. {@link #omitted} leaves tools out
  * of tools/list, e.g. open_google_file to play "tools0 has not shipped it yet". Every tools/call is recorded.
+ *
+ * <p>Phase 9 read tools: {@link #readTools} adds tools0's {@code linear_get_issue} and {@code trello_get_card}
+ * (answered from {@link #linearIssues} / {@link #trelloCards}); {@link #withoutGetTools} leaves both out again, as
+ * tools0 is today. {@link #salesTools} adds sales0's {@code due_follow_ups} and {@code company_details} (answered from
+ * {@link #dueFollowUps} / {@link #companies}). These four always answer from that world, whatever {@link #results}.
  */
 public final class FakeMcpServer implements AutoCloseable {
 
@@ -40,6 +46,22 @@ public final class FakeMcpServer implements AutoCloseable {
     /** Tool names left out of tools/list (e.g. "open_google_file"); calls to them still answer. */
     public final Set<String> omitted = ConcurrentHashMap.newKeySet();
     public volatile String sessionId;
+    /** Offer tools0's Phase 9 read tools linear_get_issue and trello_get_card. */
+    public volatile boolean readTools;
+    /** Offer sales0's read tools due_follow_ups and company_details. */
+    public volatile boolean salesTools;
+    /** linear_get_issue results by identifier (e.g. "SMA-12"). */
+    public final Map<String, JsonObject> linearIssues = new ConcurrentHashMap<>();
+    /** trello_get_card results by card URL (https://trello.com/c/<id>). */
+    public final Map<String, JsonObject> trelloCards = new ConcurrentHashMap<>();
+    /** The due_follow_ups result (overdue, due_today, truncated, ...); empty lists when null. */
+    public volatile JsonObject dueFollowUps;
+    /** company_details results by company id. */
+    public final Map<String, JsonObject> companies = new ConcurrentHashMap<>();
+
+    /** The Phase 9 read tools this fake answers from its world. */
+    public static final Set<String> WORLD_TOOLS = Set.of("linear_get_issue", "trello_get_card", "due_follow_ups",
+            "company_details");
 
     public FakeMcpServer() throws IOException {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -71,7 +93,7 @@ public final class FakeMcpServer implements AutoCloseable {
                         exchange.getRequestHeaders().getFirst("Authorization"),
                         exchange.getRequestHeaders().getFirst("X-Zer0-Identity"));
                 calls.add(call);
-                yield results.apply(call);
+                yield WORLD_TOOLS.contains(call.tool()) ? worldAnswer(call) : results.apply(call);
             }
             default -> new JsonObject();
         };
@@ -96,11 +118,18 @@ public final class FakeMcpServer implements AutoCloseable {
         exchange.close();
     }
 
-    /** The tools/list result: the default or the Phase 7 set, without the omitted tools. */
+    /** The tools/list result: the default or the Phase 7 set (plus the Phase 9 read tools), without the omitted. */
     private JsonObject toolList() {
         JsonObject list = JsonParser.parseString(actionTools ? ACTION_TOOLS : TOOLS).getAsJsonObject();
+        JsonArray all = list.getAsJsonArray("tools");
+        if (readTools) {
+            JsonParser.parseString(GET_TOOLS).getAsJsonArray().forEach(all::add);
+        }
+        if (salesTools) {
+            JsonParser.parseString(SALES_TOOLS).getAsJsonArray().forEach(all::add);
+        }
         JsonArray kept = new JsonArray();
-        for (var tool : list.getAsJsonArray("tools")) {
+        for (var tool : all) {
             if (!omitted.contains(tool.getAsJsonObject().get("name").getAsString())) {
                 kept.add(tool);
             }
@@ -116,6 +145,38 @@ public final class FakeMcpServer implements AutoCloseable {
         } else {
             omitted.remove("open_google_file");
         }
+    }
+
+    /** Leaves linear_get_issue and trello_get_card out of tools/list (true: tools0 as it is today) or offers them. */
+    public void withoutGetTools(boolean without) {
+        for (String tool : List.of("linear_get_issue", "trello_get_card")) {
+            if (without) {
+                omitted.add(tool);
+            } else {
+                omitted.remove(tool);
+            }
+        }
+    }
+
+    private static final String NO_FOLLOW_UPS =
+            "{\"total\":0,\"truncated\":false,\"overdue_total\":0,\"due_today_total\":0,\"overdue\":[],\"due_today\":[]}";
+
+    /** Answers a Phase 9 read tool from the fake's world; an unknown issue, card or company is a tool error. */
+    JsonObject worldAnswer(Call call) {
+        JsonObject a = call.arguments() == null ? new JsonObject() : call.arguments();
+        JsonObject found = switch (call.tool()) {
+            case "linear_get_issue" -> linearIssues.get(str(a, "issue", "").toUpperCase(java.util.Locale.ROOT));
+            case "trello_get_card" -> trelloCards.get(str(a, "card", ""));
+            case "company_details" -> companies.get(a.has("company_id") ? a.get("company_id").getAsString()
+                    : str(a, "name", ""));
+            default -> dueFollowUps != null ? dueFollowUps : JsonParser.parseString(NO_FOLLOW_UPS).getAsJsonObject();
+        };
+        if (found == null) {
+            JsonObject err = new JsonObject();
+            err.addProperty("error", "not found");
+            return result(err, true);
+        }
+        return result(found, false);
     }
 
     /** The tools only the Phase 7 set has; {@link #docsAnswer} answers them like {@link #actionsAnswer}. */
@@ -300,6 +361,24 @@ public final class FakeMcpServer implements AutoCloseable {
             ]}""";
 
     private static final String READ = "\"annotations\":{\"readOnlyHint\":true}";
+
+    /** tools0's Phase 9 read tools (spec/roadmap.md › Phase 9 › Cross-repo dependencies). */
+    static final String GET_TOOLS = """
+            [{"name":"linear_get_issue","description":"One Linear issue: state, assignee, last update, due date.",
+              "inputSchema":{"type":"object","properties":{"issue":{"type":"string","description":"identifier or URL"}},
+              "required":["issue"]},"annotations":{"readOnlyHint":true}},
+             {"name":"trello_get_card","description":"One Trello card: list, members, last activity, due date.",
+              "inputSchema":{"type":"object","properties":{"card":{"type":"string","description":"URL or id"}},
+              "required":["card"]},"annotations":{"readOnlyHint":true}}]""";
+
+    /** sales0's read tools Zer0 uses for nudges (sales0 docs/mcp.md). */
+    static final String SALES_TOOLS = """
+            [{"name":"due_follow_ups","description":"Overdue and due-today follow-ups.","inputSchema":{"type":"object",
+              "properties":{"owner":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},
+              "limit":{"type":"integer"}}},"annotations":{"readOnlyHint":true}},
+             {"name":"company_details","description":"One company: next and open follow-ups, last touch.",
+              "inputSchema":{"type":"object","properties":{"company_id":{"type":"integer"},"name":{"type":"string"},
+              "limit":{"type":"integer"}}},"annotations":{"readOnlyHint":true}}]""";
     private static final String WRITE =
             "\"annotations\":{\"readOnlyHint\":false,\"destructiveHint\":false,\"idempotentHint\":false}";
 

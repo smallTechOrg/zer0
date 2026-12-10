@@ -15,6 +15,8 @@ import com.zer0.memory.Backfill;
 import com.zer0.memory.ChannelBriefs;
 import com.zer0.memory.ChannelFeedback;
 import com.zer0.memory.ChannelMessages;
+import com.zer0.proactive.ProactiveReplies;
+import com.zer0.proactive.TrackedItems;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.regex.Pattern;
@@ -31,6 +33,12 @@ import org.springframework.stereotype.Component;
  * DMs are never stored there (DM memory is the logged turns and the DM brief). When Zer0 joins a channel it reads
  * back the last 30 days ({@link Backfill}); reactions on its messages go to {@link ChannelFeedback}; every answer gets
  * the channel's brief (or the DM brief) and the thread's stored messages ({@link Zer0Agent.Memory}).
+ *
+ * <p>Proactive input (Phase 9): a stored person's channel message that Zer0 decided to stay SILENT on is offered to
+ * {@link ProactiveReplies} (only after that decision, on the event's own worker, so it never delays or changes an
+ * addressed reply). A result is posted as a thread reply and logged as a {@code PROACTIVE} turn. Links that small
+ * writes and confirmed actions return (Linear, Trello, sales0, Google) are watched in their thread via
+ * {@link TrackedItems}, with the asker as owner.
  */
 @Component
 public class SlackHandler {
@@ -76,11 +84,16 @@ public class SlackHandler {
     private final Backfill backfill;
     private final ChannelBriefs briefs;
     private final ChannelFeedback feedback;
+    private final ProactiveReplies proactive;
+    private final TrackedItems tracked;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
             AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections,
             AskerAccess access, ChannelSettings settings, AddressClassifier classifier, ChannelMessages messages,
-            Backfill backfill, ChannelBriefs briefs, ChannelFeedback feedback) {
+            Backfill backfill, ChannelBriefs briefs, ChannelFeedback feedback, ProactiveReplies proactive,
+            TrackedItems tracked) {
+        this.proactive = proactive;
+        this.tracked = tracked;
         this.messages = messages;
         this.backfill = backfill;
         this.briefs = briefs;
@@ -109,7 +122,7 @@ public class SlackHandler {
         String team = text(envelope, "team_id") != null ? text(envelope, "team_id") : text(event, "team");
         String type = text(event, "type");
         // Stored first, whatever Zer0 then decides (and even when it says nothing).
-        remember(event, type);
+        boolean stored = remember(event, type);
         if ("member_joined_channel".equals(type)) {
             joined(event, team);
             return;
@@ -120,7 +133,7 @@ public class SlackHandler {
         }
         Incoming in = incoming(event, team);
         if (in != null) {
-            handle(in);
+            handle(in, stored);
         }
     }
 
@@ -128,15 +141,15 @@ public class SlackHandler {
      * Stores a channel message event in channel memory: a new message (an @mention's {@code app_mention} and its
      * {@code message} copy are one row), an edit ({@code message_changed}) or a delete ({@code message_deleted}). Bot,
      * app and system messages are stored as noise. DMs are never stored. Never throws and never posts: a failure only
-     * costs that message its memory.
+     * costs that message its memory. True when a new message was stored (not an edit, a delete or a failure).
      */
-    void remember(JsonObject event, String type) {
+    boolean remember(JsonObject event, String type) {
         if (!"message".equals(type) && !"app_mention".equals(type)) {
-            return;
+            return false;
         }
         String channel = text(event, "channel");
         if ("im".equals(text(event, "channel_type")) || ChannelMessages.isDm(channel)) {
-            return;
+            return false;
         }
         try {
             String subtype = text(event, "subtype");
@@ -146,7 +159,7 @@ public class SlackHandler {
                     deleted = text(prev, "ts");
                 }
                 messages.delete(channel, deleted);
-                return;
+                return false;
             }
             if ("message_changed".equals(subtype)) {
                 if (event.get("message") instanceof JsonObject m && text(m, "ts") != null) {
@@ -157,15 +170,17 @@ public class SlackHandler {
                                 text(m, "user"), text(m, "bot_id"), text(m, "subtype"), body));
                     }
                 }
-                return;
+                return false;
             }
             if (event.get("hidden") instanceof JsonElement h && h.isJsonPrimitive() && h.getAsBoolean()) {
-                return; // Slack's hidden bookkeeping events (message_replied, …) carry no new message
+                return false; // Slack's hidden bookkeeping events (message_replied, …) carry no new message
             }
             messages.store(new ChannelMessages.Message(channel, text(event, "ts"), text(event, "thread_ts"),
                     text(event, "user"), text(event, "bot_id"), subtype, text(event, "text")));
+            return true;
         } catch (RuntimeException e) {
             log.warn("Message not stored: channel={} error={}", channel, e.toString());
+            return false;
         }
     }
 
@@ -252,8 +267,11 @@ public class SlackHandler {
                 && (raw.contains("<@" + bot + ">") || raw.contains("<@" + bot + "|"));
     }
 
-    /** Is it for Zer0? (spec/architecture.md, request flow step 3) Then acts on the decision. */
-    void handle(Incoming in) {
+    /**
+     * Is it for Zer0? (spec/architecture.md, request flow step 3) Then acts on the decision. {@code stored}: the
+     * message is in channel memory (only then may a silent decision lead to an unasked reply).
+     */
+    void handle(Incoming in, boolean stored) {
         if (in.dm()) {
             dm(in);
             return;
@@ -350,7 +368,105 @@ public class SlackHandler {
                 if (inReach || judged[0] + judged[1] > 0) {
                     decided(in, clean, "SILENT", judged);
                 }
+                if (stored && action == Addressing.Action.SILENT) {
+                    offerProactive(in, decision.mentioned());
+                }
             }
+        }
+    }
+
+    /**
+     * Offers a message Zer0 stays silent on to {@link ProactiveReplies} (spec/slack-teammate.md › "Proactive input").
+     * Runs after the decision was acted on and logged, on this event's worker: it never delays or changes a reply,
+     * and it never throws. First a check without an identity (cheap, no model call: noise, addressing, the concrete
+     * hook); only a message that would need a person to read as costs the Slack profile and memory look-ups. A result
+     * is posted as a reply in its thread and logged as a {@code PROACTIVE} turn (cost 0: the spend is in
+     * background_spend).
+     */
+    void offerProactive(Incoming in, boolean mentioned) {
+        if (proactive == null || in.dm()) {
+            return;
+        }
+        try {
+            ProactiveReplies.Candidate bare = candidate(in, mentioned, null, null, null);
+            // The pre-check logs nothing itself: only the final decision is logged.
+            String pre = proactive.precheck(bare);
+            if (!ProactiveReplies.NO_IDENTITY.equals(pre)) {
+                proactive.logDecision(bare, pre);
+                return; // skipped before any identity was needed (no hook, addressed, ...): nothing to look up
+            }
+            AskerAccess.Asker asker = access.resolve(in.teamId(), in.user());
+            if (asker.user() == null) {
+                proactive.logDecision(bare, ProactiveReplies.NO_IDENTITY);
+                return; // not linked: Zer0 does not read as someone who has not connected their account
+            }
+            AudienceBuilder.Result audience = audiences.build(in.channel(), in.user(), false);
+            JsonObject where = new JsonObject();
+            where.addProperty("channel_id", in.channel());
+            where.addProperty("thread_ts", in.threadKey());
+            where.addProperty("is_dm", false);
+            if (audience.channelPrivate() != null) {
+                where.addProperty("channel_private", audience.channelPrivate());
+            }
+            AgentRegistry.CallContext context = new AgentRegistry.CallContext(audience.toJson(), where, in.user(),
+                    access.agents(asker), access.identities(asker));
+            Zer0Agent.Memory memory = memory(new Question(in.channel(), in.user(), clean(in.raw()), in.threadKey(),
+                    in.threadKey(), false, in.teamId(), in.ts()));
+            String name = asker.slackName();
+            ProactiveReplies.Decision d = proactive.decide(candidate(in, mentioned, name, memory, context));
+            if (d.result() != null) {
+                postProactive(in, d.result(), audience.channelPrivate());
+            }
+        } catch (RuntimeException e) {
+            log.warn("Proactive check failed: channel={} error={}", in.channel(), e.toString());
+        }
+    }
+
+    private ProactiveReplies.Candidate candidate(Incoming in, boolean mentioned, String authorName,
+            Zer0Agent.Memory memory, AgentRegistry.CallContext context) {
+        // A thread_broadcast counts as a normal thread message (rule 1); bots and system messages never get here.
+        return new ProactiveReplies.Candidate(in.channel(), in.thread(), in.ts(), in.user(), null, null, authorName,
+                in.raw(), mentioned, memory, context);
+    }
+
+    /** Posts an unasked reply in its thread and logs it as a PROACTIVE turn. A failed post logs nothing. */
+    private void postProactive(Incoming in, ProactiveReplies.Result r, Boolean channelPrivate) {
+        String ts;
+        try {
+            ts = slack.postMessage(r.channelId(), r.threadTs(), fallback(r.text()), null);
+        } catch (RuntimeException e) {
+            log.warn("Unasked reply not posted: channel={} error={}", r.channelId(), e.getMessage());
+            return;
+        }
+        try {
+            long conversation = conversations.conversation(r.channelId(), r.threadTs(), false, channelPrivate);
+            long turn = conversations.insertProactive(conversation, in.user(), clean(in.raw()), r.text(), ts,
+                    r.lookup() == null ? List.of() : r.lookup().tools());
+            log.info("Unasked reply posted: turn={} channel={} thread={} kind={} link={}", turn, r.channelId(),
+                    r.threadTs(), r.kind(), r.link());
+        } catch (RuntimeException e) {
+            log.warn("Unasked reply not logged: channel={} error={}", r.channelId(), e.getMessage());
+        }
+    }
+
+    /**
+     * Watches what Zer0 created in a channel thread (a small write's or a confirmed action's link to a Linear issue,
+     * Trello card, sales0 company or Google file), with the asker as owner. DMs and other links are left out; a failure
+     * is logged and changes nothing else.
+     */
+    private void trackCreated(String channel, String threadTs, String owner, String url) {
+        if (tracked == null || url == null || channel == null || threadTs == null || threadTs.isEmpty()
+                || ChannelMessages.isDm(channel)) {
+            return;
+        }
+        try {
+            for (TrackedItems.Ref ref : TrackedItems.refsIn(url)) {
+                tracked.track(ref.kind(), ref.ref(), ref.url(), channel, threadTs, owner);
+                log.info("Tracking created item: kind={} ref={} channel={} thread={}", ref.kind(), ref.ref(), channel,
+                        threadTs);
+            }
+        } catch (RuntimeException e) {
+            log.warn("Created item not tracked: channel={} error={}", channel, e.toString());
         }
     }
 
@@ -595,6 +711,13 @@ public class SlackHandler {
             }
         }
         conversations.setReplyTs(turn, statusTs);
+        if (!q.dm() && reply.done() != null) {
+            for (Zer0Agent.Done d : reply.done()) {
+                if (d.ok()) {
+                    trackCreated(q.channel(), q.threadKey(), q.user(), d.url());
+                }
+            }
+        }
         long ms = (System.nanoTime() - started) / 1_000_000;
         conversations.setDuration(turn, ms);
         log.info("Answered: turn={} outcome={} steps={} tools={} inputTokens={} outputTokens={} costUsd={} "
@@ -1013,7 +1136,7 @@ public class SlackHandler {
                 String progress = verb(call.tool()) + (n > 1 ? " " + (i + 1) + "/" + n : "") + "…";
                 cardWorks = update(card, place.apply(card.blocks(), progress + " Confirmed by " + who + "."));
             }
-            lines.add(runOne(call, presser));
+            lines.add(runOne(call, presser, card));
         }
         String result = String.join("\n", lines) + "\nConfirmed by " + who + ".";
         log.info("Batch run: turn={} calls={} by={} failed={}", calls.get(0).turnId(), n, presser.slackUserId(),
@@ -1024,7 +1147,7 @@ public class SlackHandler {
     }
 
     /** One claimed call, as the person who pressed. Records the outcome; returns its ✅/❌ line. */
-    private String runOne(PendingCallLog.Pending call, AskerAccess.Asker presser) {
+    private String runOne(PendingCallLog.Pending call, AskerAccess.Asker presser, Card card) {
         String identity = access.identity(presser, call.server());
         if (identity == null && presser.enforced()) {
             // Roles decide here: nothing is sent to an agent without saying who is asking.
@@ -1040,6 +1163,7 @@ public class SlackHandler {
             McpResultView done = view(agents.callDirect(call.server(), call.tool(), args, identity));
             if (done.error() == null) {
                 pending.finish(call.id(), true, done.url(), null);
+                trackCreated(card.channel(), card.threadTs(), call.requestedBy(), done.url());
                 return "✅ " + (done.link() != null ? done.link() : summary(call));
             }
             pending.finish(call.id(), false, null, done.error());

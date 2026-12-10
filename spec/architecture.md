@@ -157,6 +157,8 @@ spec/roadmap.md.
     `state` JSONB (last snapshot), `first_seen`, `last_checked`, `last_nudged_at` TIMESTAMPTZ, `nudges` INT DEFAULT 0,
     `closed` BOOLEAN DEFAULT false; UNIQUE (`kind`, `ref`, `channel_id`).
   - `channel_roundup`: `channel_id` TEXT PK, `last_posted_at` TIMESTAMPTZ.
+  - **Decided:** `tracked_scan`: scan progress per channel (how far stored messages have been scanned for items).
+  - **Decided:** `nudge_post`: one row per nudge and roundup posted; the channels page reads it.
 
 ### Endpoints and settings
 
@@ -169,7 +171,8 @@ spec/roadmap.md.
   **Decided:** prices must be > 0; zero or negative is refused.
 - `POST /internal/tick` (Phase 8): `Authorization: Bearer <ZER0_TICK_TOKEN>` (constant-time compare; empty setting =
   404; wrong bearer = 401). Runs due work in order: retention purge, brief refreshes, (Phase 9) item checks, urgent
-  nudges, roundups. Each step checks the background budget first. Answers 200 with counts. **Decided:** one tick at a
+  nudges, roundups. Each step checks the background budget first. Answers 200 with counts. **Decided:** item scanning
+  runs every tick; checks, urgent nudges and roundups only Mon-Fri 09:30-19:00 Asia/Kolkata (constants). **Decided:** one tick at a
   time; a tick that arrives while one runs answers `{"skipped":"busy"}`.
 - **Decided:** `deploy/deploy.sh` step `tick` (in the default steps) creates or updates the Cloud Scheduler job
   `zer0-tick` (`*/15 * * * *`, UTC, `POST <url>/internal/tick` with the bearer). It is skipped when secret

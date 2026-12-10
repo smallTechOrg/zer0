@@ -55,7 +55,7 @@ starting with “Zer0,”. Say “Zer0, quiet here” to keep me out of a thread
 
 ### Quiet
 
-Quiet means no unasked input: no judged replies. Zer0 still answers when asked (@mention at the start, its name at
+Quiet means no unasked input: no judged replies, no unasked replies and no nudges. Zer0 still answers when asked (@mention at the start, its name at
 the start, a question right after its reply to you).
 
 - Quiet: "Zer0, quiet here", "be quiet", "stay quiet", "quiet in this thread", "quiet in this channel", "stop chiming
@@ -131,7 +131,7 @@ Zer0 remembers each channel as one ongoing conversation, and each DM with it.
   refreshes stop until the next month (UTC); answers carry on under `ZER0_MONTHLY_BUDGET_USD`. The channels page shows
   this month's background spend.
 - **The tick:** `POST /internal/tick` with `Authorization: Bearer $ZER0_TICK_TOKEN` runs the retention purge, then due
-  brief refreshes (at most 5 channels and 5 DMs per tick). Cloud Scheduler job `zer0-tick` calls it every 15 minutes.
+  brief refreshes (at most 5 channels and 5 DMs per tick), then the watched items, nudges and roundups (below). Cloud Scheduler job `zer0-tick` calls it every 15 minutes.
   `ZER0_TICK_TOKEN` empty = the endpoint answers 404 (no purge, no briefs). Locally:
 
   ```bash
@@ -139,11 +139,80 @@ Zer0 remembers each channel as one ongoing conversation, and each DM with it.
   curl -sf localhost:8090/health && curl -sf -X POST -H 'Authorization: Bearer local-tick' localhost:8090/internal/tick
   ```
 
+## In Slack: proactive input and nudges
+
+Zer0 adds **concrete, unasked input** in threads and **nudges stale and overdue items** in the thread they came from.
+Quiet means none of this: no unasked replies and no nudges in a quiet thread or a Quiet channel, nothing at all in an
+Off channel. Zer0 still answers when asked.
+
+**Unasked replies** (`ProactiveReplies`). A person's channel message that Zer0 stays silent on (not addressed to it,
+stored in channel memory, not from a bot or app) may get one short thread reply when Zer0 can add something concrete:
+an existing doc, issue or card, a duplicate, a missed date or a number. Example: "the login bug is back on mobile"
+while a Linear issue about it exists → one thread reply linking the issue. Never opinions, summaries or recaps: "I
+think we should redesign the homepage" → nothing. The steps, cheapest first:
+
+1. A code prefilter: a link, a tracker id (ENG-12, #123), or a message of 6+ words with a number, a date or a word
+   naming a concrete thing (bug, issue, card, doc, proposal, invoice, deadline, due, pricing, customer, a weekday,
+   ...). Not a DM, not addressed to Zer0, channel On, thread not quiet, within the limits, background budget left,
+   and the author is **linked** to a Zer0 account (Zer0 reads as that person, with their roles; an unlinked author
+   gets nothing).
+2. One cheap `consider_message` model check: look something up, or nothing (the default when unsure).
+3. A read-only run (only tools marked read-only, at most 3 steps) as the author. The reply is kept only when it is at
+   most 2 lines and **every link in it came from a tool result** of that run; otherwise nothing is posted.
+
+Limits: at most **1 unasked reply per thread**, **3 per channel per day** (UTC), and none within **2 h** of the
+previous one in that channel. Always a thread reply (a top-level message gets it in its own thread), never top level.
+The check runs only after Zer0 decided to stay silent, on that message's own worker, so it never delays or changes an
+addressed reply; any failure just means no reply. Each reply is logged as a `PROACTIVE` turn on `/admin/turns`
+(cost 0 there: the model spend is background spend). Both model calls use the current default model from
+`/admin/models`.
+
+**Watched items** (`TrackedItems`): Linear issues, Trello cards, sales0 companies and Google Docs/Sheets that appear in
+a channel thread, the ones Zer0 creates there (a small write's or a confirmed action's link, owned by the asker), and
+open asks and review requests from the channel brief. Each is watched in the thread where it first appeared.
+
+**Nudges** (`Nudges`, no model): at each tick in **working hours (Mon–Fri 09:30–19:00 Asia/Kolkata)**:
+
+- **Stale:** a Linear issue not done with no update for 7 days; a Trello card not in a done list with no activity for
+  7 days; an ask or review request with no reply or reaction from the person asked for 2 working days.
+- **Urgent:** a due date today or past and not done (for a sales0 company: an overdue or due-today follow-up). Posted
+  at the next tick in working hours as a reply in the original thread, mentioning the assignee or owner, e.g. "<@Sai>
+  SMA-12 “Fix login” has had no update for 9 days (In Progress). Still on?"
+- An item is nudged **at most once a week and twice in total**. Facts are read as the item's owner (their own
+  identity); an owner who is not linked, or has no role on that agent, is skipped.
+
+**Roundups** (`Roundups`, no model): everything stale but not urgent waits for the channel's weekly roundup, the one
+top-level message Zer0 posts unasked: at most once every 6 days, only at a lull (no message from a person in the
+channel for 2 h, in working hours), listing at most 8 items, each with a link to its thread. A week with nothing worth
+listing gets no roundup.
+
+**Background budget:** the proactive checks are background work under `ZER0_BACKGROUND_BUDGET_USD` (with the briefs,
+default $50/month, recorded per call in `background_spend`); when it is reached, unasked replies, checks, nudges and
+roundups stop until the next month (UTC) and answers carry on. **0 turns all background work off**, nudges included.
+The channels page shows, per channel, the nudges, roundups and unasked replies of the last 30 days, and this month's
+background spend.
+
+**Agents used (read-only, as the item's owner):**
+
+| Agent / tool | Used for |
+|---|---|
+| sales0 `due_follow_ups` (`owner`, `from`, `to`, `limit`) | overdue and due-today follow-ups of watched companies |
+| sales0 `company_details` (`company_id` or `name`) | a watched company's next and open follow-ups, last touch |
+| tools0 `linear_get_issue` (`issue`) | state, assignee, last update and due date of a watched Linear issue |
+| tools0 `trello_get_card` (`card`) | list, members, last activity and due date of a watched Trello card |
+| tools0 `search_docs`, `ask_docs`, `read_document` | the unasked replies' look-up |
+
+**Still missing in tools0: `linear_get_issue` and `trello_get_card`** (contracts in `spec/roadmap.md` › Phase 9 ›
+Cross-repo dependencies). Until tools0 offers them Zer0 **skips the staleness check** for Linear and Trello items: no
+error, no guessing, no Linear or Trello nudge. It still tracks those references and nudges on what it can verify:
+sales0 follow-ups, unanswered asks and unacknowledged review requests. Once tools0 ships them, the next tick checks
+those items with no change in Zer0.
+
 ### Model (`/admin/models`)
 
 The model is chosen at runtime, not at deploy: https://zer0.smalltech.in/admin/models (Zer0 operators
 only; every change is logged with who made it). The default model, **claude-haiku-5-5**, does everything (answers, the addressing check, correction
-checks). Optional **reasoning model** for multi-step work: after 2 tool rounds (editable) the rest of that answer
+checks, briefs, the unasked-reply checks). Optional **reasoning model** for multi-step work: after 2 tool rounds (editable) the rest of that answer
 switches to claude-sonnet-5-5 (the default), Opus, or none. The page also holds the price per million tokens of each
 model, so `/admin/turns` shows each turn's cost from the model that produced it. Only Anthropic models through router0.
 `ZER0_LLM_MODEL` only sets the starting default; a change on the page applies to the next answer without a restart
@@ -224,7 +293,17 @@ set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveZer0Check   # re
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveChannelMannersCheck   # channel manners, real model
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveActionsCheck          # actions, real model
 set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveChannelBriefCheck     # channel brief, real model
+set -a; . ./.env; set +a; ZER0_LIVE=1 ./mvnw -B test -Dtest=LiveProactiveCheck        # unasked replies, real model
 ```
+
+`ProactiveFlowTest` (part of `verify`) sends signed Slack events through the app with a scripted model behind the
+runtime model router: "the login bug is back on mobile" in a thread, with the matching Linear issue in the fake tools0,
+gets exactly one thread reply with the link and a `PROACTIVE` turn; an opinion, a quiet thread, a Quiet or Off channel,
+an unlinked author, an addressed message (answered normally instead) and a second candidate in the same thread get
+nothing unasked; a small write's Linear link is watched in its thread. `NudgesTest` and `RoundupsTest` cover the
+nudge rules, working hours and the graceful skip when tools0 does not offer `linear_get_issue` / `trello_get_card`.
+`LiveProactiveCheck` plays the login-bug thread and two opinions against the real model through router0 (default
+`claude-haiku-5-5`): one reply linking the issue, and nothing for the opinions. Skipped without `ZER0_LIVE=1`.
 
 `ChannelMemoryTest` (part of `verify`) sends signed Slack events through the app: messages, edits and deletes are
 stored, Trello notifications are stored as noise and kept out of the model's context, a DM is answered with the DM
@@ -276,8 +355,8 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
 | `ZER0_LLM_MODEL` | variable, optional | the **starting** default model (default `claude-haiku-5-5`); after that the model is chosen on `/admin/models` without a redeploy |
 | `ZER0_NO_CONFIRM_TOOLS` | variable, optional | small writes that run without Confirm: qualified tool names, comma separated (default in "In Slack: actions"); empty = every write needs Confirm |
-| `ZER0_TICK_TOKEN` | Secret Manager (`zer0-tick-token`) | bearer of `POST /internal/tick` (retention purge, brief refreshes), e.g. `openssl rand -hex 32`; the deploy's `tick` step creates the Cloud Scheduler job `zer0-tick` (every 15 minutes) with it. Unset = 404, no briefs |
-| `ZER0_BACKGROUND_BUDGET_USD` | variable, optional | monthly cap on background model work (briefs), default 50; 0 = no background work. Separate from `ZER0_MONTHLY_BUDGET_USD` |
+| `ZER0_TICK_TOKEN` | Secret Manager (`zer0-tick-token`) | bearer of `POST /internal/tick` (retention purge, brief refreshes, watched items, nudges, roundups), e.g. `openssl rand -hex 32`; the deploy's `tick` step creates the Cloud Scheduler job `zer0-tick` (every 15 minutes) with it. Unset = 404, no briefs |
+| `ZER0_BACKGROUND_BUDGET_USD` | variable, optional | monthly cap on background work (briefs, unasked-reply checks; nudges and roundups stop with it), default 50; 0 = no background work. Separate from `ZER0_MONTHLY_BUDGET_USD` |
 | `ZER0_MESSAGE_RETENTION_DAYS` | variable, optional | days to keep stored channel messages; default 0 = forever |
 | `ZER0_MCP_SERVERS` | local runs only | overrides the registry's MCP servers: `name=url,...` (e.g. `tools0=http://localhost:8080/mcp`) |
 | `ZER0_AGENTS_FILE` | local runs only | another registry file instead of the one in the image; `none` = no agents |
