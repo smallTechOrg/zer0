@@ -60,6 +60,15 @@ public class AgentLinksPageController {
         return clients.all().stream().map(OidcClients.Client::clientId).filter(mcp::contains).sorted().toList();
     }
 
+    /** Link targets: the linkable agents, plus connections Zer0 lends (github, SMA-202) when they are offered. */
+    List<String> targets(List<String> linkable) {
+        List<String> out = new java.util.ArrayList<>(linkable);
+        if (links.offeredScopes().containsKey(com.zer0.connections.GitHubLending.TARGET)) {
+            out.add(com.zer0.connections.GitHubLending.TARGET);
+        }
+        return out;
+    }
+
     private Optional<ResponseEntity<String>> refuse(Optional<WebSessions.Session> session, String tenant) {
         if (!Roles.validSlug(tenant) || !auth.managesTenant(session.get(), tenant)) {
             return Optional.of(Html.page(HttpStatus.FORBIDDEN, "Not allowed", "<p>You are not an admin here.</p>",
@@ -136,14 +145,14 @@ public class AgentLinksPageController {
 
         b.append("<h2>Add link</h2>");
         List<String> linkable = linkableAgents();
-        if (linkable.size() < 2) {
+        if (targets(linkable).size() < 2) {
             b.append("<p>Links need two agents that are both registered OIDC clients (ZER0_OIDC_CLIENTS) and MCP "
                     + "agents (ZER0_MCP_SERVERS). Linkable now: ")
                     .append(linkable.isEmpty() ? "none" : Html.e(String.join(", ", linkable))).append(".</p>");
         } else {
             b.append("<form method=\"post\" action=\"").append(action).append("\">").append(Html.csrf(s))
                     .append(hidden("action", "add")).append("Source (the calling agent) ")
-                    .append(select("source", linkable)).append(" → target ").append(select("target", linkable))
+                    .append(select("source", linkable)).append(" → target ").append(select("target", targets(linkable)))
                     .append(" <button>Add link</button></form><p class=\"note\">Scopes offered by each target: ");
             if (offered.isEmpty()) {
                 b.append("none configured (ZER0_AGENT_LINK_SCOPES).");
@@ -181,7 +190,7 @@ public class AgentLinksPageController {
                     return back(tenant, "same");
                 }
                 List<String> linkable = linkableAgents();
-                if (!linkable.contains(source) || !linkable.contains(target)) {
+                if (!linkable.contains(source) || !targets(linkable).contains(target)) {
                     return back(tenant, "unknown-agent");
                 }
                 result = links.add(tenant, source, target, by);

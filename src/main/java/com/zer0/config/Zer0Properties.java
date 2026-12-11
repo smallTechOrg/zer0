@@ -67,7 +67,7 @@ public record Zer0Properties(Model model, BigDecimal monthlyBudgetUsd, Slack sla
 
         public static final String DEFAULT_NO_CONFIRM_TOOLS = "tools0__linear_create_issue,tools0__trello_create_card,"
                 + "tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,"
-                + "tools0__trello_update_card,tools0__trello_comment";
+                + "tools0__trello_update_card,tools0__trello_comment,tools0__github_comment,tools0__github_create_issue";
 
         public static final Actions DEFAULT = new Actions(DEFAULT_NO_CONFIRM_TOOLS);
 

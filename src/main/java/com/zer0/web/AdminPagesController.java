@@ -272,6 +272,8 @@ public class AdminPagesController {
         b.append("<h2>Agent links</h2><p><a href=\"").append(base).append("/agent-links\">Agent links</a> "
                 + "<span class=\"note\">Which agent may act for a person with another agent, and with which scopes "
                 + "(e.g. account0 → inbox0, read invoices).</span></p>");
+        b.append("<h2>Connections</h2><p><a href=\"").append(base).append("/connections\">Connections</a> "
+                + "<span class=\"note\">Accounts Zer0 holds for the team and lends to agents (GitHub).</span></p>");
         b.append("<h2>Slack channels</h2><p><a href=\"").append(base).append("/channels\">Channels</a> "
                 + "<span class=\"note\">Switch Zer0 On, Quiet or Off per Slack channel.</span></p>");
 

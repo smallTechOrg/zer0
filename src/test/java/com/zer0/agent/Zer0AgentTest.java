@@ -268,7 +268,7 @@ class Zer0AgentTest {
         String prompt = SystemPrompt.build(java.time.LocalDate.of(2026, 12, 11), List.of("tools0", "sales0"));
 
         assertThat(prompt).contains("cover every source you have, not only one")
-                .contains("Check Linear and Trello through tools0")
+                .contains("Check Linear, Trello and GitHub (open pull requests and reviews waiting) through tools0")
                 .contains("give each file's own link from the tool result")
                 .contains("tools0__drive_list_folder");
     }
@@ -432,7 +432,8 @@ class Zer0AgentTest {
     void theNoConfirmListParsesQualifiedNamesAndAnEmptyValueMeansNone() {
         assertThat(NO_CONFIRM).containsExactlyInAnyOrder("tools0__linear_create_issue", "tools0__trello_create_card",
                 "tools0__comment_google_doc", "tools0__linear_update_issue", "tools0__linear_comment",
-                "tools0__trello_update_card", "tools0__trello_comment");
+                "tools0__trello_update_card", "tools0__trello_comment", "tools0__github_comment",
+                "tools0__github_create_issue");
         assertThat(new Zer0Properties.Actions(" a__b , ,c__d ").noConfirm()).containsExactly("a__b", "c__d");
         assertThat(new Zer0Properties.Actions("").noConfirm()).isEmpty();
         assertThat(new Zer0Properties.Actions(null).noConfirm()).isEqualTo(NO_CONFIRM);
@@ -514,6 +515,12 @@ class Zer0AgentTest {
         assertThat(ProposalSummary.of("comment_google_doc", com.google.gson.JsonParser.parseString(
                 "{\"url\":\"https://docs.google.com/document/d/1x/edit\",\"text\":\"Q3 is out of date\"}")
                 .getAsJsonObject())).isEqualTo("*Comment on Google Doc*: “Q3 is out of date”");
+        assertThat(ProposalSummary.of("github_comment", com.google.gson.JsonParser.parseString(
+                "{\"url\":\"https://github.com/smallTechOrg/zer0/pull/36\",\"body\":\"LGTM\"}").getAsJsonObject()))
+                .isEqualTo("*Comment on GitHub* https://github.com/smallTechOrg/zer0/pull/36: “LGTM”");
+        assertThat(ProposalSummary.of("github_create_issue", com.google.gson.JsonParser.parseString(
+                "{\"repo\":\"zer0\",\"title\":\"Flaky test\"}").getAsJsonObject()))
+                .isEqualTo("*Create GitHub issue* in zer0: “Flaky test”");
         assertThat(ProposalSummary.of("trello_update_card", com.google.gson.JsonParser.parseString(
                 "{\"card\":\"abc\",\"list\":\"Done\"}").getAsJsonObject()))
                 .isEqualTo("*Update Trello card* abc: list=Done");

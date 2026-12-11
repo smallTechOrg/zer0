@@ -351,6 +351,9 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_OPERATORS` | variable, optional | comma-separated Google emails of Zer0's operators: they set tenants' auto-join domains and manage OIDC clients (bootstrap owners who own the default tenant are operators too) |
 | `ZER0_OIDC_CLIENTS` | variable, optional | adds or overrides sign-in clients on top of the registry (local runs): `name=redirect_uri[ uri...];name=...`. Production takes them from `agents.json` |
 | `ZER0_AGENT_LINK_SCOPES` | variable, optional | overrides the scopes each agent offers on the agent-links page; default: each registry agent's `offers_scopes` |
+| `ZER0_GITHUB_APP_ID`, `ZER0_GITHUB_APP_SLUG`, `ZER0_GITHUB_CLIENT_ID` | variables, optional | Zer0's GitHub App (SMA-202). With the two secrets below, tenant admins connect GitHub at `/admin/t/<tenant>/connections` and agents borrow tokens (agent link to `github`) |
+| `ZER0_GITHUB_APP_KEY` | secret `zer0-github-app-key`, optional | the GitHub App's private key (PEM) |
+| `ZER0_GITHUB_CLIENT_SECRET` | secret `zer0-github-client-secret`, optional | the GitHub App's OAuth client secret (checks who installed the app) |
 | `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`, `_ACCOUNT0`, `_INBOX0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent: `account0-zer0-client-secret`, `inbox0-zer0-client-secret`); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
 | `ZER0_LLM_MODEL` | variable, optional | the **starting** default model (default `claude-haiku-5-5`); after that the model is chosen on `/admin/models` without a redeploy |
