@@ -186,6 +186,27 @@ removed. Discovery adds `revocation_endpoint`, `grant_types_supported` (`authori
 `get_invoice_document`, `list_mailboxes`). The scopes a target offers are configured in Zer0
 (`ZER0_AGENT_LINK_SCOPES`) and listed on the agent-links admin page.
 
+### C.5 Borrowed connections: GitHub (SMA-202)
+
+Zer0 holds external connections per tenant and lends them; agents keep no keys of their own. GitHub first: Zer0's
+GitHub App, installed on the tenant's organisation by a tenant owner or admin at `/admin/t/<tenant>/connections`.
+The app's callback URL is `{issuer}/admin/connections/github/callback` with "request user authorization during
+installation" on: Zer0 checks the `state` (bound to the admin's session and tenant, 15 minutes) and, with the OAuth
+`code`, that the installer can see the installation (their user token is revoked right after). One installation
+belongs to at most one tenant (V13 `tenant_connection`).
+
+To borrow, the agent runs the exchange of C.1 with `requested_token_type` =
+`urn:ietf:params:oauth:token-type:access_token`, `audience` = `github` and `scope` = `github:read` and/or
+`github:write`. `audience` `github` gives only an access token, and an access token only for `github`. Zer0 issues it
+only if the subject is valid, the person has a role on the calling agent, the tenant admin has enabled the agent link
+(caller → `github`) with every requested scope, `github:write` comes from a person with the editor role on the caller,
+and the tenant has connected GitHub. Response: `{"access_token": "<GitHub installation token>", "issued_token_type",
+"token_type": "Bearer", "expires_in" (GitHub's expiry, at most 3600), "scope", "github_account": "<org login>"}`.
+The token is narrowed to the scopes: `github:read` = metadata, contents, issues, pull_requests, checks, statuses
+(read); `github:write` adds issues and pull_requests write. Errors as in C.1 (`invalid_target` "GitHub is not
+connected for <tenant>…", `invalid_scope` "… can only read on GitHub …", `temporarily_unavailable` when GitHub
+fails). Zer0 caches installation tokens per permission set until 10 minutes before they expire.
+
 ### Testing without Zer0 (v1.1)
 
 The fake issuer also serves the token-exchange grant and revocation, and covers: delegation from ID token (12 h) and

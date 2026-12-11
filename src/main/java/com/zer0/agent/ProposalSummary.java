@@ -20,7 +20,9 @@ final class ProposalSummary {
             Map.entry("linear_update_issue", "Update Linear issue"),
             Map.entry("linear_comment", "Comment on Linear issue"),
             Map.entry("trello_update_card", "Update Trello card"),
-            Map.entry("trello_comment", "Comment on Trello card"));
+            Map.entry("trello_comment", "Comment on Trello card"),
+            Map.entry("github_comment", "Comment on GitHub"),
+            Map.entry("github_create_issue", "Create GitHub issue"));
     /** drive_create_file's {@code kind} → headline. */
     private static final Map<String, String> CREATE_KIND = Map.of(
             "doc", "Create Google Doc",
@@ -28,7 +30,8 @@ final class ProposalSummary {
             "slides", "Create Google Slides",
             "folder", "Create Drive folder");
     /** Tools that comment: their text is what the line quotes. */
-    private static final Set<String> COMMENTS = Set.of("comment_google_doc", "linear_comment", "trello_comment");
+    private static final Set<String> COMMENTS = Set.of("comment_google_doc", "linear_comment", "trello_comment",
+            "github_comment");
     /** Tools that change an existing issue or card. */
     private static final Set<String> UPDATES = Set.of("linear_update_issue", "trello_update_card");
     private static final int MAX_VALUE = 120;
@@ -38,7 +41,7 @@ final class ProposalSummary {
     /** Slack mrkdwn that is safe to show: every value from the arguments is escaped. */
     static String of(String tool, JsonObject args) {
         StringBuilder out = new StringBuilder("*").append(ReplyRenderer.escape(headline(tool, args))).append('*');
-        String target = first(args, "issue", "card");
+        String target = tool.equals("github_comment") ? first(args, "url") : first(args, "issue", "card");
         if (target != null && (COMMENTS.contains(tool) || UPDATES.contains(tool))) {
             // "*Update Linear issue* SMA-12: state=Done", "*Comment on Trello card* abc: “called”"
             out.append(' ').append(ReplyRenderer.escape(target));
@@ -65,7 +68,7 @@ final class ProposalSummary {
             return out.toString();
         }
         String title = first(args, "title", "name", "summary");
-        String where = first(args, "team", "board", "project", "list");
+        String where = first(args, "team", "board", "project", "list", "repo");
         String list = args.has("board") ? first(args, "list") : null;
         if (where != null) {
             out.append(" in ").append(ReplyRenderer.escape(where));

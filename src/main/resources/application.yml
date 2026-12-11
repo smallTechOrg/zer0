@@ -59,7 +59,7 @@ zer0:
   actions:
     # Small writes that run without Confirm (qualified agent__tool names, comma separated; at most 5 per answer).
     # A listed tool an agent does not offer is simply absent. Empty = every write needs Confirm.
-    no-confirm-tools: ${ZER0_NO_CONFIRM_TOOLS:tools0__linear_create_issue,tools0__trello_create_card,tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,tools0__trello_update_card,tools0__trello_comment}
+    no-confirm-tools: ${ZER0_NO_CONFIRM_TOOLS:tools0__linear_create_issue,tools0__trello_create_card,tools0__comment_google_doc,tools0__linear_update_issue,tools0__linear_comment,tools0__trello_update_card,tools0__trello_comment,tools0__github_comment,tools0__github_create_issue}
   # Hard monthly spend cap in USD (Zer0's own model calls). 0 disables the cap.
   monthly-budget-usd: ${ZER0_MONTHLY_BUDGET_USD:50}
   # Channel memory (Phase 8): stored channel messages, channel and DM briefs, the background budget.
@@ -71,6 +71,18 @@ zer0:
     background-budget-usd: ${ZER0_BACKGROUND_BUDGET_USD:50}
     # Bearer token of POST /internal/tick (Cloud Scheduler, every 15 minutes). Empty: the endpoint answers 404.
     tick-token: ${ZER0_TICK_TOKEN:}
+  # Zer0's GitHub App (SMA-202): Zer0 holds the tenant's GitHub connection and lends short-lived tokens to agents
+  # through the token exchange (audience github). Any of the first five unset = GitHub is not offered.
+  github:
+    app-id: ${ZER0_GITHUB_APP_ID:}
+    slug: ${ZER0_GITHUB_APP_SLUG:}
+    # The app's private key (PEM). Secret: Secret Manager zer0-github-app-key.
+    private-key: ${ZER0_GITHUB_APP_KEY:}
+    client-id: ${ZER0_GITHUB_CLIENT_ID:}
+    # Secret: Secret Manager zer0-github-client-secret.
+    client-secret: ${ZER0_GITHUB_CLIENT_SECRET:}
+    api-url: ${ZER0_GITHUB_API_URL:https://api.github.com}
+    web-url: ${ZER0_GITHUB_WEB_URL:https://github.com}
   # Bearer token for the read-only /admin endpoints (recent turns, ratings). Empty: they are disabled (401).
   admin-token: ${ZER0_ADMIN_TOKEN:}
   slack:

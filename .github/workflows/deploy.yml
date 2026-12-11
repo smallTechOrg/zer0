@@ -56,6 +56,9 @@ jobs:
       # The agents (MCP servers, sign-in clients) come from src/main/resources/agents.json; this only adds or overrides.
       ZER0_OIDC_CLIENTS: ${{ vars.ZER0_OIDC_CLIENTS }}
       ZER0_AGENT_LINK_SCOPES: ${{ vars.ZER0_AGENT_LINK_SCOPES }}
+      ZER0_GITHUB_APP_ID: ${{ vars.ZER0_GITHUB_APP_ID }}
+      ZER0_GITHUB_APP_SLUG: ${{ vars.ZER0_GITHUB_APP_SLUG }}
+      ZER0_GITHUB_CLIENT_ID: ${{ vars.ZER0_GITHUB_CLIENT_ID }}
     steps:
       # Refuse a commit whose CI (ci.yml jobs "test" and "site") did not succeed. Uses the latest run of each job
       # on exactly this commit, so a re-run that passed counts and a commit CI never ran on is refused.

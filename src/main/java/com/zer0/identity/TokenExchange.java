@@ -2,6 +2,9 @@ package com.zer0.identity;
 
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.zer0.config.Zer0Properties;
+import com.zer0.connections.Connections;
+import com.zer0.connections.GitHubApp;
+import com.zer0.connections.GitHubLending;
 import com.zer0.identity.Directory.AppUser;
 import java.text.ParseException;
 import java.time.Duration;
@@ -37,6 +40,8 @@ public class TokenExchange {
     public static final String GRANT_TYPE = "urn:ietf:params:oauth:grant-type:token-exchange";
     public static final String TYPE_JWT = "urn:ietf:params:oauth:token-type:jwt";
     public static final String TYPE_DELEGATION = "urn:zer0:params:oauth:token-type:delegation";
+    /** A connection's access token (SMA-202): audience {@code github} gives a GitHub installation token. */
+    public static final String TYPE_ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token";
 
     /** The form parameters of the grant (each at most once, from the request body). */
     public record Request(String subjectToken, String subjectTokenType, String requestedTokenType, String audience,
@@ -70,14 +75,18 @@ public class TokenExchange {
     private final Directory directory;
     private final AgentLinks links;
     private final Zer0Properties.Identity settings;
+    private final Connections connections;
+    private final GitHubApp github;
 
     public TokenExchange(IdentityTokens tokens, Delegations delegations, Directory directory, AgentLinks links,
-            Zer0Properties props) {
+            Zer0Properties props, Connections connections, GitHubApp github) {
         this.tokens = tokens;
         this.delegations = delegations;
         this.directory = directory;
         this.links = links;
         this.settings = props.identity();
+        this.connections = connections;
+        this.github = github;
     }
 
     /** Runs the exchange for {@code clientId}, which has already authenticated (client_secret_basic). */
@@ -102,10 +111,11 @@ public class TokenExchange {
                 throw new Refusal("invalid_grant", "no_role_source",
                         name + " has no access to " + clientId + " in " + subject.tenant() + ".");
             }
-            Outcome outcome = TYPE_DELEGATION.equals(requested)
-                    ? issueDelegation(clientId, subject)
+            Outcome outcome = TYPE_DELEGATION.equals(requested) ? issueDelegation(clientId, subject)
+                    : TYPE_ACCESS_TOKEN.equals(requested) ? issueGitHub(clientId, subject, name, roles, req)
                     : issueIdentity(clientId, subject, person, name, roles, req);
-            logLine(clientId, who, req, "allow", TYPE_DELEGATION.equals(requested) ? "delegation" : "identity");
+            logLine(clientId, who, req, "allow", TYPE_DELEGATION.equals(requested) ? "delegation"
+                    : TYPE_ACCESS_TOKEN.equals(requested) ? "github_token" : "identity");
             return outcome;
         } catch (Refusal r) {
             logLine(clientId, who, req, "deny", r.reason);
@@ -124,9 +134,13 @@ public class TokenExchange {
             throw new Refusal("invalid_request", "bad_subject_type", "subject_token_type must be " + TYPE_JWT + " or "
                     + TYPE_DELEGATION + ".");
         }
-        if (!TYPE_JWT.equals(requested) && !TYPE_DELEGATION.equals(requested)) {
+        if (!TYPE_JWT.equals(requested) && !TYPE_DELEGATION.equals(requested) && !TYPE_ACCESS_TOKEN.equals(requested)) {
             throw new Refusal("invalid_request", "bad_requested_type", "requested_token_type must be " + TYPE_JWT
-                    + " or " + TYPE_DELEGATION + ".");
+                    + ", " + TYPE_DELEGATION + " or " + TYPE_ACCESS_TOKEN + ".");
+        }
+        if (TYPE_ACCESS_TOKEN.equals(requested) != GitHubLending.TARGET.equals(req.audience())) {
+            throw new Refusal("invalid_request", "bad_combination", "An access token is issued only for audience "
+                    + GitHubLending.TARGET + ", and audience " + GitHubLending.TARGET + " gives only an access token.");
         }
         if (TYPE_DELEGATION.equals(requested)) {
             if (TYPE_DELEGATION.equals(req.subjectTokenType())) {
@@ -246,6 +260,55 @@ public class TokenExchange {
         body.put("token_type", "N_A");
         body.put("expires_in", Math.max(1, Duration.between(now, minted.expiresAt()).toSeconds()));
         body.put("scope", scope);
+        return new Outcome(HttpStatus.OK, body);
+    }
+
+    /**
+     * A GitHub installation token for the tenant's GitHub connection (SMA-202), narrowed to the granted scopes. Rules
+     * on every exchange: the enabled link (client → github) allows every scope; writes need the editor role on the
+     * calling agent; the tenant has connected GitHub. GitHub sets the expiry (at most one hour).
+     */
+    private Outcome issueGitHub(String clientId, Subject s, String name, Map<String, String> roles, Request req) {
+        String target = GitHubLending.TARGET;
+        String linkRefused = clientId + " is not allowed to use GitHub in " + s.tenant()
+                + ". Ask a Zer0 admin to enable the agent link " + clientId + " → github.";
+        AgentLinks.Link link = links.find(s.tenant(), clientId, target)
+                .orElseThrow(() -> new Refusal("invalid_target", "no_link", linkRefused));
+        if (!link.enabled()) {
+            throw new Refusal("invalid_target", "link_disabled", linkRefused);
+        }
+        List<String> requested = AgentLinks.scopes(req.scope());
+        for (String scope : requested) {
+            if (!link.scopes().contains(scope) || !GitHubLending.SCOPES.contains(scope)) {
+                throw new Refusal("invalid_scope", "scope_not_allowed",
+                        "Scope " + scope + " is not allowed for " + clientId + " → " + target + ".");
+            }
+            if (GitHubLending.needsEditor(scope) && !Roles.atLeast(roles.get(clientId), "editor")) {
+                throw new Refusal("invalid_scope", "needs_editor",
+                        name + " can only read on GitHub: changes need the editor role on " + clientId + ".");
+            }
+        }
+        if (!s.expiresAt().isAfter(tokens.clock().instant())) {
+            throw new Refusal("invalid_grant", "subject_expired", "The subject token has expired.");
+        }
+        Connections.Connection c = connections.find(s.tenant(), Connections.GITHUB)
+                .filter(x -> github.configured())
+                .orElseThrow(() -> new Refusal("invalid_target", "not_connected", "GitHub is not connected for "
+                        + s.tenant() + ". Ask a Zer0 admin to connect it at " + settings.issuer() + "/admin/t/"
+                        + s.tenant() + "/connections."));
+        GitHubApp.Token token;
+        try {
+            token = github.installationToken(Long.parseLong(c.externalId()), GitHubLending.permissions(requested));
+        } catch (GitHubApp.GitHubException e) {
+            throw new Refusal("temporarily_unavailable", "github_error", e.getMessage());
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("access_token", token.value());
+        body.put("issued_token_type", TYPE_ACCESS_TOKEN);
+        body.put("token_type", "Bearer");
+        body.put("expires_in", Math.max(1, Duration.between(tokens.clock().instant(), token.expiresAt()).toSeconds()));
+        body.put("scope", String.join(" ", requested));
+        body.put("github_account", c.accountLogin());
         return new Outcome(HttpStatus.OK, body);
     }
 

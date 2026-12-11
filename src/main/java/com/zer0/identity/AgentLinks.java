@@ -41,8 +41,12 @@ public class AgentLinks {
 
     private final com.zer0.agents.Agents registry;
 
-    public AgentLinks(JdbcClient jdbc, Zer0Properties props, com.zer0.agents.Agents registry) {
+    private final com.zer0.connections.GitHubSettings github;
+
+    public AgentLinks(JdbcClient jdbc, Zer0Properties props, com.zer0.agents.Agents registry,
+            com.zer0.connections.GitHubSettings github) {
         this.registry = registry;
+        this.github = github;
         this.jdbc = jdbc;
         this.settings = props.identity();
     }
@@ -50,8 +54,14 @@ public class AgentLinks {
     /** ZER0_AGENT_LINK_SCOPES: the scopes each target agent offers. */
     public Map<String, List<String>> offeredScopes() {
         // ZER0_AGENT_LINK_SCOPES when set (local runs, tests); otherwise each agent's offers_scopes in the registry.
+        // Plus github (SMA-202) when Zer0's GitHub App is configured: agents borrow Zer0's GitHub connection.
         Map<String, List<String>> fromSettings = settings.offeredScopes();
-        return fromSettings.isEmpty() ? registry.offeredScopes() : fromSettings;
+        Map<String, List<String>> out = new java.util.LinkedHashMap<>(
+                fromSettings.isEmpty() ? registry.offeredScopes() : fromSettings);
+        if (github != null && github.configured()) {
+            out.put(com.zer0.connections.GitHubLending.TARGET, com.zer0.connections.GitHubLending.SCOPES);
+        }
+        return out;
     }
 
     private static final String COLUMNS = """
