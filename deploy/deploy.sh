@@ -202,9 +202,16 @@ step_tick() {
     note "skipped: secret $secret has no value yet (create it: openssl rand -hex 32 | gcloud secrets versions add $secret --data-file=-, then deploy so the service mounts it)"
     return 0
   fi
+  # The job already exists: leave it (and its bearer) alone. The GitHub deployer may read secret names, never values,
+  # so only someone who can read the secret (a project owner) creates or re-keys the job.
+  if [ "$APPLY" -eq 1 ] && gcloud scheduler jobs describe "$job" --project "$PROJECT" --location "$REGION" >/dev/null 2>&1; then
+    note "job $job exists; unchanged (to re-key it after rotating $secret, run this step as a project owner after deleting the job)"
+    return 0
+  fi
   # The token is read inside the executed command only; it is never printed (the echoed command shows the \$(...)).
+  # A failed read must stop the step: before, an unreadable secret let the step report success with no job.
   local common="--project $PROJECT --location $REGION --schedule '*/15 * * * *' --time-zone UTC --uri $SERVICE_URL/internal/tick --http-method POST --attempt-deadline 300s"
-  run "if gcloud scheduler jobs describe $job --project $PROJECT --location $REGION >/dev/null 2>&1; then gcloud scheduler jobs update http $job $common --update-headers \"Authorization=Bearer \$(gcloud secrets versions access latest --secret $secret --project $PROJECT)\" >/dev/null; else gcloud scheduler jobs create http $job $common --headers \"Authorization=Bearer \$(gcloud secrets versions access latest --secret $secret --project $PROJECT)\" >/dev/null; fi"
+  run "tok=\$(gcloud secrets versions access latest --secret $secret --project $PROJECT) || { echo 'cannot read secret $secret: create the job as a project owner (deploy/deploy.sh --apply --step tick)' >&2; exit 1; }; gcloud scheduler jobs create http $job $common --headers \"Authorization=Bearer \$tok\" >/dev/null || exit 1"
 }
 
 step_verify() {
