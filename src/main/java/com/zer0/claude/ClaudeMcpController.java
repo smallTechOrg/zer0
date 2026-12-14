@@ -116,21 +116,22 @@ public class ClaudeMcpController {
                 }
             }
         }
+        // Whatever method the client asks for, it is registered as a public client (PKCE, no secret): RFC 7591 lets
+        // the server choose, and the answer says "none".
         String method = string(body, "token_endpoint_auth_method");
-        if (method != null && !"none".equals(method)) {
-            return registerError("invalid_client_metadata", "only public clients (token_endpoint_auth_method none)");
-        }
         ClaudeAccess.Registered r = access.register(string(body, "client_name"), uris);
         if (r.outcome() == ClaudeAccess.Registration.TOO_MANY) {
             return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS).cacheControl(CacheControl.noStore())
                     .body(Map.of("error", "temporarily_unavailable", "error_description", "too many registrations"));
         }
         if (r.outcome() == ClaudeAccess.Registration.BAD_REDIRECT) {
-            log.info("MCP client registration refused: redirect_uris not allowed");
+            log.info("MCP client registration refused: redirect_uris not allowed: {} (asked auth method {})",
+                    uris.stream().map(ClaudeMcpController::origin).toList(), method);
             return registerError("invalid_redirect_uri",
                     "Zer0 accepts Claude's return addresses and loopback addresses only");
         }
-        log.info("MCP client registered: client={} name={}", r.client().clientId(), r.client().name());
+        log.info("MCP client registered: client={} name={} redirects={} asked_auth={}", r.client().clientId(),
+                r.client().name(), r.client().redirectUris(), method);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("client_id", r.client().clientId());
         out.put("client_id_issued_at", java.time.Instant.now().getEpochSecond());
@@ -142,7 +143,17 @@ public class ClaudeMcpController {
         return ResponseEntity.status(HttpStatus.CREATED).cacheControl(CacheControl.noStore()).body(out);
     }
 
-    private static ResponseEntity<Map<String, Object>> registerError(String error, String description) {
+    /** Scheme, host and path of a URI, for logs (no query). */
+    static String origin(String uri) {
+        try {
+            java.net.URI u = new java.net.URI(uri);
+            return u.getScheme() + "://" + u.getHost() + (u.getPort() < 0 ? "" : ":" + u.getPort()) + u.getPath();
+        } catch (java.net.URISyntaxException | RuntimeException e) {
+            return "(not a URI)";
+        }
+    }
+
+        private static ResponseEntity<Map<String, Object>> registerError(String error, String description) {
         return ResponseEntity.badRequest().cacheControl(CacheControl.noStore())
                 .body(Map.of("error", error, "error_description", description));
     }
