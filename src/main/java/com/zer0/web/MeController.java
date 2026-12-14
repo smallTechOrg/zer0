@@ -15,8 +15,10 @@ public class MeController {
 
     private final WebAuth auth;
     private final Directory directory;
+    private final com.zer0.claude.ClaudeAccess claude;
 
-    public MeController(WebAuth auth, Directory directory) {
+    public MeController(WebAuth auth, Directory directory, com.zer0.claude.ClaudeAccess claude) {
+        this.claude = claude;
         this.auth = auth;
         this.directory = directory;
     }
@@ -43,6 +45,24 @@ public class MeController {
             directory.cancelInvite(tenant, user.email());
         } else {
             return Html.page(HttpStatus.NOT_FOUND, "Not found", "<p>Not found.</p>");
+        }
+        return ResponseEntity.status(HttpStatus.SEE_OTHER).location(java.net.URI.create("/me")).body("");
+    }
+
+    /** SMA-225: disconnects one of the person's Claude connections. */
+    @org.springframework.web.bind.annotation.PostMapping("/me/claude/disconnect")
+    public ResponseEntity<String> disconnect(
+            @org.springframework.web.bind.annotation.RequestParam(name = "grant", required = false) String grant,
+            @org.springframework.web.bind.annotation.RequestParam(name = com.zer0.identity.WebSessions.CSRF_FIELD,
+                    required = false) String csrf, HttpServletRequest request) {
+        var session = auth.session(request);
+        if (session.isEmpty() || !com.zer0.identity.WebSessions.csrfValid(session.get(), csrf) || grant == null) {
+            return Html.page(HttpStatus.FORBIDDEN, "Not allowed",
+                    "<p class=\"err\">Your session or this form has expired. Reload My access and try again.</p>");
+        }
+        if (claude.revoke(grant, session.get().user().id())) {
+            org.slf4j.LoggerFactory.getLogger(MeController.class).info("User {} disconnected Claude grant {}",
+                    session.get().user().id(), grant);
         }
         return ResponseEntity.status(HttpStatus.SEE_OTHER).location(java.net.URI.create("/me")).body("");
     }
@@ -103,6 +123,24 @@ public class MeController {
             for (Directory.SlackLink l : links) {
                 body.append("<tr><td>").append(Html.e(l.teamId())).append("</td><td>").append(Html.e(l.slackUserId()))
                         .append("</td><td>").append(Html.e(l.tenant() == null ? "-" : l.tenant())).append("</td></tr>");
+            }
+            body.append("</table>");
+        }
+        var grants = claude.grants(user.id());
+        body.append("<h2>Claude</h2>");
+        if (grants.isEmpty()) {
+            body.append("<p>No Claude connection. Add the connector <code>/mcp</code> of this site in Claude to use "
+                    + "Zer0's agents there (your organisation's admin must allow it).</p>");
+        } else {
+            body.append("<table><tr><th>App</th><th>Organisation</th><th>Connected</th><th>Last used</th><th></th></tr>");
+            for (var g : grants) {
+                body.append("<tr><td>").append(Html.e(g.clientName())).append("</td><td>").append(Html.e(g.tenant()))
+                        .append("</td><td>").append(Html.e(String.valueOf(g.createdAt().toLocalDate())))
+                        .append("</td><td>").append(g.lastUsedAt() == null ? "-"
+                                : Html.e(g.lastUsedAt().withNano(0).toLocalDateTime().toString().replace('T', ' ')))
+                        .append("</td><td><form class=\"inline\" method=\"post\" action=\"/me/claude/disconnect\">")
+                        .append(Html.csrf(session.get())).append("<input type=\"hidden\" name=\"grant\" value=\"")
+                        .append(Html.e(g.id())).append("\"><button>Disconnect</button></form></td></tr>");
             }
             body.append("</table>");
         }

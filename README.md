@@ -399,6 +399,19 @@ workspace in the organisation's domain at once with "Link all Slack workspace me
 (re-run it when people join). Until then, people of the tenant's domain
 whom Zer0 does not know yet get only the default roles; invitations are accepted on `/me`.
 
+## Use Zer0 from Claude (SMA-225)
+
+1. A tenant admin turns on **Claude** on `/admin/t/<tenant>`.
+2. Each person adds the connector `https://zer0.smalltech.in/mcp`:
+   - **claude.ai / Desktop:** Settings → Connectors → Add custom connector. On Team and Enterprise plans an org
+     owner adds it.
+   - **Claude Code:** `claude mcp add --transport http zer0 https://zer0.smalltech.in/mcp`, then `/mcp` to sign in.
+3. They sign in with Google, pick the organisation and click **Allow**. Claude then sees the tools of the agents
+   they have roles for, such as `tools0__github_search`.
+4. People can disconnect on `/me`.
+
+Details: spec/identity.md › D.
+
 ## Agent links (v1.1)
 
 An agent can call **another agent for a person** (first use: account0 → inbox0 for the GST invoice pack), sanctioned

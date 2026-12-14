@@ -536,7 +536,9 @@ class TokenExchangeTest {
                 .getResponse());
         assertThat(d.get("revocation_endpoint").getAsString()).isEqualTo(tokens.issuer() + "/oauth2/revoke");
         assertThat(d.get("grant_types_supported").toString())
-                .isEqualTo("[\"authorization_code\",\"urn:ietf:params:oauth:grant-type:token-exchange\"]");
-        assertThat(d.get("token_endpoint_auth_methods_supported").toString()).isEqualTo("[\"client_secret_basic\"]");
+                .isEqualTo("[\"authorization_code\",\"refresh_token\",\"urn:ietf:params:oauth:grant-type:token-exchange\"]");
+        // SMA-225: Claude's MCP clients are public clients (none); the agents keep client_secret_basic.
+        assertThat(d.get("token_endpoint_auth_methods_supported").toString())
+                .isEqualTo("[\"client_secret_basic\",\"none\"]");
     }
 }

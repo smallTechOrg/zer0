@@ -71,6 +71,9 @@ zer0:
     background-budget-usd: ${ZER0_BACKGROUND_BUDGET_USD:50}
     # Bearer token of POST /internal/tick (Cloud Scheduler, every 15 minutes). Empty: the endpoint answers 404.
     tick-token: ${ZER0_TICK_TOKEN:}
+  # SMA-225: Claude uses Zer0's /mcp. Return addresses a self-registered MCP client may use, besides loopback ones.
+  claude:
+    redirect-uris: ${ZER0_CLAUDE_REDIRECT_URIS:https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback}
   # Zer0's GitHub App (SMA-202): Zer0 holds the tenant's GitHub connection and lends short-lived tokens to agents
   # through the token exchange (audience github). Any of the first five unset = GitHub is not offered.
   github:

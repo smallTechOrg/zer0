@@ -216,6 +216,39 @@ delegated-only tool without `act`.
 
 ---
 
+### D. Claude as an MCP client (SMA-225)
+
+People use Zer0 from Claude (claude.ai, Desktop, Claude Code) by adding the connector `<ZER0_PUBLIC_URL>/mcp`.
+`/mcp` is an MCP server (Streamable HTTP, plain JSON answers, no sessions) and a gateway to the agents.
+
+- **Discovery.** Without a token `/mcp` answers 401 with `WWW-Authenticate: Bearer resource_metadata=…`.
+  `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728) names Zer0 as the authorization server.
+  `/.well-known/oauth-authorization-server` (RFC 8414) adds `registration_endpoint`.
+- **Registration** (`POST /oauth2/register`, RFC 7591): only public clients (`none`). The redirect URIs must be
+  Claude's (`ZER0_CLAUDE_REDIRECT_URIS`) or loopback `http`. At most 300 registrations an hour; unused ones are
+  dropped after a day. Client ids start with `mcp_`.
+- **Authorize:**
+  - PKCE S256 and an exact redirect URI are required; `resource` must be `<issuer>/mcp` when given; no `openid`
+    scope is needed.
+  - The tenant is chosen as for agents. The tenant must have Claude turned on (tenant admin page; off by default).
+  - The person approves on a consent page. "Allow" is a link carrying an HMAC of the request keyed by the session's
+    CSRF secret: a plain link, because the pages' CSP has `form-action 'self'`.
+- **Token** (no client authentication, `client_id` in the body):
+  - `authorization_code` makes a grant (person, tenant, client) and returns a 1-hour access token plus a 30-day
+    refresh token.
+  - `refresh_token` rotates the refresh token, and the old one stops working.
+  - Membership and the tenant switch are checked again on both grants.
+  - The access token is a JWT with `typ: zer0-mcp`, `aud: <issuer>/mcp` and `gid` (the grant). Every `/mcp`
+    request checks the grant is live, the person is still a member, and Claude is still on.
+- **Revoke:** the person disconnects on `/me`. A client may revoke a refresh or access token at `/oauth2/revoke`.
+  Turning Claude off for a tenant stops all its connections at once.
+- **Tools:**
+  - `tools/list` shows the tools of the agents the person has at least viewer on in the grant's tenant, named
+    `<agent>__<tool>`. Injected and code-only arguments and tools are left out, as for the model in Slack.
+    `readOnlyHint` comes from the agent; any other tool is also marked `destructiveHint`, so Claude asks first.
+  - `tools/call` sends the call with the person's X-Zer0-Identity for that agent. The audience is the person alone
+    (their linked Slack id in the tenant, else `zer0:<id>`, plus their email). Each call is logged as `mcp_call`.
+
 ## Zer0's implementation
 
 ### Choices within the contract
