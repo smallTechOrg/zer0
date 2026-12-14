@@ -56,12 +56,15 @@ public class AdminPagesController {
     private final String issuer;
 
     private final com.zer0.agents.Agents registry;
+    private final com.zer0.claude.ClaudeAccess claude;
     private final java.net.http.HttpClient http = java.net.http.HttpClient.newBuilder()
             .version(java.net.http.HttpClient.Version.HTTP_1_1).connectTimeout(java.time.Duration.ofSeconds(5))
             .followRedirects(java.net.http.HttpClient.Redirect.NEVER).build();
 
     public AdminPagesController(WebAuth auth, Directory directory, OidcClients clients, AgentRegistry agents,
-            SlackMembers slackMembers, com.zer0.config.Zer0Properties props, com.zer0.agents.Agents registry) {
+            SlackMembers slackMembers, com.zer0.config.Zer0Properties props, com.zer0.agents.Agents registry,
+            com.zer0.claude.ClaudeAccess claude) {
+        this.claude = claude;
         this.registry = registry;
         this.issuer = props.identity().issuer();
         this.slackMembers = slackMembers;
@@ -276,6 +279,15 @@ public class AdminPagesController {
                 + "<span class=\"note\">Accounts Zer0 holds for the team and lends to agents (GitHub).</span></p>");
         b.append("<h2>Slack channels</h2><p><a href=\"").append(base).append("/channels\">Channels</a> "
                 + "<span class=\"note\">Switch Zer0 On, Quiet or Off per Slack channel.</span></p>");
+        boolean claudeOn = claude.enabled(tenant);
+        b.append("<h2>Claude</h2><form method=\"post\" action=\"").append(base).append("/claude\">")
+                .append(Html.csrf(session)).append("<p>Using Zer0 from Claude is <b>").append(claudeOn ? "on" : "off")
+                .append("</b>. <input type=\"hidden\" name=\"enabled\" value=\"").append(!claudeOn)
+                .append("\"><button>").append(claudeOn ? "Turn off" : "Turn on").append("</button></p></form>")
+                .append("<p class=\"note\">When on, members add the connector <code>").append(Html.e(issuer))
+                .append("/mcp</code> in Claude (claude.ai, Desktop or Claude Code), sign in, and use the agents' "
+                        + "tools they have roles for. Turning it off stops every Claude connection in this "
+                        + "organisation at once.</p>");
 
         b.append("<h2>Auto-join and default roles</h2><form method=\"post\" action=\"").append(base)
                 .append("/settings\">").append(Html.csrf(session))
@@ -538,6 +550,21 @@ public class AdminPagesController {
             }
         }
         return back(tenant, skipped ? "bad-input" : "saved");
+    }
+
+    /** SMA-225: allow or stop using Zer0 from Claude in this tenant. */
+    @PostMapping("/admin/t/{tenant}/claude")
+    public ResponseEntity<String> claude(@PathVariable String tenant, @RequestParam Map<String, String> form,
+            HttpServletRequest request) {
+        Gate gate = gatePost(request, tenant, form.get(WebSessions.CSRF_FIELD));
+        if (gate instanceof Refused r) {
+            return r.response();
+        }
+        boolean enabled = "true".equals(form.get("enabled"));
+        claude.setEnabled(tenant, enabled);
+        log.info("Admin {} turned Claude {} for {}", ((Allowed) gate).session().user().id(), enabled ? "on" : "off",
+                tenant);
+        return back(tenant, "saved");
     }
 
     @PostMapping("/admin/t/{tenant}/settings")
