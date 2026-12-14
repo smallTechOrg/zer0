@@ -33,7 +33,11 @@ public class ClaudeAccess {
     /** At most this many registrations per hour, across everyone. */
     static final int REGISTRATIONS_PER_HOUR = 300;
 
-    public record Client(String clientId, String name, List<String> redirectUris) {}
+    /** Claude's own sites: any https return address there is allowed. */
+    static final java.util.Set<String> CLAUDE_HOSTS = java.util.Set.of("claude.ai", "claude.com", "www.claude.ai",
+            "www.claude.com");
+
+        public record Client(String clientId, String name, List<String> redirectUris) {}
 
     /** A grant as an access token or the /me page sees it. */
     public record Grant(String id, String clientId, String clientName, String userId, String tenant,
@@ -76,6 +80,10 @@ public class ClaudeAccess {
         }
         try {
             URI u = new URI(uri);
+            if ("https".equals(u.getScheme()) && u.getUserInfo() == null && u.getPort() < 0
+                    && CLAUDE_HOSTS.contains(u.getHost())) {
+                return true; // any return path on Claude's own sites
+            }
             return "http".equals(u.getScheme()) && u.getUserInfo() == null
                     && ("localhost".equals(u.getHost()) || "127.0.0.1".equals(u.getHost()) || "[::1]".equals(u.getHost()));
         } catch (java.net.URISyntaxException e) {

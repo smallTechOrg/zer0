@@ -180,10 +180,17 @@ class ClaudeMcpTest {
                 .content("{\"redirect_uris\":[\"https://evil.example/cb\"]}")).andReturn().getResponse();
         assertThat(evil.getStatus()).isEqualTo(400);
         assertThat(json(evil).get("error").getAsString()).isEqualTo("invalid_redirect_uri");
+        // A client asking for a secret is still registered, as a public client.
         MockHttpServletResponse confidential = mvc.perform(post("/oauth2/register")
-                .contentType(MediaType.APPLICATION_JSON).content("{\"redirect_uris\":[\"" + CALLBACK + "\"],"
-                        + "\"token_endpoint_auth_method\":\"client_secret_basic\"}")).andReturn().getResponse();
-        assertThat(confidential.getStatus()).isEqualTo(400);
+                .contentType(MediaType.APPLICATION_JSON).content("{\"redirect_uris\":[\"https://claude.ai/api/"
+                        + "organizations/x/mcp/callback\"],\"token_endpoint_auth_method\":\"client_secret_post\"}"))
+                .andReturn().getResponse();
+        assertThat(confidential.getStatus()).isEqualTo(201);
+        assertThat(json(confidential).get("token_endpoint_auth_method").getAsString()).isEqualTo("none");
+        assertThat(json(confidential).has("client_secret")).isFalse();
+        MockHttpServletResponse lookalike = mvc.perform(post("/oauth2/register").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"redirect_uris\":[\"https://claude.ai.evil.example/cb\"]}")).andReturn().getResponse();
+        assertThat(lookalike.getStatus()).isEqualTo(400);
     }
 
     @Test
