@@ -327,7 +327,7 @@ Linear issue …" run at once without Confirm and say "Done"; "copy these 8 file
 
 ## Deploy (Cloud Run, via GitHub Actions)
 
-Same pattern as tools0: Cloud Run service `zer0` in `ai-agent-boilerplate0`, one instance always on (it is every agent's sign-in), database `zer0` on the
+Same pattern as tools0: Cloud Run service `zer0` in `ai-agent-boilerplate0`, one instance always on (it is every agent's sign-in; the minimum of 1 is set in the infra repo, `product_zer0.tf`, not by this deploy, which clears the per-revision minimum), database `zer0` on the
 shared Cloud SQL instance `ai-agent-db` (created by the app on first boot as role `zer0_app`). It runs as
 `zer0-run`, which can read only its own secrets. Secrets live in **Secret Manager**, named after the setting in lower case
 with dashes (`ZER0_SLACK_BOT_TOKEN` -> `zer0-slack-bot-token`); rotate one by adding a version and redeploying. Other
