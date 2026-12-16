@@ -96,6 +96,7 @@ public class OidcProviderController {
         d.put("token_endpoint_auth_methods_supported", List.of("client_secret_basic", "none"));
         d.put("revocation_endpoint_auth_methods_supported", List.of("client_secret_basic"));
         d.put("code_challenge_methods_supported", List.of("S256"));
+        d.put("prompt_values_supported", List.of("none", "login", "select_account"));
         d.put("claims_supported", List.of("iss", "aud", "sub", "email", "email_verified", "name", "picture", "nonce",
                 "tenant", "roles", "typ", "iat", "exp", "jti", "act", "scope"));
         return ResponseEntity.ok().cacheControl(CacheControl.maxAge(java.time.Duration.ofMinutes(5))).body(d);
@@ -132,7 +133,7 @@ public class OidcProviderController {
         }
         String state = single(params, "state");
         for (String name : List.of("response_type", "client_id", "redirect_uri", "scope", "state", "nonce",
-                "code_challenge", "code_challenge_method", "tenant")) {
+                "code_challenge", "code_challenge_method", "tenant", "prompt")) {
             if (params.containsKey(name) && params.get(name).length > 1) {
                 return errorRedirect(redirectUri, "invalid_request", name + " is repeated", state);
             }
@@ -159,9 +160,28 @@ public class OidcProviderController {
         if (tenantParam != null && !Roles.validSlug(tenantParam)) {
             return errorRedirect(redirectUri, "invalid_request", "tenant is not a valid tenant id", state);
         }
+        // OIDC prompt: none (never show a page), login / select_account (ask Google which account, even with a
+        // Zer0 session). Other values are ignored.
+        String promptParam = single(params, "prompt");
+        List<String> prompt = promptParam == null ? List.of()
+                : List.of(promptParam.trim().split(" +")).stream().filter(v -> !v.isEmpty()).toList();
+        boolean promptNone = prompt.contains("none");
+        if (promptNone && prompt.size() > 1) {
+            return errorRedirect(redirectUri, "invalid_request", "prompt=none cannot be combined with other values",
+                    state);
+        }
+        if (prompt.contains("login") || prompt.contains("select_account")) {
+            // Resume with the same request minus prompt: after Google, it uses the new session and cannot loop.
+            String resume = AUTHORIZE_PATH + "?" + query(params, "prompt");
+            return Html.redirect("/login?prompt=select_account&return_to="
+                    + URLEncoder.encode(resume, StandardCharsets.UTF_8));
+        }
 
         var session = sessions.current(request);
         if (session.isEmpty()) {
+            if (promptNone) {
+                return errorRedirect(redirectUri, "login_required", "no Zer0 session", state);
+            }
             String here = AUTHORIZE_PATH + "?" + query(params, null);
             return Html.redirect("/login?return_to=" + URLEncoder.encode(here, StandardCharsets.UTF_8));
         }
@@ -173,18 +193,20 @@ public class OidcProviderController {
         if (tenantParam != null) {
             tenant = tenantParam;
             if (memberships.stream().noneMatch(m -> m.tenant().equals(tenant))) {
-                return noAccess(agent, tenant, user);
+                return noAccess(agent, tenant, user, promptNone, redirectUri, state);
             }
         } else if (memberships.size() == 1) {
             tenant = memberships.get(0).tenant();
         } else if (memberships.isEmpty()) {
-            return noAccess(agent, null, user);
+            return noAccess(agent, null, user, promptNone, redirectUri, state);
+        } else if (promptNone) {
+            return errorRedirect(redirectUri, "interaction_required", "choose an organisation (tenant)", state);
         } else {
             return chooser(agent, memberships, params);
         }
         String role = directory.agentRoles(tenant, user.id()).get(agent);
         if (role == null) {
-            return noAccess(agent, tenant, user);
+            return noAccess(agent, tenant, user, promptNone, redirectUri, state);
         }
         String code = codes.issue(agent, user.id(), tenant, redirectUri, challenge, nonce);
         log.info("Authorize: code for client={} sub={} tenant={}", agent, user.id(), tenant);
@@ -194,6 +216,16 @@ public class OidcProviderController {
             location.append("&state=").append(enc(state));
         }
         return Html.redirect(location.toString());
+    }
+
+    /** No access: with prompt=none, access_denied back at the client (never a page); else the 403 page. */
+    private ResponseEntity<String> noAccess(String agent, String tenant, Directory.AppUser user, boolean promptNone,
+            String redirectUri, String state) {
+        if (promptNone) {
+            log.info("Authorize: no access client={} sub={} tenant={}", agent, user.id(), tenant);
+            return errorRedirect(redirectUri, "access_denied", "no access to " + agent, state);
+        }
+        return noAccess(agent, tenant, user);
     }
 
     private ResponseEntity<String> noAccess(String agent, String tenant, Directory.AppUser user) {

@@ -83,8 +83,9 @@ redirect URIs (e.g. `https://sales0.smalltech.in/auth/zer0/callback`). Zer0 keep
 Flow:
 1. Agent login page shows "Sign in with Google". It redirects to Zer0's `authorization_endpoint` with
    `response_type=code`, `client_id`, `redirect_uri`, `scope=openid email profile`, `state`, `nonce`,
-   PKCE `code_challenge` (S256), and optionally `tenant=<slug>`.
-2. Zer0 signs the person in with Google if they have no Zer0 session (one Google login everywhere), then:
+   PKCE `code_challenge` (S256), and optionally `tenant=<slug>` and `prompt` (below).
+2. Zer0 signs the person in with Google if they have no Zer0 session (one Google login everywhere), or always
+   when `prompt=select_account` or `prompt=login` asks to choose the Google account again, then:
    - if `tenant` was given, uses it; else if the person belongs to exactly one tenant, uses it; else shows a
      tenant chooser;
    - if the person has **no role for this client agent** in that tenant, shows "You don't have access to
@@ -282,11 +283,11 @@ People use Zer0 from Claude (claude.ai, Desktop, Claude Code) by adding the conn
 
 | Path | What |
 |---|---|
-| `GET /.well-known/openid-configuration` | discovery: issuer, `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `code` + `S256` + `client_secret_basic` + `RS256` |
+| `GET /.well-known/openid-configuration` | discovery: issuer, `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `code` + `S256` + `client_secret_basic` + `RS256`, `prompt_values_supported` (`none`, `login`, `select_account`) |
 | `GET /.well-known/jwks.json` | the public signing key |
 | `GET /oauth2/authorize` | authorization endpoint (below) |
 | `POST /oauth2/token` | token endpoint (below) |
-| `GET /login?return_to=/path` | signs in to Zer0 with Google, then back to `return_to` (a path on Zer0 only, else `/me`) |
+| `GET /login?return_to=/path` | signs in to Zer0 with Google, then back to `return_to` (a path on Zer0 only, else `/me`). With a Zer0 session it goes straight to `return_to`; with `prompt=select_account` (or `login`) it always asks Google |
 | `GET /auth/google/callback` | Google's redirect URI: `<ZER0_PUBLIC_URL>/auth/google/callback` |
 | `GET /logout`, `POST /logout` | "sign out everywhere" for Zer0 (a page with a button; the POST needs the CSRF token). Agents' own sessions are theirs |
 | `GET /me` | My access: organisations, organisation role, agent roles, linked Slack accounts |
@@ -305,6 +306,22 @@ must be a member), else their only tenant, else a chooser page listing their ten
 Without a role for the client agent in that tenant: "You don't have access to <agent> in <tenant>. Ask an admin."
 (403), no code. Otherwise a 302 to `redirect_uri?code=…&state=…`. A code is 32 random bytes, stored as SHA-256,
 valid 60 s, bound to client, person, tenant, redirect URI, PKCE challenge and nonce.
+
+**Prompt.** `prompt` is a space-separated list. Unknown values (e.g. `consent`) are ignored. A repeated `prompt`
+parameter is `invalid_request`.
+
+| `prompt` | What Zer0 does |
+|---|---|
+| absent | as above: an existing Zer0 session is used silently, else `/login` and back |
+| `none` | never shows a page. With a session, as above. Without one: `error=login_required`. When the tenant chooser would be needed: `error=interaction_required`. When the person has no access (the named `tenant` is not one of theirs, no membership for this client, or no role for this agent): `error=access_denied` instead of the 403 page. All go to the redirect URI with `state`. `none` with any other value: `invalid_request` |
+| `login`, `select_account` | asks Google which account, even with a Zer0 session: 302 to `/login?prompt=select_account&return_to=<this request without prompt>` |
+
+The return path is the same authorize request with `prompt` removed. So after Google it uses the new session and
+issues the code; it never goes to Google again (no loop). It is a path on Zer0, checked like any `return_to`.
+If the person picks another Google account, Zer0's session becomes that person: the browser's old session row is
+deleted and a new one is created (as at every sign-in). If the Google sign-in is cancelled or refused, or the state
+is not valid, the callback shows the failure page, no code is issued, and the old Zer0 session stays as it was.
+The MCP (Claude) authorize path ignores `prompt`.
 
 **Token.** Only `client_secret_basic` (form-url-encoded id and secret in the Basic header; `client_secret_post` is
 refused). Unknown client or wrong secret: 401 `invalid_client` (the comparison takes the same time either way, and
