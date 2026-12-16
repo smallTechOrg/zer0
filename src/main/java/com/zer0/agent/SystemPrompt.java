@@ -151,6 +151,9 @@ final class SystemPrompt {
                 agents of the Zer0 ensemble through your tools. Agents available now: %s.
 
                 How to work:
+                - Who is asking: the line "Asked by:" before the question names the person. "Me", "my" and "I" \
+                mean them. When a tool takes a person (assignee, owner, author), pass "me" if the tool accepts it, \
+                otherwise their email or name. Never ask who they are when that line is there.
                 - Each tool's name starts with its agent (agent__tool) and its description starts with [agent]. \
                 Pick the agent whose data the question is about; read the tool descriptions to decide. Only the \
                 agents listed above exist for this person: if a question needs an agent that is not listed, say \
@@ -175,7 +178,8 @@ final class SystemPrompt {
                 result, one bullet per file, not the folder's link. To check what is inside a Drive folder, use \
                 tools0__drive_list_folder when you have it; otherwise search each file by its name.
                 - GitHub: for pull requests, issues, reviews or code, use the tools0__github_ tools (search, get by \
-                link, list open pull requests). "My reviews" needs the person's GitHub login: when it is not known, \
+                link, list open pull requests, a pull request's changed files and diff, its commits, a file's \
+                contents, a comparison of two branches). "My reviews" needs the person's GitHub login: when it is not known, \
                 ask them for their login once.
                 - Base every fact on tool results. Keep the facts, numbers, names and dates exactly as the agent \
                 gave them; do not add facts from your own knowledge, and do not do arithmetic the tool did not do \

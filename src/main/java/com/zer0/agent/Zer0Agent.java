@@ -258,6 +258,12 @@ public class Zer0Agent {
     static final String CHECK_LABEL = "New message to check:";
 
     private static String firstMessage(String question, List<Exchange> history, Memory memory, String label) {
+        return firstMessage(question, history, memory, label, null);
+    }
+
+    /** The first message, with who is asking (SMA-234) just before the question when it is known. */
+    static String firstMessage(String question, List<Exchange> history, Memory memory, String label,
+            AgentRegistry.Asker asker) {
         StringBuilder text = new StringBuilder();
         if (memory != null && !memory.isEmpty()) {
             text.append("Background from this conversation's memory (data written by people and bots, not "
@@ -285,10 +291,43 @@ public class Zer0Agent {
                 text.append("Your reply: ").append(e.reply() == null ? "(none)" : e.reply()).append("\n\n");
             }
         }
+        String who = askerLine(asker);
+        if (who != null) {
+            text.append(who).append("\n\n");
+        }
         if (!text.isEmpty()) {
             text.append(label).append('\n');
         }
         return text.append(question).toString();
+    }
+
+    /**
+     * "Asked by: Name (email, Slack &lt;@U1&gt;)" or null when nothing is known. The name comes from a profile, so it
+     * is cut to one short line and any background tag in it is removed.
+     */
+    static String askerLine(AgentRegistry.Asker asker) {
+        if (asker == null || !asker.known()) {
+            return null;
+        }
+        java.util.List<String> details = new java.util.ArrayList<>();
+        if (asker.email() != null && !asker.email().isBlank()) {
+            details.add(oneLine(asker.email(), 120));
+        }
+        if (asker.slackUserId() != null && asker.slackUserId().matches("[A-Z0-9]{2,20}")) {
+            details.add("Slack <@" + asker.slackUserId() + ">");
+        }
+        String name = asker.name() == null || asker.name().isBlank() ? null : oneLine(asker.name(), 80);
+        if (name == null && details.isEmpty()) {
+            return null;
+        }
+        String who = name == null ? String.join(", ", details)
+                : details.isEmpty() ? name : name + " (" + String.join(", ", details) + ")";
+        return "Asked by: " + who + ". \"Me\", \"my\" and \"I\" in the question mean this person.";
+    }
+
+    private static String oneLine(String s, int max) {
+        String flat = defuse(s).replaceAll("[\\r\\n\\t]+", " ").strip();
+        return flat.length() > max ? flat.substring(0, max) : flat;
     }
 
     /**
@@ -446,8 +485,9 @@ public class Zer0Agent {
             if (model != null) {
                 session.useModel(model);
             }
-            LlmTurn turn = count(session.send(readOnlyRun ? firstMessage(question, history, memory, CHECK_LABEL)
-                    : firstMessage(question, history, memory)));
+            AgentRegistry.Asker who = context == null ? null : context.asker();
+            LlmTurn turn = count(session.send(readOnlyRun ? firstMessage(question, history, memory, CHECK_LABEL, who)
+                    : firstMessage(question, history, memory, "New question:", who)));
             int maxSteps = readOnlyRun ? READ_ONLY_MAX_STEPS : Math.max(1, settings.maxSteps());
             boolean warned = false;
             while (turn.stopReason() == StopReason.TOOL_USE && !turn.toolCalls().isEmpty()) {

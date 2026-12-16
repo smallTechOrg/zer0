@@ -341,7 +341,10 @@ class ChannelMemoryTest {
         Scripted.failStore = true;
         event(mention("CMEM", "U1", "1765300800.000100", null, "<@" + FakeSlackServer.BOT + "> refund window?"));
 
-        assertThat(Scripted.firstMessages).containsExactly("refund window?");
+        // No memory: only who is asking (SMA-234), then the question.
+        assertThat(Scripted.firstMessages).hasSize(1);
+        assertThat(Scripted.firstMessages.get(0)).startsWith("Asked by: ").doesNotContain("<background>")
+                .endsWith("New question:\nrefund window?");
         var updates = slack.calls("chat.update");
         assertThat(updates.get(updates.size() - 1).body().toString()).contains("Here is the short answer.");
         assertThat(jdbc.sql("SELECT outcome FROM turn").query(String.class).single()).isEqualTo("REPLIED");

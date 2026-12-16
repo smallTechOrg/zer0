@@ -55,14 +55,30 @@ public class AgentRegistry {
      * X-Zer0-Identity token for a call to an agent, or null (null function: none).
      */
     public record CallContext(JsonObject audience, JsonObject conversation, String askerSlackId, Set<String> agents,
-            java.util.function.Function<String, String> identity) {
+            java.util.function.Function<String, String> identity, Asker asker) {
 
         public CallContext(JsonObject audience, JsonObject conversation, String askerSlackId) {
-            this(audience, conversation, askerSlackId, null, null);
+            this(audience, conversation, askerSlackId, null, null, null);
+        }
+
+        public CallContext(JsonObject audience, JsonObject conversation, String askerSlackId, Set<String> agents,
+                java.util.function.Function<String, String> identity) {
+            this(audience, conversation, askerSlackId, agents, identity, null);
         }
 
         public String identityFor(String agent) {
             return identity == null ? null : identity.apply(agent);
+        }
+    }
+
+    /**
+     * Who is asking (SMA-234), so the model knows who "me" is: their name and email (from their Zer0 account, else
+     * their Slack profile) and Slack user id. Any field may be null.
+     */
+    public record Asker(String name, String email, String slackUserId) {
+
+        public boolean known() {
+            return email != null || name != null || slackUserId != null;
         }
     }
 
