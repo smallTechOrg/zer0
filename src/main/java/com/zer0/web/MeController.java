@@ -18,9 +18,12 @@ public class MeController {
     private final com.zer0.claude.ClaudeAccess claude;
     private final com.zer0.connections.GoogleConnections google;
     private final GoogleConnectController googleConnect;
+    private final com.zer0.connections.GoogleWorkspace workspace;
 
     public MeController(WebAuth auth, Directory directory, com.zer0.claude.ClaudeAccess claude,
-            com.zer0.connections.GoogleConnections google, GoogleConnectController googleConnect) {
+            com.zer0.connections.GoogleConnections google, GoogleConnectController googleConnect,
+            com.zer0.connections.GoogleWorkspace workspace) {
+        this.workspace = workspace;
         this.google = google;
         this.googleConnect = googleConnect;
         this.claude = claude;
@@ -166,8 +169,9 @@ public class MeController {
         for (Directory.Membership m : ms) {
             java.util.List<String> wanted = googleConnect.wanted(m.tenant());
             var c = google.find(m.tenant(), user.id());
-            if (c.isEmpty() && wanted.isEmpty()) {
-                continue;
+            String domain = directory.tenant(m.tenant()).map(Directory.Tenant::googleDomain).orElse(null);
+            if (c.isEmpty() && (wanted.isEmpty() || workspace.covers(m.tenant(), domain, user.email()))) {
+                continue; // nothing to connect, or the organisation's Workspace access already covers this person
             }
             String connectLink = "/me/google/connect?tenant=" + java.net.URLEncoder.encode(m.tenant(),
                     java.nio.charset.StandardCharsets.UTF_8);
