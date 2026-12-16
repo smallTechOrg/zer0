@@ -66,6 +66,21 @@ public class AskerAccess {
         }
     }
 
+    /**
+     * Who is asking, for the model (SMA-234): the linked Zer0 account's name and email, else the Slack profile's (only
+     * when the profile checked out), and the Slack user id.
+     */
+    public static AgentRegistry.Asker describe(Asker asker) {
+        if (asker == null) {
+            return null;
+        }
+        Directory.AppUser u = asker.user();
+        String name = u != null && u.name() != null && !u.name().isBlank() ? u.name()
+                : asker.verified() ? asker.slackName() : null;
+        String email = u != null && u.email() != null ? u.email() : asker.verified() ? asker.slackEmail() : null;
+        return new AgentRegistry.Asker(name, email, asker.slackUserId());
+    }
+
     private final Directory directory;
     private final SlackApi slack;
     private final AgentRegistry agents;

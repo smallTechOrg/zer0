@@ -335,3 +335,11 @@ Phase 9:
       follow-up and an unanswered ask are still nudged.
 - [ ] A stale item that is not urgent → only in the weekly roundup at a lull; a channel with nothing → no roundup.
 - [ ] Quiet threads and Off channels get no unasked replies and no nudges.
+
+## Who is asking (SMA-234)
+
+Every answer's first message names the person asking, just before the question:
+`Asked by: <name> (<email>, Slack <@U…>)`. Name and email come from the linked Zer0 account, else from the Slack
+profile when it checked out. The name is cut to one line and stripped of background tags. The prompt tells the model
+that "me", "my" and "I" mean this person and to pass `"me"` to tools that accept it (tools0 resolves it from the
+X-Zer0-Identity it already receives), otherwise the person's email.

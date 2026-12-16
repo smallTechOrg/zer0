@@ -615,7 +615,9 @@ class SlackFlowTest {
         assertThat(args.getAsJsonObject("conversation").get("thread_ts").getAsString()).isEqualTo("100.1");
         assertThat(args.getAsJsonObject("conversation").get("channel_private").getAsBoolean()).isFalse();
         assertThat(args.get("asker_slack_id").getAsString()).isEqualTo("U1");
-        assertThat(ScriptedModel.firstMessages.get(0)).isEqualTo("How long do monthly customers have for a refund?");
+        // Who is asking (SMA-234), then the question.
+        assertThat(ScriptedModel.firstMessages.get(0)).startsWith("Asked by: ")
+                .endsWith("New question:\nHow long do monthly customers have for a refund?");
 
         var turn = jdbc.sql("SELECT question, reply, outcome, agent_interactions::text AS ai, cost_usd, agent_cost_usd FROM turn")
                 .query().singleRow();
@@ -950,7 +952,8 @@ class SlackFlowTest {
         event("EvD1", dm.formatted("2800.1", "thanks"));
         event("EvD2", dm.formatted("2800.2", "be quiet"));
 
-        assertThat(ScriptedModel.firstMessages).containsExactly("thanks");
+        assertThat(ScriptedModel.firstMessages).hasSize(1);
+        assertThat(ScriptedModel.firstMessages.get(0)).endsWith("New question:\nthanks");
         assertThat(ScriptedModel.judgeInputs).isEmpty();
         var posted = slack.calls("chat.postMessage");
         assertThat(posted).hasSize(2);

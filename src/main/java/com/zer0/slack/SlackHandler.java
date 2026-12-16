@@ -409,7 +409,7 @@ public class SlackHandler {
                 where.addProperty("channel_private", audience.channelPrivate());
             }
             AgentRegistry.CallContext context = new AgentRegistry.CallContext(audience.toJson(), where, in.user(),
-                    access.agents(asker), access.identities(asker));
+                    access.agents(asker), access.identities(asker), AskerAccess.describe(asker));
             Zer0Agent.Memory memory = memory(new Question(in.channel(), in.user(), clean(in.raw()), in.threadKey(),
                     in.threadKey(), false, in.teamId(), in.ts()));
             String name = asker.slackName();
@@ -683,7 +683,7 @@ public class SlackHandler {
         }
         java.util.Set<String> allowed = access.agents(asker);
         AgentRegistry.CallContext context = new AgentRegistry.CallContext(audience.toJson(), where, q.user(), allowed,
-                access.identities(asker));
+                access.identities(asker), AskerAccess.describe(asker));
         Zer0Agent.Reply reply;
         try {
             reply = agent.answer(q.text(), conversations.history(conversation, 10), memory(q), context, status);
