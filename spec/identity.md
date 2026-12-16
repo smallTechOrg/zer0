@@ -252,8 +252,19 @@ People use Zer0 from Claude (claude.ai, Desktop, Claude Code) by adding the conn
 
 ### E. Google connections held by Zer0 (SMA-190)
 
-A person connects their own Google account once per organisation on `/me`. Zer0 keeps the grant, and an agent borrows
-a short-lived access token for that person through the token exchange. Agents store no Google refresh tokens.
+**Main path: Google Workspace, one admin approval.** Zer0 has its own keyless delegation identity, `zer0-workspace`
+(client ID `118295084311257856308`); zer0-run signs JWTs for it with IAM signJwt.
+- On `/admin/t/<tenant>/connections` the tenant admin sees the client ID and the scope list to paste into the Google
+  Admin console › Security › API controls › Domain-wide delegation.
+- "Check and turn on" asks Google for a token for each scope, acting as the admin, whose email must be in the
+  tenant's `google_domain`. The scopes that work are stored in `tenant.google_workspace_scopes` (V16). Empty means off.
+- From then on, a token exchange with `audience=google` for a person whose email is in that domain returns a token
+  acting as them (`google_access: workspace`), cached until 5 minutes before it expires. A scope the admin did not
+  approve is refused with a plain reason.
+- No employee does anything, and `/me` shows nothing to connect for people the Workspace access covers.
+
+**Fallback: each person connects** (people outside the domain, or tenants without Workspace access):
+
 
 - **Connect.** `GET /me/google/connect?tenant=` (a link, since the page CSP allows forms only to this site). It asks
   Google for every Google scope that the organisation's enabled links `<agent> → google` use, with `access_type=offline`,

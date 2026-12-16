@@ -80,10 +80,13 @@ public class TokenExchange {
     private final Connections connections;
     private final GitHubApp github;
     private final GoogleConnections googleConnections;
+    private final com.zer0.connections.GoogleWorkspace workspace;
 
     public TokenExchange(IdentityTokens tokens, Delegations delegations, Directory directory, AgentLinks links,
-            Zer0Properties props, Connections connections, GitHubApp github, GoogleConnections googleConnections) {
+            Zer0Properties props, Connections connections, GitHubApp github, GoogleConnections googleConnections,
+            com.zer0.connections.GoogleWorkspace workspace) {
         this.googleConnections = googleConnections;
+        this.workspace = workspace;
         this.tokens = tokens;
         this.delegations = delegations;
         this.directory = directory;
@@ -349,8 +352,30 @@ public class TokenExchange {
         if (!s.expiresAt().isAfter(tokens.clock().instant())) {
             throw new Refusal("invalid_grant", "subject_expired", "The subject token has expired.");
         }
+        // Workspace access first (one admin approval, nobody else does anything); the person's own connection is the
+        // fallback for people outside the tenant's Google domain or tenants without Workspace access.
+        String domain = directory.tenant(s.tenant()).map(Directory.Tenant::googleDomain).orElse(null);
+        if (workspace.covers(s.tenant(), domain, name)) {
+            com.zer0.identity.GoogleSignIn.AccessToken token;
+            try {
+                token = workspace.lend(s.tenant(), name, GoogleLending.googleScopes(requested));
+            } catch (com.zer0.connections.GoogleWorkspace.Refused e) {
+                throw new Refusal("google_unreachable".equals(e.reason) ? "temporarily_unavailable" : "invalid_target",
+                        e.reason, e.getMessage());
+            }
+            Map<String, Object> body = new LinkedHashMap<>();
+            body.put("access_token", token.value());
+            body.put("issued_token_type", TYPE_ACCESS_TOKEN);
+            body.put("token_type", "Bearer");
+            body.put("expires_in", Math.max(1, token.expiresIn()));
+            body.put("scope", String.join(" ", requested));
+            body.put("google_email", name);
+            body.put("google_access", "workspace");
+            return new Outcome(HttpStatus.OK, body);
+        }
         if (!googleConnections.configured()) {
-            throw new Refusal("invalid_target", "not_configured", "Google connections are not set up in Zer0 yet.");
+            throw new Refusal("invalid_target", "not_configured", "Google is not set up for " + s.tenant()
+                    + ". Ask a Zer0 admin to turn on Google Workspace on the Connections page.");
         }
         com.zer0.identity.GoogleSignIn.AccessToken token;
         try {

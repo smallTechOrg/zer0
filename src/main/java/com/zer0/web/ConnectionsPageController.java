@@ -39,25 +39,35 @@ public class ConnectionsPageController {
     private static final long STATE_SECONDS = 900;
     private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'");
 
-    private static final Map<String, String> MESSAGES = Map.of(
-            "connected", "GitHub is connected.",
-            "disconnected", "GitHub is disconnected. Agents can no longer borrow GitHub access. To remove the app from "
-                    + "GitHub too, uninstall it in the organisation's settings.",
-            "expired", "That connect attempt expired or came from another browser. Start again.",
-            "not-yours", "GitHub says the person who installed the app cannot see that installation. Nothing changed.",
-            "taken", "That GitHub installation is connected to another tenant. Nothing changed.",
-            "cancelled", "Nothing was connected.",
-            "github-error", "GitHub could not be reached or refused. Try again.");
+    private static final Map<String, String> MESSAGES = Map.ofEntries(
+            Map.entry("connected", "GitHub is connected."),
+            Map.entry("disconnected", "GitHub is disconnected. Agents can no longer borrow GitHub access. To remove the app from "
+                    + "GitHub too, uninstall it in the organisation's settings."),
+            Map.entry("expired", "That connect attempt expired or came from another browser. Start again."),
+            Map.entry("not-yours", "GitHub says the person who installed the app cannot see that installation. Nothing changed."),
+            Map.entry("taken", "That GitHub installation is connected to another tenant. Nothing changed."),
+            Map.entry("cancelled", "Nothing was connected."),
+            Map.entry("github-error", "GitHub could not be reached or refused. Try again."),
+            Map.entry("workspace-on", "Google Workspace access is on. Agents with a link to google now act as the person asking."),
+            Map.entry("workspace-none", "Google did not allow any scope yet. Approve Zer0's client ID in the Google Admin console "
+                    + "(it can take a few minutes to apply), then check again."),
+            Map.entry("workspace-off", "Google Workspace access is off. Agents can no longer act as people in your Workspace."),
+            Map.entry("workspace-domain", "Set the organisation's Google domain first, and check while signed in with an email in "
+                    + "that domain."),
+            Map.entry("workspace-error", "Zer0 could not reach Google or sign for its Workspace account. Try again."));
 
     private final WebAuth auth;
     private final Directory directory;
     private final Connections connections;
     private final GitHubApp github;
     private final Clock clock;
+    private com.zer0.connections.GoogleWorkspace workspace;
 
     @Autowired
-    public ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github) {
+    public ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
+            com.zer0.connections.GoogleWorkspace workspace) {
         this(auth, directory, connections, github, Clock.systemUTC());
+        this.workspace = workspace;
     }
 
     ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
@@ -121,7 +131,48 @@ public class ConnectionsPageController {
                 + "to <b>github</b> on <a href=\"").append(base).append("/agent-links\">Agent links</a> with "
                 + "github:read (code, issues, pull requests) and, if wanted, github:write (comments and new issues; "
                 + "only for people with the editor role on that agent). Each token lasts at most an hour.</p>");
+        workspaceSection(b, base, t, s);
         return Html.page(HttpStatus.OK, "Connections · " + t.name(), b.toString(), Html.nav(true));
+    }
+
+    /**
+     * SMA-190: Google Workspace through Zer0's delegation identity. One approval by the Workspace admin in the Google
+     * Admin console; no employee does anything.
+     */
+    private void workspaceSection(StringBuilder b, String base, Directory.Tenant t, WebSessions.Session s) {
+        b.append("<h2>Google Workspace</h2>");
+        if (workspace == null || !workspace.configured()) {
+            b.append("<p>Zer0's Google Workspace access is not set up on this server.</p>");
+            return;
+        }
+        java.util.Set<String> approved = workspace.approved(t.slug());
+        String form = "<form class=\"inline\" method=\"post\" action=\"" + base + "/connections\">" + Html.csrf(s);
+        if (approved.isEmpty()) {
+            b.append("<p>Off. Turning it on lets agents act as the person asking in Gmail, Drive, Sheets and Calendar "
+                    + "(only what each agent's link allows). Nobody else in your team does anything.</p>");
+        } else {
+            b.append("<p>On for <b>").append(Html.e(t.googleDomain())).append("</b>").append(workspace.checkedAt(t.slug())
+                    .map(at -> ", checked " + Html.e(WHEN.format(at.atZone(ZoneOffset.UTC)))).orElse(""))
+                    .append(". Approved: ").append(Html.e(String.join(", ", approved.stream()
+                            .map(g -> g.replace("https://www.googleapis.com/auth/", "")).toList()))).append(".</p>");
+        }
+        b.append("<ol><li>In the <a href=\"https://admin.google.com/ac/owl/domainwidedelegation\">Google Admin console "
+                + "› Security › API controls › Domain-wide delegation</a>, add a new API client (a Workspace super admin "
+                + "does this once).</li><li>Client ID: <code>").append(Html.e(workspace.clientId()))
+                .append("</code></li><li>OAuth scopes (paste as is):<br><code>")
+                .append(Html.e(com.zer0.connections.GoogleWorkspace.scopeList())).append("</code></li>"
+                        + "<li>Then check here: Zer0 tries each scope as you (").append(Html.e(s.user().email()))
+                .append(").</li></ol><p>").append(form)
+                .append("<input type=\"hidden\" name=\"action\" value=\"workspace-check\"><button>")
+                .append(approved.isEmpty() ? "Check and turn on" : "Check again").append("</button></form>");
+        if (!approved.isEmpty()) {
+            b.append(" ").append(form).append("<input type=\"hidden\" name=\"action\" value=\"workspace-off\">"
+                    + "<button>Turn off</button></form>");
+        }
+        b.append("</p><p class=\"note\">Only people whose email is in ").append(Html.e(t.googleDomain() == null
+                ? "your Google domain" : t.googleDomain())).append(" are covered. Agents also need a link to "
+                + "<b>google</b> on <a href=\"").append(base).append("/agent-links\">Agent links</a>. Each token lasts "
+                + "at most an hour.</p>");
     }
 
     @PostMapping("/admin/t/{tenant}/connections")
@@ -137,6 +188,23 @@ public class ConnectionsPageController {
             return refused.get();
         }
         String action = String.valueOf(form.getFirst("action"));
+        if (workspace != null && "workspace-check".equals(action)) {
+            Directory.Tenant t = directory.tenant(tenant).orElseThrow();
+            String me = session.get().user().email();
+            if (!com.zer0.connections.GoogleWorkspace.inDomain(t.googleDomain(), me)) {
+                return back(tenant, "workspace-domain");
+            }
+            try {
+                return back(tenant, workspace.check(tenant, me, session.get().user().id()).isEmpty()
+                        ? "workspace-none" : "workspace-on");
+            } catch (com.zer0.connections.GoogleWorkspace.Refused e) {
+                return back(tenant, "workspace-error");
+            }
+        }
+        if (workspace != null && "workspace-off".equals(action)) {
+            workspace.turnOff(tenant, session.get().user().id());
+            return back(tenant, "workspace-off");
+        }
         if ("disconnect".equals(action)) {
             connections.find(tenant, Connections.GITHUB).ifPresent(c -> {
                 connections.disconnect(tenant, Connections.GITHUB, session.get().user().id());

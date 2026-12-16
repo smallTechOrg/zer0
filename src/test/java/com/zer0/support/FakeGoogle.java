@@ -46,6 +46,11 @@ public final class FakeGoogle implements AutoCloseable {
     public final Map<String, String> refreshTokens = new ConcurrentHashMap<>();
     public final List<String> revoked = new CopyOnWriteArrayList<>();
 
+    /** SMA-190 Workspace: the scopes the Workspace admin approved for Zer0's client, and who Zer0 acted as. */
+    public final java.util.Set<String> approvedScopes = ConcurrentHashMap.newKeySet();
+    public final List<String> delegatedAs = new CopyOnWriteArrayList<>();
+    public final List<String> signedFor = new CopyOnWriteArrayList<>();
+
     private static final Gson GSON = new Gson();
     private final HttpServer server;
     private final RSAKey key;
@@ -56,6 +61,19 @@ public final class FakeGoogle implements AutoCloseable {
         key = new RSAKeyGenerator(2048).keyID("google-test").generate();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/token", this::token);
+        server.createContext("/metadata/token", ex -> send(ex, 200, "{\"access_token\":\"meta-token\"}"));
+        server.createContext("/v1/projects/-/serviceAccounts/", ex -> {
+            String body = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            if (!"Bearer meta-token".equals(ex.getRequestHeaders().getFirst("Authorization"))) {
+                send(ex, 403, "{}");
+                return;
+            }
+            signedFor.add(URLDecoder.decode(ex.getRequestURI().getRawPath(), StandardCharsets.UTF_8));
+            String payload = GSON.fromJson(body, com.google.gson.JsonObject.class).get("payload").getAsString();
+            String jwt = "e30." + java.util.Base64.getUrlEncoder().withoutPadding()
+                    .encodeToString(payload.getBytes(StandardCharsets.UTF_8)) + ".sig";
+            send(ex, 200, "{\"keyId\":\"k\",\"signedJwt\":\"" + jwt + "\"}");
+        });
         server.createContext("/revoke", ex -> {
             String form = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
             String token = URLDecoder.decode(form.replaceFirst("^token=", ""), StandardCharsets.UTF_8);
@@ -97,6 +115,22 @@ public final class FakeGoogle implements AutoCloseable {
             }
         }
         tokenRequests.add(form);
+        if ("urn:ietf:params:oauth:grant-type:jwt-bearer".equals(form.get("grant_type"))) {
+            String[] parts = form.getOrDefault("assertion", "").split("\\.");
+            com.google.gson.JsonObject claims = GSON.fromJson(new String(java.util.Base64.getUrlDecoder()
+                    .decode(parts[1]), StandardCharsets.UTF_8), com.google.gson.JsonObject.class);
+            for (String sc : claims.get("scope").getAsString().split(" ")) {
+                if (!approvedScopes.contains(sc)) {
+                    send(ex, 401, "{\"error\":\"unauthorized_client\",\"error_description\":\"Client is "
+                            + "unauthorized to retrieve access tokens using this method\"}");
+                    return;
+                }
+            }
+            delegatedAs.add(claims.get("sub").getAsString() + " " + claims.get("scope").getAsString());
+            send(ex, 200, "{\"access_token\":\"ya29.dwd-" + tokenRequests.size()
+                    + "\",\"token_type\":\"Bearer\",\"expires_in\":3599}");
+            return;
+        }
         if ("refresh_token".equals(form.get("grant_type"))) {
             String granted = refreshTokens.get(form.getOrDefault("refresh_token", ""));
             if (granted == null || !CLIENT_SECRET.equals(form.get("client_secret"))) {
