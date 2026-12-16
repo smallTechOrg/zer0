@@ -44,9 +44,13 @@ public class AuthController {
 
     @GetMapping("/login")
     public ResponseEntity<String> login(@RequestParam(name = "return_to", required = false) String returnTo,
+            @RequestParam(name = "prompt", required = false) String prompt,
             HttpServletRequest request, HttpServletResponse response) {
         String target = WebSessions.safeReturnTo(returnTo);
-        if (sessions.current(request).isPresent()) {
+        // prompt=select_account (or login): always ask Google which account, even with a Zer0 session. The old
+        // session stays until the callback succeeds; then it is replaced by the new person's session.
+        boolean askGoogle = "select_account".equals(prompt) || "login".equals(prompt);
+        if (!askGoogle && sessions.current(request).isPresent()) {
             return Html.redirect(target);
         }
         if (!google.configured()) {
