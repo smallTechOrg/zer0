@@ -250,6 +250,35 @@ People use Zer0 from Claude (claude.ai, Desktop, Claude Code) by adding the conn
   - `tools/call` sends the call with the person's X-Zer0-Identity for that agent. The audience is the person alone
     (their linked Slack id in the tenant, else `zer0:<id>`, plus their email). Each call is logged as `mcp_call`.
 
+### E. Google connections held by Zer0 (SMA-190)
+
+A person connects their own Google account once per organisation on `/me`. Zer0 keeps the grant, and an agent borrows
+a short-lived access token for that person through the token exchange. Agents store no Google refresh tokens.
+
+- **Connect.** `GET /me/google/connect?tenant=` (a link, since the page CSP allows forms only to this site). It asks
+  Google for every Google scope that the organisation's enabled links `<agent> → google` use, with `access_type=offline`,
+  `prompt=consent`, `include_granted_scopes=true` and PKCE. It returns through `/auth/google/callback`, where
+  `login_state.purpose = google_connect:<tenant>` marks it as a connect rather than a sign-in. The Google account must
+  be the one the person signs in to Zer0 with; any other account is refused and revoked at Google.
+- **Storage.** `google_connection(tenant, user_id)` holds the Google sub and email, the granted scopes, and the
+  refresh token encrypted with AES-256-GCM under `ZER0_GOOGLE_CONNECTIONS_KEY` (secret
+  `zer0-google-connections-key`). The associated data is the tenant and person. Without the key, Google is not
+  offered.
+- **Scopes on links** (target `google`): `google:gmail.read`, `google:gmail.modify`, `google:gmail.compose`,
+  `google:gmail.settings`, `google:drive.read`, `google:drive`, `google:sheets`, `google:calendar.read`. The read
+  scopes need viewer; every other scope needs editor on the calling agent.
+- **Lending.** A token exchange with `requested_token_type=…:access_token` and `audience=google`. Every time, Zer0
+  checks that the link is enabled with the scopes, the person's role, and the connection with those Google scopes. It
+  then refreshes at Google, narrowed to exactly those Google scopes, and answers `{access_token, token_type: Bearer,
+  expires_in, scope, google_email}`.
+- **When the grant is gone.** If Google answers `invalid_grant` (revoked, expired, or the person removed Zer0), the
+  connection is removed and the agent is told to have the person connect again on `/me`.
+- **More scopes later.** If links now use scopes the connection lacks, `/me` shows "Allow more". Disconnecting there
+  deletes the row and revokes the token at Google.
+- **Google's checks.** Gmail modify and compose are restricted scopes. Until Zer0's Google app is verified, Google
+  shows an "unverified app" screen and limits it to 100 users. That's fine for smallTech; customers need verification
+  first (SMA-126).
+
 ## Zer0's implementation
 
 ### Choices within the contract

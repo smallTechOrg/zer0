@@ -5,6 +5,8 @@ import com.zer0.config.Zer0Properties;
 import com.zer0.connections.Connections;
 import com.zer0.connections.GitHubApp;
 import com.zer0.connections.GitHubLending;
+import com.zer0.connections.GoogleConnections;
+import com.zer0.connections.GoogleLending;
 import com.zer0.identity.Directory.AppUser;
 import java.text.ParseException;
 import java.time.Duration;
@@ -77,9 +79,11 @@ public class TokenExchange {
     private final Zer0Properties.Identity settings;
     private final Connections connections;
     private final GitHubApp github;
+    private final GoogleConnections googleConnections;
 
     public TokenExchange(IdentityTokens tokens, Delegations delegations, Directory directory, AgentLinks links,
-            Zer0Properties props, Connections connections, GitHubApp github) {
+            Zer0Properties props, Connections connections, GitHubApp github, GoogleConnections googleConnections) {
+        this.googleConnections = googleConnections;
         this.tokens = tokens;
         this.delegations = delegations;
         this.directory = directory;
@@ -111,11 +115,13 @@ public class TokenExchange {
                 throw new Refusal("invalid_grant", "no_role_source",
                         name + " has no access to " + clientId + " in " + subject.tenant() + ".");
             }
+            boolean google = GoogleLending.TARGET.equals(req.audience());
             Outcome outcome = TYPE_DELEGATION.equals(requested) ? issueDelegation(clientId, subject)
+                    : TYPE_ACCESS_TOKEN.equals(requested) && google ? issueGoogle(clientId, subject, name, roles, req)
                     : TYPE_ACCESS_TOKEN.equals(requested) ? issueGitHub(clientId, subject, name, roles, req)
                     : issueIdentity(clientId, subject, person, name, roles, req);
             logLine(clientId, who, req, "allow", TYPE_DELEGATION.equals(requested) ? "delegation"
-                    : TYPE_ACCESS_TOKEN.equals(requested) ? "github_token" : "identity");
+                    : TYPE_ACCESS_TOKEN.equals(requested) ? (google ? "google_token" : "github_token") : "identity");
             return outcome;
         } catch (Refusal r) {
             logLine(clientId, who, req, "deny", r.reason);
@@ -138,9 +144,11 @@ public class TokenExchange {
             throw new Refusal("invalid_request", "bad_requested_type", "requested_token_type must be " + TYPE_JWT
                     + ", " + TYPE_DELEGATION + " or " + TYPE_ACCESS_TOKEN + ".");
         }
-        if (TYPE_ACCESS_TOKEN.equals(requested) != GitHubLending.TARGET.equals(req.audience())) {
+        boolean connection = GitHubLending.TARGET.equals(req.audience()) || GoogleLending.TARGET.equals(req.audience());
+        if (TYPE_ACCESS_TOKEN.equals(requested) != connection) {
             throw new Refusal("invalid_request", "bad_combination", "An access token is issued only for audience "
-                    + GitHubLending.TARGET + ", and audience " + GitHubLending.TARGET + " gives only an access token.");
+                    + GitHubLending.TARGET + " or " + GoogleLending.TARGET + ", and those audiences give only an "
+                    + "access token.");
         }
         if (TYPE_DELEGATION.equals(requested)) {
             if (TYPE_DELEGATION.equals(req.subjectTokenType())) {
@@ -309,6 +317,58 @@ public class TokenExchange {
         body.put("expires_in", Math.max(1, Duration.between(tokens.clock().instant(), token.expiresAt()).toSeconds()));
         body.put("scope", String.join(" ", requested));
         body.put("github_account", c.accountLogin());
+        return new Outcome(HttpStatus.OK, body);
+    }
+
+    /**
+     * A Google access token from the person's own Google connection in the tenant (SMA-190), narrowed to the Google
+     * scopes of the granted scopes. Rules on every exchange: the enabled link (client → google) allows every scope;
+     * scopes that change something need the editor role on the calling agent; the person has connected Google in this
+     * tenant and granted those scopes. Google sets the expiry (about an hour).
+     */
+    private Outcome issueGoogle(String clientId, Subject s, String name, Map<String, String> roles, Request req) {
+        String target = GoogleLending.TARGET;
+        String linkRefused = clientId + " is not allowed to use Google in " + s.tenant()
+                + ". Ask a Zer0 admin to enable the agent link " + clientId + " → google.";
+        AgentLinks.Link link = links.find(s.tenant(), clientId, target)
+                .orElseThrow(() -> new Refusal("invalid_target", "no_link", linkRefused));
+        if (!link.enabled()) {
+            throw new Refusal("invalid_target", "link_disabled", linkRefused);
+        }
+        List<String> requested = AgentLinks.scopes(req.scope());
+        for (String scope : requested) {
+            if (!link.scopes().contains(scope) || !GoogleLending.SCOPES.contains(scope)) {
+                throw new Refusal("invalid_scope", "scope_not_allowed",
+                        "Scope " + scope + " is not allowed for " + clientId + " → " + target + ".");
+            }
+            if (GoogleLending.needsEditor(scope) && !Roles.atLeast(roles.get(clientId), "editor")) {
+                throw new Refusal("invalid_scope", "needs_editor",
+                        name + " can only read on Google: changes need the editor role on " + clientId + ".");
+            }
+        }
+        if (!s.expiresAt().isAfter(tokens.clock().instant())) {
+            throw new Refusal("invalid_grant", "subject_expired", "The subject token has expired.");
+        }
+        if (!googleConnections.configured()) {
+            throw new Refusal("invalid_target", "not_configured", "Google connections are not set up in Zer0 yet.");
+        }
+        com.zer0.identity.GoogleSignIn.AccessToken token;
+        try {
+            token = googleConnections.lend(s.tenant(), s.userId(), GoogleLending.googleScopes(requested),
+                    settings.issuer() + "/me");
+        } catch (GoogleConnections.LendRefused e) {
+            throw new Refusal("google_error".equals(e.reason) ? "temporarily_unavailable" : "invalid_target",
+                    e.reason, e.getMessage());
+        }
+        String email = googleConnections.find(s.tenant(), s.userId()).map(GoogleConnections.Connection::googleEmail)
+                .orElse(null);
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("access_token", token.value());
+        body.put("issued_token_type", TYPE_ACCESS_TOKEN);
+        body.put("token_type", "Bearer");
+        body.put("expires_in", Math.max(1, token.expiresIn()));
+        body.put("scope", String.join(" ", requested));
+        body.put("google_email", email);
         return new Outcome(HttpStatus.OK, body);
     }
 

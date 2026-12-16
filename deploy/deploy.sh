@@ -18,6 +18,8 @@
 #   ZER0_GOOGLE_CLIENT_ID is set.
 # SMA-202: Zer0's GitHub App. GitHub variables ZER0_GITHUB_APP_ID, ZER0_GITHUB_APP_SLUG, ZER0_GITHUB_CLIENT_ID; secrets
 #   zer0-github-app-key (the app's private key, PEM) and zer0-github-client-secret, mounted once they have a value.
+# SMA-190: zer0-google-connections-key (base64 of 32 random bytes) encrypts people's Google connections; mounted once
+#   it has a value. Without it, Google is not offered to agents.
 # Phase 8: zer0-tick-token (mounted as ZER0_TICK_TOKEN), the bearer of POST /internal/tick; the `tick` step creates or
 #   updates the Cloud Scheduler job zer0-tick (every 15 minutes) with it. Without that secret the step is skipped and
 #   /internal/tick answers 404 (no purge, no brief refreshes).
@@ -92,13 +94,14 @@ OPTIONAL_ENV=(ZER0_LLM_BASE_URL ZER0_LLM_MODEL ZER0_LLM_API_KEY
   "${MCP_TOKEN_ENV[@]}"
   ZER0_PUBLIC_URL ZER0_GOOGLE_CLIENT_ID ZER0_GOOGLE_CLIENT_SECRET ZER0_SIGNING_KEY_ID
   ZER0_DEFAULT_TENANT ZER0_BOOTSTRAP_OWNERS ZER0_OPERATORS ZER0_OIDC_CLIENTS ZER0_AGENT_LINK_SCOPES "${OIDC_SECRET_ENV[@]}"
-  ZER0_GITHUB_APP_ID ZER0_GITHUB_APP_SLUG ZER0_GITHUB_CLIENT_ID ZER0_GITHUB_APP_KEY ZER0_GITHUB_CLIENT_SECRET)
+  ZER0_GITHUB_APP_ID ZER0_GITHUB_APP_SLUG ZER0_GITHUB_CLIENT_ID ZER0_GITHUB_APP_KEY ZER0_GITHUB_CLIENT_SECRET
+  ZER0_GOOGLE_CONNECTIONS_KEY)
 FIXED_ENV=("ZER0_DATABASE_URL=jdbc:postgresql://$DB_HOST:5432/$DB_NAME?sslmode=require" "ZER0_DATABASE_USER=$DB_USER"
   "ZER0_AUTO_CREATE_DATABASE=true" "ZER0_VERSION=$ZER0_VERSION")
 # Taken from Secret Manager (secret = lower-case name with dashes), never from this process's environment.
 SECRET_ENV=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY ZER0_LLM_API_KEY
   ZER0_ADMIN_TOKEN ZER0_GOOGLE_CLIENT_SECRET ZER0_TICK_TOKEN "${MCP_TOKEN_ENV[@]}" "${OIDC_SECRET_ENV[@]}"
-  ZER0_GITHUB_APP_KEY ZER0_GITHUB_CLIENT_SECRET)
+  ZER0_GITHUB_APP_KEY ZER0_GITHUB_CLIENT_SECRET ZER0_GOOGLE_CONNECTIONS_KEY)
 REQUIRED_SECRETS=(ZER0_SLACK_BOT_TOKEN ZER0_SLACK_SIGNING_SECRET ZER0_DATABASE_PASSWORD ZER0_SIGNING_KEY ZER0_LLM_API_KEY)
 # ZER0_LLM_API_KEY is Zer0's router0 service token (secret zer0-router0-api-key); every other secret is the lower-case name.
 secret_name() { if [ "$1" = ZER0_LLM_API_KEY ]; then echo zer0-router0-api-key; else echo "$1" | tr '[:upper:]_' '[:lower:]-'; fi; }

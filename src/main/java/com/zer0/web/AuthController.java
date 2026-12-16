@@ -32,8 +32,11 @@ public class AuthController {
     private final SignInService signIn;
     private final WebSessions sessions;
     private final Directory directory;
+    private final GoogleConnectController connect;
 
-    public AuthController(GoogleSignIn google, SignInService signIn, WebSessions sessions, Directory directory) {
+    public AuthController(GoogleSignIn google, SignInService signIn, WebSessions sessions, Directory directory,
+            GoogleConnectController connect) {
+        this.connect = connect;
         this.google = google;
         this.signIn = signIn;
         this.sessions = sessions;
@@ -72,6 +75,10 @@ public class AuthController {
         Optional<WebSessions.LoginState> login = sessions.finishLogin(request, response, state);
         if (login.isEmpty()) {
             return failed(HttpStatus.BAD_REQUEST, "This sign-in link is not valid any more. Please start again.");
+        }
+        if (login.get().purpose() != null && login.get().purpose().startsWith(GoogleConnectController.PURPOSE)) {
+            // SMA-190: back from connecting Google for agents, not a sign-in.
+            return connect.finish(login.get(), code, error, request);
         }
         if (error != null || code == null || code.isBlank()) {
             return failed(HttpStatus.BAD_REQUEST, "Google sign-in was cancelled or refused.");
