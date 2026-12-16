@@ -74,6 +74,10 @@ zer0:
   # SMA-225: Claude uses Zer0's /mcp. Return addresses a self-registered MCP client may use, besides loopback ones.
   claude:
     redirect-uris: ${ZER0_CLAUDE_REDIRECT_URIS:https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback}
+  # People's Google connections held by Zer0 (SMA-190): refresh tokens are stored encrypted with this key
+  # (base64 of 32 random bytes). Secret: Secret Manager zer0-google-connections-key. Unset = Google is not offered.
+  google-connections:
+    key: ${ZER0_GOOGLE_CONNECTIONS_KEY:}
   # Zer0's GitHub App (SMA-202): Zer0 holds the tenant's GitHub connection and lends short-lived tokens to agents
   # through the token exchange (audience github). Any of the first five unset = GitHub is not offered.
   github:

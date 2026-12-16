@@ -43,8 +43,11 @@ public class AgentLinks {
 
     private final com.zer0.connections.GitHubSettings github;
 
+    private final com.zer0.connections.GoogleConnections googleConnections;
+
     public AgentLinks(JdbcClient jdbc, Zer0Properties props, com.zer0.agents.Agents registry,
-            com.zer0.connections.GitHubSettings github) {
+            com.zer0.connections.GitHubSettings github, com.zer0.connections.GoogleConnections googleConnections) {
+        this.googleConnections = googleConnections;
         this.registry = registry;
         this.github = github;
         this.jdbc = jdbc;
@@ -60,6 +63,9 @@ public class AgentLinks {
                 fromSettings.isEmpty() ? registry.offeredScopes() : fromSettings);
         if (github != null && github.configured()) {
             out.put(com.zer0.connections.GitHubLending.TARGET, com.zer0.connections.GitHubLending.SCOPES);
+        }
+        if (googleConnections != null && googleConnections.configured()) {
+            out.put(com.zer0.connections.GoogleLending.TARGET, com.zer0.connections.GoogleLending.SCOPES);
         }
         return out;
     }

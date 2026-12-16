@@ -34,7 +34,17 @@ public final class FakeGoogle implements AutoCloseable {
     /** What Google would say about the person behind a code. */
     public record Person(String sub, String email, boolean emailVerified, String name, String hd) {}
 
-    private record Pending(Person person, String nonce, String issuer, String audience) {}
+    private record Pending(Person person, String nonce, String issuer, String audience, String refreshToken,
+            String scope) {
+
+        Pending(Person person, String nonce, String issuer, String audience) {
+            this(person, nonce, issuer, audience, null, null);
+        }
+    }
+
+    /** SMA-190: refresh tokens Google knows, with the scopes they were granted (space-separated). */
+    public final Map<String, String> refreshTokens = new ConcurrentHashMap<>();
+    public final List<String> revoked = new CopyOnWriteArrayList<>();
 
     private static final Gson GSON = new Gson();
     private final HttpServer server;
@@ -46,6 +56,13 @@ public final class FakeGoogle implements AutoCloseable {
         key = new RSAKeyGenerator(2048).keyID("google-test").generate();
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/token", this::token);
+        server.createContext("/revoke", ex -> {
+            String form = new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
+            String token = URLDecoder.decode(form.replaceFirst("^token=", ""), StandardCharsets.UTF_8);
+            revoked.add(token);
+            refreshTokens.remove(token);
+            send(ex, 200, "{}");
+        });
         server.createContext("/jwks", ex -> send(ex, 200, GSON.toJson(new JWKSet(key.toPublicJWK()).toJSONObject())));
         server.start();
     }
@@ -57,6 +74,12 @@ public final class FakeGoogle implements AutoCloseable {
     /** Google will answer this code with an ID token for the person, carrying this nonce. */
     public void willAnswer(String code, Person person, String nonce) {
         codes.put(code, new Pending(person, nonce, "https://accounts.google.com", CLIENT_ID));
+    }
+
+    /** A connect (SMA-190): the code also gives a refresh token for these Google scopes. */
+    public void willConnect(String code, Person person, String nonce, String refreshToken, String scope) {
+        codes.put(code, new Pending(person, nonce, "https://accounts.google.com", CLIENT_ID, refreshToken, scope));
+        refreshTokens.put(refreshToken, scope);
     }
 
     /** Same, with a wrong issuer or audience, to test that Zer0 refuses it. */
@@ -74,6 +97,23 @@ public final class FakeGoogle implements AutoCloseable {
             }
         }
         tokenRequests.add(form);
+        if ("refresh_token".equals(form.get("grant_type"))) {
+            String granted = refreshTokens.get(form.getOrDefault("refresh_token", ""));
+            if (granted == null || !CLIENT_SECRET.equals(form.get("client_secret"))) {
+                send(ex, 400, "{\"error\":\"invalid_grant\"}");
+                return;
+            }
+            List<String> have = List.of(granted.split(" "));
+            for (String s : form.getOrDefault("scope", "").split(" ")) {
+                if (!s.isEmpty() && !have.contains(s)) {
+                    send(ex, 400, "{\"error\":\"invalid_scope\"}");
+                    return;
+                }
+            }
+            send(ex, 200, "{\"access_token\":\"ya29.lent-" + tokenRequests.size() + "\",\"token_type\":\"Bearer\","
+                    + "\"expires_in\":3599,\"scope\":\"" + form.getOrDefault("scope", granted) + "\"}");
+            return;
+        }
         Pending p = codes.remove(form.getOrDefault("code", ""));
         if (p == null || !CLIENT_SECRET.equals(form.get("client_secret")) || form.get("code_verifier") == null) {
             send(ex, 400, "{\"error\":\"invalid_grant\"}");
@@ -91,8 +131,10 @@ public final class FakeGoogle implements AutoCloseable {
             SignedJWT jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(key.getKeyID()).build(),
                     claims.build());
             jwt.sign(new RSASSASigner(key));
+            String extra = p.refreshToken() == null ? "" : ",\"refresh_token\":\"" + p.refreshToken()
+                    + "\",\"scope\":\"openid https://www.googleapis.com/auth/userinfo.email " + p.scope() + "\"";
             send(ex, 200, "{\"access_token\":\"ya29.x\",\"token_type\":\"Bearer\",\"expires_in\":3599,\"id_token\":\""
-                    + jwt.serialize() + "\"}");
+                    + jwt.serialize() + "\"" + extra + "}");
         } catch (Exception e) {
             send(ex, 500, "{\"error\":\"server_error\"}");
         }
