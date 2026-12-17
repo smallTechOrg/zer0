@@ -136,6 +136,17 @@ class GoogleWorkspaceTest {
                 .param("scope", scope)).andReturn().getResponse();
     }
 
+    /** A background job of tools0 asks for a mailbox by email (SMA-235): no person's token. */
+    MockHttpServletResponse borrowMailbox(String email, String scope, String audience) throws Exception {
+        String basic = "Basic " + Base64.getEncoder().encodeToString(("tools0:" + TOOLS0_SECRET)
+                .getBytes(StandardCharsets.UTF_8));
+        return mvc.perform(post("/oauth2/token").contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .header("Authorization", basic).param("grant_type", TokenExchange.GRANT_TYPE)
+                .param("subject_token", email).param("subject_token_type", TokenExchange.TYPE_MAILBOX)
+                .param("requested_token_type", TokenExchange.TYPE_ACCESS_TOKEN).param("audience", audience)
+                .param("scope", scope)).andReturn().getResponse();
+    }
+
     static JsonObject json(MockHttpServletResponse r) throws Exception {
         return JsonParser.parseString(r.getContentAsString()).getAsJsonObject();
     }
@@ -214,5 +225,43 @@ class GoogleWorkspaceTest {
         assertThat(mvc.perform(post("/admin/t/smalltech/connections").cookie(anaBrowser.cookie())
                 .param("_csrf", anaBrowser.csrf()).param("action", "workspace-check")).andReturn().getResponse()
                 .getStatus()).isEqualTo(403);
+    }
+
+    @Test
+    void aBackgroundJobBorrowsTheMailboxOfSomeoneWithARoleOnTheAgent() throws Exception {
+        GOOGLE.approvedScopes.add(GMAIL_READ);
+        GOOGLE.approvedScopes.add(DRIVE);
+        check();
+
+        MockHttpServletResponse r = borrowMailbox("Ana@smalltech.in", "google:gmail.read", "google");
+
+        assertThat(r.getStatus()).isEqualTo(200);
+        assertThat(json(r).get("google_access").getAsString()).isEqualTo("workspace");
+        assertThat(json(r).get("google_email").getAsString()).isEqualTo("ana@smalltech.in");
+        assertThat(GOOGLE.delegatedAs).contains("ana@smalltech.in " + GMAIL_READ);
+    }
+
+    @Test
+    void aBackgroundJobGetsNoMailboxWithoutARoleTheRightScopeOrAKnownPerson() throws Exception {
+        GOOGLE.approvedScopes.add(GMAIL_READ);
+        GOOGLE.approvedScopes.add(DRIVE);
+        check();
+        String bob = IdentityData.user(jdbc, "bob@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", bob, "member");
+        String carl = IdentityData.user(jdbc, "carl@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", carl, "member");
+        IdentityData.role(jdbc, "smalltech", carl, "tools0", "viewer");
+
+        assertThat(json(borrowMailbox("bob@smalltech.in", "google:gmail.read", "google")).get("error_description")
+                .getAsString()).contains("has no access to tools0");
+        assertThat(json(borrowMailbox("carl@smalltech.in", "google:drive", "google")).get("error_description")
+                .getAsString()).contains("changes need the editor role");
+        assertThat(json(borrowMailbox("ana@smalltech.in", "google:gmail.modify", "google")).get("error_description")
+                .getAsString()).contains("not allowed for tools0");
+        assertThat(json(borrowMailbox("nobody@smalltech.in", "google:gmail.read", "google")).get("error")
+                .getAsString()).isEqualTo("invalid_grant");
+        assertThat(json(borrowMailbox("ana@smalltech.in", "github:read", "github")).get("error").getAsString())
+                .isEqualTo("invalid_request");
+        assertThat(GOOGLE.delegatedAs).noneMatch(d -> d.startsWith("bob@") || d.startsWith("carl@"));
     }
 }

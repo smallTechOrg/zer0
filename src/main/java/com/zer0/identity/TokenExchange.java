@@ -30,6 +30,9 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li><b>jwt or delegation → identity</b> for {@code audience}: an X-Zer0-Identity with {@code act} and
  *   {@code scope}, at most 300 s and never past the subject's (delegation's) expiry.</li>
  * </ol>
+ * <li><b>mailbox → Google access token</b> (SMA-235): an agent's background job (nobody asking) names a mailbox by
+ * email; Zer0 lends Google access as that person when they are in the tenant whose Google domain the email is in,
+ * hold a role on this agent, and the agent link → google allows the scopes. Nothing else accepts this subject.</li>
  * Every rule is checked again on each exchange (membership, roles on both agents, the enabled agent link and its
  * scopes), in one transaction. Each exchange writes one log line
  * {@code token_exchange client sub tenant audience scope decision reason}; never a token.
@@ -44,6 +47,8 @@ public class TokenExchange {
     public static final String TYPE_DELEGATION = "urn:zer0:params:oauth:token-type:delegation";
     /** A connection's access token (SMA-202): audience {@code github} gives a GitHub installation token. */
     public static final String TYPE_ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token";
+    /** A mailbox named by email, for an agent's background job (SMA-235): only for a Google access token. */
+    public static final String TYPE_MAILBOX = "urn:zer0:params:oauth:token-type:mailbox";
 
     /** The form parameters of the grant (each at most once, from the request body). */
     public record Request(String subjectToken, String subjectTokenType, String requestedTokenType, String audience,
@@ -104,6 +109,7 @@ public class TokenExchange {
             String requested = req.requestedTokenType() == null ? TYPE_JWT : req.requestedTokenType();
             checkRequest(req, requested);
             Subject subject = TYPE_DELEGATION.equals(req.subjectTokenType()) ? delegation(clientId, req.subjectToken())
+                    : TYPE_MAILBOX.equals(req.subjectTokenType()) ? mailbox(req.subjectToken())
                     : jwt(clientId, req.subjectToken());
             who[0] = subject.userId();
             who[1] = subject.tenant();
@@ -124,7 +130,8 @@ public class TokenExchange {
                     : TYPE_ACCESS_TOKEN.equals(requested) ? issueGitHub(clientId, subject, name, roles, req)
                     : issueIdentity(clientId, subject, person, name, roles, req);
             logLine(clientId, who, req, "allow", TYPE_DELEGATION.equals(requested) ? "delegation"
-                    : TYPE_ACCESS_TOKEN.equals(requested) ? (google ? "google_token" : "github_token") : "identity");
+                    : TYPE_ACCESS_TOKEN.equals(requested) ? (google ? "mailbox".equals(subject.source())
+                            ? "google_token_background" : "google_token" : "github_token") : "identity");
             return outcome;
         } catch (Refusal r) {
             logLine(clientId, who, req, "deny", r.reason);
@@ -139,9 +146,15 @@ public class TokenExchange {
         if (req.subjectTokenType() == null) {
             throw new Refusal("invalid_request", "missing_subject_type", "subject_token_type is required.");
         }
-        if (!TYPE_JWT.equals(req.subjectTokenType()) && !TYPE_DELEGATION.equals(req.subjectTokenType())) {
-            throw new Refusal("invalid_request", "bad_subject_type", "subject_token_type must be " + TYPE_JWT + " or "
-                    + TYPE_DELEGATION + ".");
+        if (!TYPE_JWT.equals(req.subjectTokenType()) && !TYPE_DELEGATION.equals(req.subjectTokenType())
+                && !TYPE_MAILBOX.equals(req.subjectTokenType())) {
+            throw new Refusal("invalid_request", "bad_subject_type", "subject_token_type must be " + TYPE_JWT + ", "
+                    + TYPE_DELEGATION + " or " + TYPE_MAILBOX + ".");
+        }
+        if (TYPE_MAILBOX.equals(req.subjectTokenType())
+                && (!TYPE_ACCESS_TOKEN.equals(requested) || !GoogleLending.TARGET.equals(req.audience()))) {
+            throw new Refusal("invalid_request", "bad_combination", "A mailbox subject is only for a Google access "
+                    + "token: requested_token_type " + TYPE_ACCESS_TOKEN + ", audience " + GoogleLending.TARGET + ".");
         }
         if (!TYPE_JWT.equals(requested) && !TYPE_DELEGATION.equals(requested) && !TYPE_ACCESS_TOKEN.equals(requested)) {
             throw new Refusal("invalid_request", "bad_requested_type", "requested_token_type must be " + TYPE_JWT
@@ -170,6 +183,32 @@ public class TokenExchange {
                 throw new Refusal("invalid_request", "missing_scope", "scope is required to get an identity.");
             }
         }
+    }
+
+    /**
+     * A mailbox for a background job (SMA-235): a known person with that email, in exactly one tenant whose verified
+     * Google domain is the email's domain. Membership, the role on the calling agent, the link and its scopes are
+     * checked by the caller as for any subject.
+     */
+    private Subject mailbox(String email) {
+        String address = email.strip().toLowerCase(java.util.Locale.ROOT);
+        int at = address.lastIndexOf('@');
+        if (at <= 0 || at == address.length() - 1 || address.length() > 254) {
+            throw new Refusal("invalid_grant", "bad_mailbox", "The subject must be one email address.");
+        }
+        String domain = address.substring(at + 1);
+        AppUser person = directory.userByEmail(address)
+                .orElseThrow(() -> new Refusal("invalid_grant", "unknown_person", address + " is not known to Zer0."));
+        List<String> tenants = directory.memberships(person.id()).stream().map(Directory.Membership::tenant)
+                .filter(t -> directory.tenant(t).map(Directory.Tenant::googleDomain)
+                        .map(d -> d.equalsIgnoreCase(domain)).orElse(false))
+                .toList();
+        if (tenants.size() != 1) {
+            throw new Refusal("invalid_grant", "no_tenant_for_mailbox", address
+                    + " is not in exactly one Zer0 tenant with Google domain " + domain + ".");
+        }
+        return new Subject(person.id(), tenants.get(0), tokens.clock().instant().plus(Duration.ofMinutes(5)), null,
+                null, "mailbox");
     }
 
     /** A subject JWT: Zer0's own ID token or identity token, issued to this client, unexpired, for a linked person. */
