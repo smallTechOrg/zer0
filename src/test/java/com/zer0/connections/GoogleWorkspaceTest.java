@@ -264,4 +264,18 @@ class GoogleWorkspaceTest {
                 .isEqualTo("invalid_request");
         assertThat(GOOGLE.delegatedAs).noneMatch(d -> d.startsWith("bob@") || d.startsWith("carl@"));
     }
+
+    @Test
+    void anAdminCanPickGoogleAsALinkTarget() throws Exception {
+        jdbc.sql("DELETE FROM agent_link WHERE target_agent = 'google'").update();
+        String page = mvc.perform(get("/admin/t/smalltech/agent-links").cookie(admin.cookie())).andReturn()
+                .getResponse().getContentAsString();
+        assertThat(page).contains("<option value=\"google\">google</option>");
+
+        mvc.perform(post("/admin/t/smalltech/agent-links").cookie(admin.cookie()).param("_csrf", admin.csrf())
+                .param("action", "add").param("source", "tools0").param("target", "google"));
+
+        assertThat(jdbc.sql("SELECT count(*) FROM agent_link WHERE source_agent = 'tools0' AND target_agent = 'google'")
+                .query(Long.class).single()).isEqualTo(1);
+    }
 }
