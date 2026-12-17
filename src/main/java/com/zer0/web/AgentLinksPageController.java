@@ -60,11 +60,18 @@ public class AgentLinksPageController {
         return clients.all().stream().map(OidcClients.Client::clientId).filter(mcp::contains).sorted().toList();
     }
 
-    /** Link targets: the linkable agents, plus connections Zer0 lends (github, SMA-202) when they are offered. */
+    /**
+     * Link targets: the linkable agents, plus connections Zer0 lends when they are offered: github (SMA-202) and google
+     * (SMA-190).
+     */
     List<String> targets(List<String> linkable) {
         List<String> out = new java.util.ArrayList<>(linkable);
-        if (links.offeredScopes().containsKey(com.zer0.connections.GitHubLending.TARGET)) {
-            out.add(com.zer0.connections.GitHubLending.TARGET);
+        java.util.Map<String, List<String>> offered = links.offeredScopes();
+        for (String connection : List.of(com.zer0.connections.GitHubLending.TARGET,
+                com.zer0.connections.GoogleLending.TARGET)) {
+            if (offered.containsKey(connection) && !out.contains(connection)) {
+                out.add(connection);
+            }
         }
         return out;
     }
