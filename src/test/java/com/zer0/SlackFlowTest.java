@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.zer0.agent.LlmClient;
+import com.zer0.slack.SlackApi;
 import com.zer0.slack.SlackSignature;
 import com.zer0.support.FakeMcpServer;
 import com.zer0.support.FakeSlackServer;
@@ -90,6 +91,8 @@ class SlackFlowTest {
         static volatile int batch = 0;
         /** When set, the model runs the small write tools0__mystery_tool (no Confirm). */
         static volatile boolean directWrite = false;
+        /** When set, the model asks Zer0 to post this text in the channel (slack__post_in_channel). */
+        static volatile String post = null;
 
         @Bean
         @Primary
@@ -111,6 +114,11 @@ class SlackFlowTest {
                                             Map.of("team", "Engineering", "title", "Fix " + i)));
                                 }
                                 return new LlmTurn(StopReason.TOOL_USE, "", calls, 100, 10, "tool_use");
+                            }
+                            if (post != null) {
+                                return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("p1",
+                                        "slack__post_in_channel", Map.of("text", post)), new ToolCall("p2",
+                                        "slack__post_in_channel", Map.of("text", post))), 100, 10, "tool_use");
                             }
                             if (directWrite) {
                                 return new LlmTurn(StopReason.TOOL_USE, "", List.of(new ToolCall("d1",
@@ -182,6 +190,7 @@ class SlackFlowTest {
         slack.emails.clear();
         tools0.calls.clear();
         ScriptedModel.firstMessages.clear();
+        ScriptedModel.toolNames.clear();
         ScriptedModel.useTools = true;
         ScriptedModel.createIssue = false;
         ScriptedModel.classifier = null;
@@ -191,6 +200,7 @@ class SlackFlowTest {
         ScriptedModel.twoTools = false;
         ScriptedModel.batch = 0;
         ScriptedModel.directWrite = false;
+        ScriptedModel.post = null;
         slack.names.clear();
         tools0.results = FakeMcpServer::docsAnswer;
     }
@@ -507,6 +517,43 @@ class SlackFlowTest {
         assertThat(tools0.calls.stream().filter(c -> c.tool().equals("mystery_tool"))).hasSize(1);
         assertThat(jdbc.sql("SELECT count(*) FROM pending_call").query(Long.class).single()).isZero();
         assertThat(cardBlocks()).contains("Done:").contains("zer0_done").doesNotContain("zer0_confirm");
+    }
+
+    @Test
+    void zer0PostsInTheChannelOnceWhenAskedAndSaysWhoAsked() throws Exception {
+        ScriptedModel.post = "Heads-up <!channel>: SMA-1 and SMA-2 are Done, please review.";
+
+        event("EvPost1", mention("CPUB", "USAI", "960.1", "mark them done and let the channel know"));
+
+        var topLevel = slack.calls("chat.postMessage").stream().filter(c -> !c.body().has("thread_ts")
+                && !c.body().get("text").getAsString().equals("Thinking…")).toList();
+        assertThat(topLevel).as("one new message in the channel, though the model asked twice").singleElement()
+                .satisfies(c -> assertThat(c.body().get("text").getAsString())
+                        .startsWith("Heads-up : SMA-1 and SMA-2 are Done").doesNotContain("<!channel>")
+                        .endsWith("_Posted by Zer0, asked by <@USAI>._"));
+        assertThat(ScriptedModel.toolNames).singleElement().asList().contains("slack__post_in_channel");
+        assertThat(cardBlocks()).contains("Done:").contains("posted in the channel");
+    }
+
+    @Test
+    void zer0CannotBeAskedToPostFromADm() throws Exception {
+        event("EvPost2", "{\"type\":\"message\",\"channel_type\":\"im\",\"channel\":\"DSAI\",\"user\":\"USAI\","
+                + "\"ts\":\"961.1\",\"text\":\"hi\"}");
+
+        assertThat(ScriptedModel.toolNames).singleElement().asList().doesNotContain("slack__post_in_channel");
+    }
+
+    @Test
+    void anUntaggedQuestionUnderZer0sRoundupIsConsidered() throws Exception {
+        // The thread's parent is Zer0's own roundup: no answer of Zer0's is logged in it yet.
+        slack.thread("970.1", new SlackApi.Message("970.1", FakeSlackServer.BOT, FakeSlackServer.BOT_ID,
+                "Today's roundup: 3 items in review"));
+        ScriptedModel.judge = in -> judged("reply", 30, 3);
+
+        event("EvRu1", message("CPUB", "USAI", "970.2", "970.1", "which of these can be marked done"));
+
+        assertThat(ScriptedModel.judgeInputs).hasSize(1);
+        assertThat(ScriptedModel.firstMessages).singleElement().asString().contains("which of these can be marked done");
     }
 
     @Test
@@ -913,14 +960,16 @@ class SlackFlowTest {
     }
 
     @Test
-    void aBareMentionGetsTheHintAtTopLevelAndEyesInAThread() throws Exception {
+    void aBareMentionGetsTheHintAtTopLevelAndAnAnswerToTheThreadInAThread() throws Exception {
         event("EvH1", mention("CPUB", "USAI", "2600.1", ""));
-        event("EvH2", mentionEvent("CPUB", "USAI", "2600.2", "2600.1", "<@" + FakeSlackServer.BOT + ">"));
-
         assertThat(slack.calls("chat.postMessage")).singleElement().satisfies(c -> assertThat(c.body().get("text")
                 .getAsString()).startsWith("Hi! Ask me anything"));
-        assertThat(slack.calls("reactions.add")).hasSize(1);
-        assertThat(ScriptedModel.firstMessages).isEmpty();
+
+        event("EvH2", mentionEvent("CPUB", "USAI", "2600.2", "2600.1", "<@" + FakeSlackServer.BOT + ">"));
+
+        assertThat(slack.calls("reactions.add")).isEmpty();
+        assertThat(ScriptedModel.firstMessages).singleElement().asString()
+                .contains("tagged you in this thread without a message");
     }
 
     @Test
@@ -998,14 +1047,12 @@ class SlackFlowTest {
     }
 
     @Test
-    void aThreadWhereZer0OnlyReactedIsNotReadFromSlack() throws Exception {
+    void aThreadWhereZer0OnlyReactedIsNotZer0sThread() throws Exception {
         event("EvR1", mentionEvent("CPUB", "USAI", "3100.2", "3100.1", "FYI <@" + FakeSlackServer.BOT + ">"));
         assertThat(slack.reactions).hasSize(1); // 👀 only, logged as a decision row
-        int reads = slack.calls("conversations.replies").size();
 
         event("EvR2", message("CPUB", "UVAR", "3100.3", "3100.1", "ok, looking at it now"));
 
-        assertThat(slack.calls("conversations.replies")).hasSize(reads);
         assertThat(slack.calls("chat.postMessage")).isEmpty();
         assertThat(ScriptedModel.judgeInputs).isEmpty();
     }

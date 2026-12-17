@@ -67,14 +67,16 @@ The first matching rule decides, for a message in a channel or group DM:
 3. A quiet or unquiet command addressed to Zer0 (rule 4/6 addressing): applied and acknowledged in one line (see
    "Quiet").
 4. @mention of Zer0 at the start of the message: **reply**. A bare @mention with no other text: one-line hint at top
-   level, 👀 inside a thread.
+   level; inside a thread, **reply** to the latest question there that is waiting for Zer0 (SMA-247).
 5. @mention of Zer0 elsewhere in the message:
    - the text starts with "FYI", "cc", "fyi:", "looping in", "+" or ends with "cc @Zer0": **👀 only**, no text;
    - otherwise **judged**: reply or 👀 (never silent: Zer0 was tagged).
 6. The message starts with Zer0's name ("Zer0", "zer0", "@Zer0" typed as text, "docs0", or "zero" followed by "," or
    ":"; optionally after "hey", "hi", "ok"): **reply**.
 7. The message @mentions another person and not Zer0 ("FYI @Vartika"): **silent**.
-8. The message is not in a thread Zer0 has posted in (including every top-level message): **silent**.
+8. The message is not in a thread Zer0 has posted in (including every top-level message): **silent**. "Posted in"
+   means any Zer0 message in Slack's copy of the thread: an answer, its roundup as the thread's parent, or an unasked
+   reply. Slack's copy is read for every thread message (SMA-247).
 9. The message directly follows Zer0's own last reply in the thread, comes from the person Zer0 answered, and is a
    question (ends with "?"): **reply**.
 10. The thread or the channel is **quiet**: **silent**.
@@ -269,7 +271,8 @@ DMs when you write to me." and change nothing.
 
 > **Assumed:** a group DM that includes Zer0 is treated like a channel (addressed rules apply), not like a DM.
 
-> **Assumed:** a bare @mention in a thread means "look at this" and gets 👀; at top level it gets the one-line hint.
+> **Decided (SMA-247):** a bare @mention in a thread means "answer the question above" and gets a reply; at top level
+> it gets the one-line hint. (It used to get 👀, which people read as Zer0 not working.)
 
 > **Assumed:** "docs0" counts as Zer0's name (people still see that username until the rename), and "zero" only with
 > a "," or ":" after it, so "zero chance" is not an address.
@@ -343,3 +346,12 @@ Every answer's first message names the person asking, just before the question:
 profile when it checked out. The name is cut to one line and stripped of background tags. The prompt tells the model
 that "me", "my" and "I" mean this person and to pass `"me"` to tools that accept it (tools0 resolves it from the
 X-Zer0-Identity it already receives), otherwise the person's email.
+
+## Posting in a channel (SMA-247)
+
+Zer0's answer always goes in the thread. When the person asks it to post, announce or let the channel know something,
+the model calls Zer0's own tool `slack__post_in_channel`. It posts one new top-level message in the channel where the
+question was asked, at once and without Confirm (the person is in that channel), and the message ends with
+"Posted by Zer0, asked by @person". `@channel`, `@here` and `@everyone` are dropped from it. The link shows under the
+reply as "Done:". The tool is not offered in DMs, to Claude, or in proactive checks. Posting into another channel is
+not supported yet.
