@@ -35,6 +35,18 @@ public class Zer0Agent {
     static final int MAX_HISTORY = 10;
     /** Small writes run directly at most this often per answer; later ones become proposals (spec/agent.md). */
     static final int MAX_DIRECT_WRITES = 5;
+    /** Zer0's own tool: a new message in the channel where it was asked (SMA-247). Offered only in a channel. */
+    static final String POST_IN_CHANNEL = "slack__post_in_channel";
+    static final int MAX_POST_CHARS = 3000;
+    static final ModelTool POST_TOOL = new ModelTool(POST_IN_CHANNEL, "slack", "post_in_channel",
+            new LlmClient.ToolSpec(POST_IN_CHANNEL, "[Zer0] Posts a new message, as Zer0, in the Slack channel where "
+                    + "you were asked (not in this thread), for everyone in that channel to see. Use it only when the "
+                    + "person asks you to post, announce or let the channel know something. Write the message in "
+                    + "Slack mrkdwn. It runs at once, without Confirm.",
+                    Map.of("text", Map.of("type", "string", "description",
+                            "The message to post, at most " + MAX_POST_CHARS + " characters.")),
+                    List.of("text"), false),
+            Set.of(), false);
 
     /** One earlier question in the thread and Zer0's reply. */
     public record Exchange(String question, String reply) {}
@@ -474,6 +486,10 @@ public class Zer0Agent {
             if (readOnlyRun) {
                 // Only tools the agent marks read-only are offered: nothing can be written or proposed.
                 available = available.stream().filter(ModelTool::readOnly).toList();
+            } else if (context != null && context.channelPost() != null && !available.isEmpty()) {
+                // Only someone who may use agents can have Zer0 post for them.
+                available = new ArrayList<>(available);
+                available.add(POST_TOOL);
             }
             Set<String> offered = available.stream().map(ModelTool::qualifiedName)
                     .collect(java.util.stream.Collectors.toCollection(java.util.LinkedHashSet::new));
@@ -542,6 +558,9 @@ public class Zer0Agent {
             if (readOnlyRun && !tool.get().readOnly()) {
                 tools.add(new ToolUse(call.name(), true, 0));
                 return new ToolResult(call.id(), "Not allowed here: only read-only tools.", true);
+            }
+            if (POST_IN_CHANNEL.equals(tool.get().qualifiedName())) {
+                return postInChannel(call);
             }
             report(status(tool.get().server(), tool.get().tool(), tool.get().readOnly(), ++toolCalls));
             if (!tool.get().readOnly()) {
@@ -612,6 +631,47 @@ public class Zer0Agent {
                 done.add(new Done(tool.server(), tool.tool(), null, ProposalSummary.doneLabel(tool.tool(), args, null),
                         reason));
                 return new ToolResult(call.id(), reason + " Nothing was changed.", true);
+            }
+        }
+
+        /**
+         * Posts a new message in the asker's channel (SMA-247): once per answer, listed under the reply as "Done:".
+         * The person asked in that channel, so it needs no Confirm.
+         */
+        private ToolResult postInChannel(ToolCall call) {
+            Object raw = call.input() == null ? null : call.input().get("text");
+            String text = raw instanceof String t ? t.strip() : "";
+            if (text.isEmpty()) {
+                tools.add(new ToolUse(call.name(), true, 0));
+                return new ToolResult(call.id(), "Not posted: text is empty.", true);
+            }
+            if (text.length() > MAX_POST_CHARS) {
+                tools.add(new ToolUse(call.name(), true, 0));
+                return new ToolResult(call.id(), "Not posted: the text is longer than " + MAX_POST_CHARS
+                        + " characters. Shorten it and try again.", true);
+            }
+            String key = POST_IN_CHANNEL;
+            if (doneResults.containsKey(key)) {
+                tools.add(new ToolUse(call.name(), false, 0));
+                return new ToolResult(call.id(), "Already posted in this answer: " + doneResults.get(key)
+                        + " Do not post again.", false);
+            }
+            report("Posting in the channel…");
+            long t0 = System.nanoTime();
+            try {
+                String link = context.channelPost().apply(text);
+                tools.add(new ToolUse(call.name(), false, (System.nanoTime() - t0) / 1_000_000));
+                done.add(new Done("slack", "post_in_channel", link, "posted in the channel", null));
+                String result = link == null ? "Posted." : "Posted: " + link;
+                doneResults.put(key, result);
+                return new ToolResult(call.id(), "Done (no confirmation needed; the link is shown under your reply): "
+                        + result, false);
+            } catch (RuntimeException e) {
+                tools.add(new ToolUse(call.name(), true, (System.nanoTime() - t0) / 1_000_000));
+                log.warn("Channel post failed: {}", e.getMessage());
+                String reason = "Slack did not accept the message";
+                done.add(new Done("slack", "post_in_channel", null, "post in the channel", reason));
+                return new ToolResult(call.id(), reason + ". Nothing was posted.", true);
             }
         }
 

@@ -45,6 +45,14 @@ final class SystemPrompt {
                     in one line.
                     """.formatted(String.join(", ", small)));
         }
+        if (tools.contains(Zer0Agent.POST_IN_CHANNEL)) {
+            out.append("""
+                    - Posting in Slack: your reply always goes in this thread. When the person asks you to post, \
+                    announce or let the channel know something, call slack__post_in_channel with the message; \
+                    never say you cannot post in Slack. It posts once, in this channel only: for another channel, \
+                    say they can ask you there or post it themselves.
+                    """);
+        }
         out.append("""
                 - Every other tool that changes something (for example creating, copying or moving files) is not \
                 run by you: nothing happens until a teammate presses the Confirm button shown under your reply. \

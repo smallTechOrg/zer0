@@ -183,8 +183,8 @@ class AddressingTest {
     }
 
     @Test
-    void aBareMentionInAThreadGetsEyes() {
-        assertThat(decide(mention("<@UZER0>", true)).action()).isEqualTo(Action.EYES);
+    void aBareMentionInAThreadGetsAReply() {
+        assertThat(decide(mention("<@UZER0>", true)).action()).isEqualTo(Action.REPLY);
     }
 
     // r5: mention elsewhere

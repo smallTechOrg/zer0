@@ -92,7 +92,8 @@ public final class Addressing {
         }
         if (leading) {
             if (leadingMention.isBlank()) {
-                return new Decision(in.inThread() ? Action.EYES : Action.HINT, false, true, "r4");
+                // A bare tag in a thread asks Zer0 to answer the thread (SMA-247); at the top level, the hint.
+                return new Decision(in.inThread() ? Action.REPLY : Action.HINT, false, true, "r4");
             }
             return new Decision(Action.REPLY, false, true, "r4");
         }

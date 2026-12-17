@@ -386,7 +386,8 @@ class ProactiveFlowTest {
 
         assertThat(slack.calls("chat.postMessage")).as("at most one unasked reply per thread").hasSize(1);
         assertThat(Scripted.considered).as("the limit stops it before the model").hasSize(1);
-        assertThat(outcomes()).containsExactly("PROACTIVE");
+        // Zer0 posted in the thread, so it is in Zer0's reach (SMA-247): judged (silent here) and logged.
+        assertThat(outcomes()).containsExactly("PROACTIVE", "SILENT");
     }
 
     @Test

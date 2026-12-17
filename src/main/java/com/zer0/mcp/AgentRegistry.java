@@ -52,18 +52,26 @@ public class AgentRegistry {
     /**
      * What Zer0's code knows about the current question, injected into every call that takes it. {@code agents}: the
      * agents this person may use (null: decided by the legacy per-agent Slack lists). {@code identity}: the
-     * X-Zer0-Identity token for a call to an agent, or null (null function: none).
+     * X-Zer0-Identity token for a call to an agent, or null (null function: none). {@code channelPost}: posts a new
+     * message in the channel where the question was asked and returns its link (may be null); null when Zer0 cannot
+     * post there (DMs, Claude, checks), and then the model is not offered the post tool (SMA-247).
      */
     public record CallContext(JsonObject audience, JsonObject conversation, String askerSlackId, Set<String> agents,
-            java.util.function.Function<String, String> identity, Asker asker) {
+            java.util.function.Function<String, String> identity, Asker asker,
+            java.util.function.Function<String, String> channelPost) {
 
         public CallContext(JsonObject audience, JsonObject conversation, String askerSlackId) {
-            this(audience, conversation, askerSlackId, null, null, null);
+            this(audience, conversation, askerSlackId, null, null, null, null);
         }
 
         public CallContext(JsonObject audience, JsonObject conversation, String askerSlackId, Set<String> agents,
                 java.util.function.Function<String, String> identity) {
-            this(audience, conversation, askerSlackId, agents, identity, null);
+            this(audience, conversation, askerSlackId, agents, identity, null, null);
+        }
+
+        public CallContext(JsonObject audience, JsonObject conversation, String askerSlackId, Set<String> agents,
+                java.util.function.Function<String, String> identity, Asker asker) {
+            this(audience, conversation, askerSlackId, agents, identity, asker, null);
         }
 
         public String identityFor(String agent) {

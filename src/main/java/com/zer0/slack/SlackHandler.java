@@ -45,6 +45,10 @@ public class SlackHandler {
 
     private static final Logger log = LoggerFactory.getLogger(SlackHandler.class);
     static final String THINKING = "Thinking…";
+    /** The question for a bare "@Zer0" in a thread: the thread lines in the background say what is waiting. */
+    static final String BARE_MENTION = "(They tagged you in this thread without a message.) Answer the latest "
+            + "question or request in this thread that is meant for you and has not been answered yet. If there is "
+            + "none, ask in one line what they need.";
     static final String HINT = "Hi! Ask me anything about smallTech — I'll check with tools0 and the rest of the Zer0 agents.";
     static final String NO_MODEL = "Zer0 has no AI model configured yet, so it cannot answer.";
     static final String OVER_BUDGET = "Zer0 has reached this month's spending limit, so it cannot answer until next month.";
@@ -277,22 +281,24 @@ public class SlackHandler {
             return;
         }
         boolean mentioned = in.mentioned();
-        // Zer0's thread: only threads Zer0 has answered in (or a mention) are worth a look at Slack's copy. A thread
-        // with only 👀 / silent / Off decision rows is not: Zer0 never posted there.
+        // Zer0's thread: one Zer0 has posted anywhere in (SMA-247): an answer, its roundup as the parent, an unasked
+        // reply. Slack's copy of the thread is read for every thread message, so all of those count.
         List<SlackApi.Message> replies = null;
         boolean repliesFailed = false;
+        boolean zer0Posted = false;
         java.util.Optional<String> lastAsker = in.thread() != null
                 ? conversations.lastReplyAsker(in.channel(), in.thread()) : java.util.Optional.empty();
-        if (in.thread() != null && (lastAsker.isPresent() || mentioned)) {
+        if (in.thread() != null) {
             try {
-                replies = earlier(in, slack.threadReplies(in.channel(), in.thread(), THREAD_LINES + 1));
+                List<SlackApi.Message> all = slack.threadReplies(in.channel(), in.thread(), 0);
+                zer0Posted = in.bot() != null && all.stream().anyMatch(m -> in.bot().equals(m.user()));
+                replies = earlier(in, all);
             } catch (RuntimeException e) {
                 repliesFailed = true;
                 log.info("Thread not read, deciding without it: channel={} error={}", in.channel(), e.getMessage());
             }
         }
-        boolean zer0Thread = in.thread() != null && (lastAsker.isPresent()
-                || (replies != null && replies.stream().anyMatch(m -> in.bot() != null && in.bot().equals(m.user()))));
+        boolean zer0Thread = in.thread() != null && (lastAsker.isPresent() || zer0Posted);
         boolean follows;
         if (replies != null && !repliesFailed) {
             SlackApi.Message previous = replies.isEmpty() ? null : replies.get(replies.size() - 1);
@@ -326,6 +332,9 @@ public class SlackHandler {
                         + "reason={}", in.channel(), in.threadKey(), in.user(), decision.rule(), action,
                 decision.mentioned(), zer0Thread, decision.action() == Addressing.Action.JUDGE, reason);
         String clean = clean(in.raw());
+        if (action == Addressing.Action.REPLY && clean.isEmpty() && in.thread() != null) {
+            clean = BARE_MENTION; // "@Zer0" alone in a thread: answer what the thread is waiting on (SMA-247)
+        }
         switch (action) {
             case REPLY -> answer(new Question(in.channel(), in.user(), clean, in.threadKey(), in.threadKey(), false,
                     in.teamId(), in.ts()), judged);
@@ -621,6 +630,23 @@ public class SlackHandler {
         }
     }
 
+    /** Slack's broadcast mentions: a post Zer0 makes for someone never pings the whole channel. */
+    private static final java.util.regex.Pattern BROADCAST = java.util.regex.Pattern.compile(
+            "<!(?:channel|here|everyone)(?:\\|[^>]*)?>");
+
+    /**
+     * A new message in the question's channel, made because the asker asked for it (SMA-247). It says who asked, and
+     * broadcast mentions in it are dropped. Returns its permalink (null when Slack gives none); throws when Slack
+     * refuses the post.
+     */
+    String postInChannel(Question q, String text) {
+        String body = BROADCAST.matcher(text).replaceAll("").strip() + "\n_Posted by Zer0, asked by <@" + q.user()
+                + ">._";
+        String ts = slack.postMessage(q.channel(), null, body, null);
+        log.info("Posted in channel: channel={} asker={} ts={}", q.channel(), q.user(), ts);
+        return ts == null ? null : slack.permalink(q.channel(), ts);
+    }
+
     /** Records that Zer0 heard from the channel (for the admin channels page). Failures are ignored. */
     private void touch(String channel, String team) {
         try {
@@ -683,7 +709,7 @@ public class SlackHandler {
         }
         java.util.Set<String> allowed = access.agents(asker);
         AgentRegistry.CallContext context = new AgentRegistry.CallContext(audience.toJson(), where, q.user(), allowed,
-                access.identities(asker), AskerAccess.describe(asker));
+                access.identities(asker), AskerAccess.describe(asker), q.dm() ? null : text -> postInChannel(q, text));
         Zer0Agent.Reply reply;
         try {
             reply = agent.answer(q.text(), conversations.history(conversation, 10), memory(q), context, status);
