@@ -292,6 +292,22 @@ People use Zer0 from Claude (claude.ai, Desktop, Claude Code) by adding the conn
 
 ## Zer0's implementation
 
+#### E.4 Background jobs (SMA-235)
+
+An agent's scheduled job (no person asking, e.g. sales0's Gmail sync) asks Zer0 for a mailbox by email. It is the same
+token exchange, authenticated with the agent's client secret, with `subject_token=<email>`,
+`subject_token_type=urn:zer0:params:oauth:token-type:mailbox`, `requested_token_type=...:access_token`,
+`audience=google` and the `google:*` scopes it needs. Zer0 lends access as that person only when:
+
+- the email is a known Zer0 person in exactly one tenant whose verified Google domain is the email's domain;
+- they are a member there and hold a role on the calling agent (editor for scopes that change something);
+- the link `<agent> → google` is enabled and allows every requested scope;
+- Workspace access covers them (else their own `/me` connection, as for a person asking).
+
+**Decided (Sai, 2026-12-17):** background jobs ask Zer0, and Zer0 decides. Who an agent may act as is who has a role
+on it in Zer0: removing someone's role stops it at once. A mailbox subject gives nothing but a Google access token. Each
+exchange logs `reason=google_token_background`.
+
 ### Choices within the contract
 
 - **One verifier for both tokens.** The ID token (section B) carries the same claims as the MCP identity token
