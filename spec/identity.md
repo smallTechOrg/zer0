@@ -198,13 +198,16 @@ belongs to at most one tenant (V13 `tenant_connection`).
 
 To borrow, the agent runs the exchange of C.1 with `requested_token_type` =
 `urn:ietf:params:oauth:token-type:access_token`, `audience` = `github` and `scope` = `github:read` and/or
-`github:write`. `audience` `github` gives only an access token, and an access token only for `github`. Zer0 issues it
+`github:write`, `github:code.write` and/or `github:repo.create`. `audience` `github` gives only an access token, and an access token only for `github`. Zer0 issues it
 only if the subject is valid, the person has a role on the calling agent, the tenant admin has enabled the agent link
-(caller → `github`) with every requested scope, `github:write` comes from a person with the editor role on the caller,
+(caller → `github`) with every requested scope, `github:write`, `github:code.write` and `github:repo.create` come from a
+person with the editor role on the caller,
 and the tenant has connected GitHub. Response: `{"access_token": "<GitHub installation token>", "issued_token_type",
 "token_type": "Bearer", "expires_in" (GitHub's expiry, at most 3600), "scope", "github_account": "<org login>"}`.
 The token is narrowed to the scopes: `github:read` = metadata, contents, issues, pull_requests, checks, statuses
-(read); `github:write` adds issues and pull_requests write. Errors as in C.1 (`invalid_target` "GitHub is not
+(read); `github:write` adds issues and pull_requests write; `github:code.write` adds contents write, pull_requests write
+and deployments read (push a branch, open a pull request); `github:repo.create` adds administration write (create
+repositories; separate because it can also delete them). The GitHub App must hold these permissions. Errors as in C.1 (`invalid_target` "GitHub is not
 connected for <tenant>…", `invalid_scope` "… can only read on GitHub …", `temporarily_unavailable` when GitHub
 fails). Zer0 caches installation tokens per permission set until 10 minutes before they expire.
 
@@ -421,7 +424,9 @@ role removed or a link disabled takes effect on the next call (≤ 300 s for ide
 
 **Agent links page** (`/admin/t/<tenant>/agent-links`, owners and admins, CSRF on every POST): a table of links
 (source → target, scopes as checkboxes from `ZER0_AGENT_LINK_SCOPES`, enabled, last changed by/when), **Add link**
-(source and target chosen from the registered OIDC clients that are also MCP agents; source ≠ target), **Enable /
+(source and target chosen from the registered OIDC clients that are also MCP agents; source ≠ target; when the target
+is a connection (`github`, `google`) the source may be any registered OIDC client, since the exchange authenticates
+the OIDC client, not an MCP server), **Enable /
 Disable**, **Save scopes**. Text under the table: "A link lets <source> act for a person who has access to both agents,
 with only the scopes ticked. Zer0 checks the person's roles on every call." Changes are audit-logged
 (`agent_link_change tenant source target before after by`).
