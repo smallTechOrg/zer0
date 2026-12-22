@@ -17,13 +17,18 @@ class AgentsTest {
     void shippedRegistryIsValid() {
         Agents agents = Agents.load("");
         assertThat(agents.names()).contains("tools0", "sales0", "cloud0", "router0", "chatbot0", "account0", "inbox0",
-                "scraper0");
+                "scraper0", "code0");
         agents.redirectUris().values().forEach(uris -> assertThat(uris).allMatch(OidcClients::validRedirectUri));
         assertThat(agents.find("router0").orElseThrow().healthUrl()).isEqualTo("https://api.router0.smalltech.in/health");
         assertThat(agents.find("sales0").orElseThrow().healthUrl()).isEqualTo("https://sales0.smalltech.in/health");
         assertThat(agents.codeOnlyTools()).contains("get_invoice_document");
         assertThat(agents.offeredScopes()).containsEntry("inbox0", List.of("inbox0:invoices.read"));
         assertThat(agents.find("scraper0").orElseThrow().mcp()).isEqualTo("https://scraper0.smalltech.in/mcp");
+        Agents.Agent code0 = agents.find("code0").orElseThrow();
+        assertThat(code0.mcp()).isEqualTo("https://code0.smalltech.in/mcp");
+        assertThat(code0.healthUrl()).isEqualTo("https://code0.smalltech.in/health");
+        assertThat(agents.redirectUris().get("code0")).containsExactly("https://code0.smalltech.in/auth/zer0/callback")
+                .allMatch(OidcClients::validRedirectUri);
     }
 
     @Test

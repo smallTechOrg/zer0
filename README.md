@@ -6,6 +6,9 @@ Zer0 is smallTech's assistant in Slack. People @mention it or DM it; it answers 
 the ensemble over **MCP**. Phase 1 talks to **tools0** (company documentation: Google Drive, Gmail, Grain, Slack
 history, Linear, Trello). See `spec/` for the design and the roadmap.
 
+Agents: tools0, sales0, cloud0, router0, chatbot0, account0, inbox0, scraper0 and code0 (builds apps and changes repos).
+Code tasks (build an app, change a repo, a build's status, questions about a repo's code) go to code0; Zer0 uses the tools0 GitHub tools for them only when code0 is unavailable.
+
 ## How it works
 
 1. Slack sends an event to `/slack/events` (signed; verified on the raw bytes).

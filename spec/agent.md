@@ -34,6 +34,17 @@ so the usual path is one `ask_docs` call, with `search_docs` / `read_document` f
 - **Grounding:** the system prompt tells the model to answer company questions only from tool results, to keep
   tools0's wording of facts, to say when tools0 found nothing, and never to invent links. Sources shown to people
   come from tools0's citations, not from the model.
+- **Code tasks go to code0 (SMA-251):** code0 is a registry agent (`agents.json`); when it offers tools, the system
+  prompt routes building an app (`code0__start_build`), changing a repo (`code0__start_repo_change`), the status or
+  links of a build, change or code question (`code0__get_status`, `code0__list_builds`), approving or publishing a
+  change (`code0__approve_repo_change`, `code0__publish_repo_change`) and questions about what a repo's code does
+  (`code0__ask_code`) to it. Each rule appears only when its tool is offered, and nothing is added when code0 offers no
+  tool. The four writes (start build, start repo change, approve, publish) are Confirm cards that name the idea or
+  request, the change id and the plan version. Fallback: only when a code0 result says code0 could not be reached, hit
+  an internal error or that GitHub or Zer0 is unavailable, Zer0 answers a code question with the `tools0__github_`
+  tools and says "code0 was unavailable, so I looked at GitHub directly."; building apps and changing repos need
+  code0, so Zer0 says to try later. code0's refusals (role, arguments, limits, GitHub not connected, "No such ...")
+  are passed on, never worked around.
 - **History:** the thread's earlier questions and Zer0 replies, oldest first (last 10 turns).
 - **Failure:** a tool error goes back to the model as an error result; a model error or step limit ends in an
   apology in Slack, logged with the error.
