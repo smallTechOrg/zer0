@@ -258,6 +258,81 @@ content0 (brand setup reads a design file's styles and frames' text).
   agent; the link and connection rules are the same. The person selects the tenant and whose role allows the call; the
   token lent is the tenant's.
 
+### C.7 Borrowed connections: LinkedIn page (content0)
+
+Same shape as C.5 and C.6: Zer0 holds one LinkedIn connection per tenant and lends it; agents keep no LinkedIn keys.
+First user: content0 (publishes posts to the tenant's LinkedIn company page and reads their numbers).
+
+> **Owner decision (2026-12-22):** each tenant uses its **own** LinkedIn app (Community Management API, Development
+> tier), whose client ID and secret the tenant admin stores in Zer0. Zer0 has no LinkedIn app of its own.
+>
+> **Assumed:** when the admin administers exactly one page, Zer0 chooses it at once (the admin can change it); the
+> lent `expires_in` is capped at a one-hour lease like Figma's; replacing the app's client ID or secret drops the
+> stored tokens and page (they belong to the old app).
+
+| | |
+|---|---|
+| Audience | `linkedin` (an access token only, like `github`, `google`, `figma`) |
+| Scopes and roles | `linkedin:post` (publish as the page): **editor** on the calling agent. `linkedin:read` (read the page's posts and statistics): **viewer** on the calling agent. Offered on agent links to the target `linkedin` whenever a connections key is set |
+| Held by Zer0 | V18 `linkedin_connection(tenant)`: the app's client ID; the client secret, access token and refresh token encrypted with AES-256-GCM under `ZER0_LINKEDIN_CONNECTIONS_KEY` (default `ZER0_GOOGLE_CONNECTIONS_KEY`), associated data `linkedin_connection:<tenant>:<field>`; the access and refresh tokens' expiry; the chosen page's URN (`urn:li:organization:<id>`) and name; who saved and connected, and when. Without a key, LinkedIn is not offered. Every change writes `connection_change tenant provider=linkedin before after by`; never a secret or token |
+| LinkedIn OAuth scopes | `w_organization_social r_organization_social rw_organization_admin` |
+| API version | header `LinkedIn-Version: <ZER0_LINKEDIN_VERSION>` (default `202511`), `X-Restli-Protocol-Version: 2.0.0` |
+
+**Admin flow** (tenant owner or admin, `/admin/t/<tenant>/connections`, LinkedIn section):
+
+1. **Store the app.** Client ID and client secret of the tenant's LinkedIn app ("Save app"). The secret is never
+   shown again. The page shows the redirect URL to add to the app's *Authorized redirect URLs*:
+   `{issuer}/admin/connections/linkedin/callback`.
+2. **Connect** (a link, as for GitHub, since the page CSP allows forms only to this site): `GET
+   https://www.linkedin.com/oauth/v2/authorization?response_type=code&client_id=…&redirect_uri=…&state=…&scope=…`. The
+   `state` is bound to the admin's session and tenant (HMAC with the session's CSRF secret, 15 minutes, separate from
+   GitHub's). A page admin on LinkedIn approves.
+3. **Callback** `GET /admin/connections/linkedin/callback?code&state` (or `error`): Zer0 checks the state and that the
+   person still manages that tenant, then `POST https://www.linkedin.com/oauth/v2/accessToken` (form:
+   `grant_type=authorization_code`, `code`, `redirect_uri`, `client_id`, `client_secret`). It stores `access_token`
+   and `expires_in`, and `refresh_token` and `refresh_token_expires_in` when LinkedIn issues them.
+4. **Choose the page.** Zer0 lists the pages the person administers: `GET
+   https://api.linkedin.com/rest/organizationAcls?q=roleAssignee&role=ADMINISTRATOR&state=APPROVED`, then each name
+   from `GET https://api.linkedin.com/rest/organizations/{id}` (`localizedName`). The admin picks one; Zer0 checks it
+   is in that list and stores its URN and name. "Remove" deletes the whole connection.
+
+**Refresh and expiry.** When the access token is within a day of expiry and a live refresh token is held, the next
+lend refreshes it (`grant_type=refresh_token`, `refresh_token`, `client_id`, `client_secret`) and stores the new
+tokens. If the refresh fails but the access token is still valid, Zer0 lends it and tries again next time.
+Development-tier apps may get no refresh token: then the connection ends when the access token does (60 days). The
+admin page shows "Reconnect before <date>" from 7 days before the connection ends (the refresh token's expiry when
+there is one, else the access token's), and "Expired — reconnect" after.
+
+**Lending.** The exchange of C.1 with `requested_token_type` = `urn:ietf:params:oauth:token-type:access_token`,
+`audience` = `linkedin`, `scope` = `linkedin:post` and/or `linkedin:read`. Zer0 issues it only if the subject is
+valid, the person has a role (≥ viewer) on the calling agent and the editor role for `linkedin:post`, the tenant admin
+has enabled the agent link (caller → `linkedin`) with every requested scope, and the tenant has connected LinkedIn
+with a page chosen and an unexpired token. Response (200):
+
+| field | value |
+|---|---|
+| `access_token` | the tenant's LinkedIn access token (refreshed first when due) |
+| `issued_token_type` | `urn:ietf:params:oauth:token-type:access_token` |
+| `token_type` | `Bearer` |
+| `expires_in` | seconds left on LinkedIn's token, at most `3600` (a lease, as Figma's: the agent asks again after it) |
+| `scope` | the granted scopes, space-separated, e.g. `linkedin:post linkedin:read` |
+| `organization_urn` | the chosen page, e.g. `urn:li:organization:12345` |
+| `organization_name` | the page's `localizedName` |
+
+The agent calls LinkedIn's REST API itself with `Authorization: Bearer <access_token>`, `LinkedIn-Version` and
+`X-Restli-Protocol-Version: 2.0.0`, posting as `organization_urn`.
+
+Errors as in C.1: `invalid_target` ("LinkedIn is not connected for <tenant>. Ask a Zer0 admin to connect it at
+…/connections."; "No LinkedIn page is chosen for <tenant>. Ask a Zer0 admin to choose one at …/connections."; "The
+LinkedIn connection expired; reconnect it in Zer0 at …/connections."; also a missing or disabled link),
+`invalid_scope` (a scope not offered or not on the link; "<person> can only read on LinkedIn: posting needs the editor
+role on <caller>."), `temporarily_unavailable` (LinkedIn could not be reached to refresh an expired-due token).
+Each exchange logs `reason=linkedin_token` (or `linkedin_token_background`).
+
+**Background jobs.** As C.6 and E.4: `subject_token=<email>`, `subject_token_type=urn:zer0:params:oauth:token-type:mailbox`,
+`audience=linkedin`. The named person selects the tenant and whose role allows the call (editor on the calling agent
+for `linkedin:post`); the token lent is the tenant's. A scheduled publish uses this.
+
 ### Testing without Zer0 (v1.1)
 
 The fake issuer also serves the token-exchange grant and revocation, and covers: delegation from ID token (12 h) and
