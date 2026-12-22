@@ -62,6 +62,16 @@
         "https://scraper0.smalltech.in/auth/zer0/callback",
         "https://scraper0-staging-web-a23rjysfbq-uc.a.run.app/auth/zer0/callback"
       ]
+    },
+    {
+      "name": "content0",
+      "title": "content0: content operations",
+      "url": "https://content0.smalltech.in",
+      "mcp": "https://content0.smalltech.in/mcp",
+      "redirect_uris": [
+        "https://content0.smalltech.in/auth/zer0/callback",
+        "https://content0-staging-a23rjysfbq-uc.a.run.app/auth/zer0/callback"
+      ]
     }
   ]
 }

@@ -24,6 +24,10 @@ class AgentsTest {
         assertThat(agents.codeOnlyTools()).contains("get_invoice_document");
         assertThat(agents.offeredScopes()).containsEntry("inbox0", List.of("inbox0:invoices.read"));
         assertThat(agents.find("scraper0").orElseThrow().mcp()).isEqualTo("https://scraper0.smalltech.in/mcp");
+        assertThat(agents.find("content0").orElseThrow().mcp()).isEqualTo("https://content0.smalltech.in/mcp");
+        assertThat(agents.redirectUris().get("content0")).containsExactly(
+                "https://content0.smalltech.in/auth/zer0/callback",
+                "https://content0-staging-a23rjysfbq-uc.a.run.app/auth/zer0/callback");
     }
 
     @Test
