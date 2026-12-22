@@ -431,7 +431,8 @@ token exchange, authenticated with the agent's client secret, with `subject_toke
 
 **Decided (Sai, 2026-12-17):** background jobs ask Zer0, and Zer0 decides. Who an agent may act as is who has a role
 on it in Zer0: removing someone's role stops it at once. A mailbox subject gives nothing but a Google access token
-or (C.6) the tenant's Figma token. Each exchange logs `reason=google_token_background` (`figma_token_background`).
+or the tenant's Figma (C.6) or LinkedIn (C.7) token. Each exchange logs `reason=google_token_background`
+(`figma_token_background`, `linkedin_token_background`).
 
 **content0 → google.** content0 (brand sources from Google Docs and Drive files) borrows Google like sales0: a tenant
 admin adds the link `content0 → google` on the agent-links page with `google:drive.read` (a viewer scope; Google Docs
@@ -672,6 +673,9 @@ managed on the admin page.
 | `ZER0_DELEGATION_TTL_SIGNIN` / `ZER0_DELEGATION_TTL_IDENTITY` (v1.1) | variable | `PT12H` / `PT30M` |
 | `ZER0_FIGMA_CONNECTIONS_KEY` (C.6) | secret | `ZER0_GOOGLE_CONNECTIONS_KEY`; neither set: Figma is not offered |
 | `ZER0_FIGMA_API_URL` (C.6) | variable | `https://api.figma.com` |
+| `ZER0_LINKEDIN_CONNECTIONS_KEY` (C.7) | secret | `ZER0_GOOGLE_CONNECTIONS_KEY`; neither set: LinkedIn is not offered |
+| `ZER0_LINKEDIN_VERSION` (C.7) | variable | `202511` (the `LinkedIn-Version` header) |
+| `ZER0_LINKEDIN_API_URL` / `ZER0_LINKEDIN_OAUTH_URL` (C.7) | variable | `https://api.linkedin.com` / `https://www.linkedin.com` |
 
 Assumed (v1.1): a 12-hour delegation from sign-in matches the longest agent session in use (tools0: 12 h absolute);
 a person who signs out of Zer0 everywhere or loses a role stops agent-to-agent calls at once (revocation / per-call
