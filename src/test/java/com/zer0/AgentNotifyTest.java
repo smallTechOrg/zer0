@@ -47,10 +47,13 @@ class AgentNotifyTest {
     static final String CODE0_SECRET = "c0:secret%with+special/chars-0123456789abcdef";
     static final String SALES0_SECRET = "s0-oidc-secret-1234567890-abcdefghijkl";
     static final FakeSlackServer slack;
+    static final com.zer0.support.FakeMcpServer code0Mcp;
 
     static {
         try {
             slack = new FakeSlackServer();
+            code0Mcp = new com.zer0.support.FakeMcpServer();
+            code0Mcp.code0Tools = true;
         } catch (Exception e) {
             throw new IllegalStateException(e);
         }
@@ -59,10 +62,13 @@ class AgentNotifyTest {
     @AfterAll
     static void stop() {
         slack.close();
+        code0Mcp.close();
     }
 
     @DynamicPropertySource
     static void wire(DynamicPropertyRegistry registry) {
+        registry.add("zer0.mcp.servers", () -> "code0=" + code0Mcp.url());
+        registry.add("ZER0_MCP_TOKEN_CODE0", () -> "c0-mcp-test");
         registry.add("zer0.slack.bot-token", () -> "xoxb-test");
         registry.add("zer0.slack.api-base", slack::apiBase);
         registry.add("zer0.identity.oidc-clients", () -> "code0=https://code0.smalltech.in/auth/zer0/callback;"
@@ -84,6 +90,9 @@ class AgentNotifyTest {
     OidcClients clients;
 
     @Autowired
+    com.zer0.slack.SlackHandler handler;
+
+    @Autowired
     com.zer0.slack.AgentOrigins origins;
 
     String ana;
@@ -100,6 +109,10 @@ class AgentNotifyTest {
         slack.failingChannels.clear();
         jdbc.sql("DELETE FROM conversation WHERE channel_id LIKE 'D%' OR channel_id LIKE 'C%'").update();
         jdbc.sql("DELETE FROM agent_origin").update();
+        jdbc.sql("DELETE FROM agent_notify_action").update();
+        code0Mcp.calls.clear();
+        code0Mcp.results = call -> com.zer0.support.FakeMcpServer.result(JsonParser.parseString(
+                "{\"change_id\":\"b_77\",\"plan_version\":2}").getAsJsonObject(), false);
         jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T1', 'smalltech')").update();
         owner = IdentityData.user(jdbc, "owner@smalltech.in");
         IdentityData.member(jdbc, "smalltech", owner, "owner");
@@ -651,5 +664,161 @@ class AgentNotifyTest {
         origin("b_new", "CPUB", "1.1", "UANA");
         assertThat(origins.find("code0", "b_new", "smalltech")).isPresent();
         assertThat(jdbc.sql("SELECT count(*) FROM agent_origin").query(Long.class).single()).isEqualTo(1); // pruned
+    }
+
+    // ---- the action button (approve right in Slack) ----
+
+    JsonObject needsYouWithAction(String recipient, Consumer<JsonObject> change) {
+        return body(recipient, b -> {
+            b.addProperty("kind", "needs_you");
+            b.add("demo_url", JsonNull.INSTANCE);
+            JsonObject action = new JsonObject();
+            action.addProperty("tool", "approve_repo_change");
+            action.addProperty("label", "Approve plan");
+            JsonObject args = new JsonObject();
+            args.addProperty("change_id", "b_77");
+            args.addProperty("plan_version", 2);
+            action.add("args", args);
+            b.add("action", action);
+            change.accept(b);
+        });
+    }
+
+    void editor(String userId) {
+        jdbc.sql("DELETE FROM agent_role WHERE user_id = ? AND agent = 'code0'").param(userId).update();
+        IdentityData.role(jdbc, "smalltech", userId, "code0", "editor");
+    }
+
+    JsonObject actionButton() {
+        for (var block : posts().get(0).body().getAsJsonArray("blocks")) {
+            JsonObject o = block.getAsJsonObject();
+            if ("actions".equals(o.get("type").getAsString())) {
+                for (var e : o.getAsJsonArray("elements")) {
+                    if (e.getAsJsonObject().has("value")) {
+                        return e.getAsJsonObject();
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /** A press as Slack sends it, carrying the message it was on. */
+    void press(String user, JsonObject button, JsonObject message) {
+        JsonObject payload = new JsonObject();
+        payload.addProperty("type", "block_actions");
+        JsonObject u = new JsonObject();
+        u.addProperty("id", user);
+        payload.add("user", u);
+        JsonObject team = new JsonObject();
+        team.addProperty("id", "T1");
+        payload.add("team", team);
+        JsonObject ch = new JsonObject();
+        ch.addProperty("id", message.get("channel").getAsString());
+        payload.add("channel", ch);
+        JsonObject container = new JsonObject();
+        container.addProperty("message_ts", "1999.001");
+        payload.add("container", container);
+        JsonObject m = new JsonObject();
+        m.addProperty("ts", "1999.001");
+        m.addProperty("text", message.get("text").getAsString());
+        m.add("blocks", message.get("blocks"));
+        payload.add("message", m);
+        JsonObject a = new JsonObject();
+        a.addProperty("action_id", button.get("action_id").getAsString());
+        a.addProperty("value", button.get("value").getAsString());
+        JsonArray as = new JsonArray();
+        as.add(a);
+        payload.add("actions", as);
+        handler.interaction(payload);
+    }
+
+    @Test
+    void anActionRendersAPrimaryButtonAndIsRememberedForTheReply() throws Exception {
+        assertDelivered(send(needsYouWithAction(ana, b -> {})));
+        JsonObject button = actionButton();
+        assertThat(button.get("action_id").getAsString()).isEqualTo(AgentNotifier.ACT_ACTION);
+        assertThat(button.getAsJsonObject("text").get("text").getAsString()).isEqualTo("Approve plan");
+        assertThat(button.get("style").getAsString()).isEqualTo("primary");
+        assertThat(jdbc.sql("SELECT count(*) FROM agent_notify_action WHERE status = 'PENDING'").query(Long.class)
+                .single()).isEqualTo(1);
+        var history = conversations.history(conversations.conversation("DUANA", "", true, null), 10);
+        assertThat(history.get(0).reply()).contains("code0__approve_repo_change").contains("b_77")
+                .contains("plan_version\":2");
+    }
+
+    @Test
+    void aBadOrForeignActionIs400() throws Exception {
+        List<Consumer<JsonObject>> bad = List.of(
+                b -> b.getAsJsonObject("action").addProperty("tool", "publish_repo_change"), // not allowlisted
+                b -> b.getAsJsonObject("action").addProperty("tool", "drop_everything"),
+                b -> b.getAsJsonObject("action").addProperty("label", "x".repeat(31)),
+                b -> b.getAsJsonObject("action").addProperty("label", ""),
+                b -> b.getAsJsonObject("action").add("args", new JsonArray()),
+                b -> b.getAsJsonObject("action").getAsJsonObject("args").add("n", new JsonArray()),
+                b -> b.getAsJsonObject("action").getAsJsonObject("args").addProperty("n", 1.5),
+                b -> {
+                    for (int i = 0; i < 4; i++) {
+                        b.getAsJsonObject("action").getAsJsonObject("args").addProperty("k" + i, "v");
+                    }
+                },
+                b -> b.getAsJsonObject("action").addProperty("extra", "x"),
+                b -> b.addProperty("action", "approve"),
+                b -> b.addProperty("kind", "succeeded")); // an action is for needs_you only
+        for (Consumer<JsonObject> change : bad) {
+            JsonObject b = needsYouWithAction(ana, change);
+            MockHttpServletResponse r = send(b);
+            assertThat(r.getStatus()).as(b.toString()).isEqualTo(400);
+        }
+        // Another agent's tool: sales0 is a client too, but approve_repo_change is code0's and not in sales0's registry.
+        JsonObject b = needsYouWithAction(ana, x -> x.addProperty("agent", "sales0"));
+        assertThat(send(basic("sales0", SALES0_SECRET), b.toString()).getStatus()).isEqualTo(400);
+        assertThat(slack.calls).isEmpty();
+    }
+
+    @Test
+    void theRecipientsClickRunsTheToolOnceAsThemAndTheMessageShowsWhoApproved() throws Exception {
+        editor(ana);
+        assertDelivered(send(needsYouWithAction(ana, b -> {})));
+        JsonObject message = posts().get(0).body();
+        JsonObject button = actionButton();
+        press("UANA", button, message);
+        press("UANA", button, message); // a double click
+
+        assertThat(code0Mcp.calls.stream().filter(c -> c.tool().equals("approve_repo_change"))).singleElement()
+                .satisfies(c -> {
+                    assertThat(c.arguments().get("change_id").getAsString()).isEqualTo("b_77");
+                    assertThat(c.arguments().get("plan_version").getAsInt()).isEqualTo(2);
+                    assertThat(c.identity()).isNotBlank(); // as the person who clicked
+                });
+        var updates = slack.calls("chat.update");
+        assertThat(updates).hasSize(1);
+        String blocks = updates.get(0).body().get("blocks").toString();
+        assertThat(blocks).contains("Approved by <@UANA> — code0 is making the change")
+                .doesNotContain(AgentNotifier.ACT_ACTION).contains("Answer in code0");
+        assertThat(jdbc.sql("SELECT status FROM agent_notify_action").query(String.class).single()).isEqualTo("DONE");
+    }
+
+    @Test
+    void anotherUserCannotUseTheButtonAndAnUnauthorisedRecipientKeepsIt() throws Exception {
+        editor(ana);
+        String bob = IdentityData.user(jdbc, "bob@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", bob, "member");
+        IdentityData.role(jdbc, "smalltech", bob, "code0", "editor");
+        link("T1", "UBOB", bob);
+        assertDelivered(send(needsYouWithAction(ana, b -> {})));
+        press("UBOB", actionButton(), posts().get(0).body());
+        assertThat(code0Mcp.calls.stream().filter(c -> c.tool().equals("approve_repo_change"))).isEmpty();
+        assertThat(slack.calls("chat.postEphemeral").get(0).body().get("text").getAsString())
+                .isEqualTo("Only <@UANA> can use this button.");
+        assertThat(slack.calls("chat.update")).isEmpty();
+        // The tool refuses (e.g. the plan changed): the reason is shown to the person alone and the button stays.
+        code0Mcp.results = call -> com.zer0.support.FakeMcpServer.result(JsonParser.parseString(
+                "{\"error\":\"The plan changed; ask for the new one.\"}").getAsJsonObject(), true);
+        press("UANA", actionButton(), posts().get(0).body());
+        assertThat(slack.calls("chat.postEphemeral").get(1).body().get("text").getAsString())
+                .contains("The plan changed");
+        assertThat(slack.calls("chat.update")).isEmpty();
+        assertThat(jdbc.sql("SELECT status FROM agent_notify_action").query(String.class).single()).isEqualTo("PENDING");
     }
 }

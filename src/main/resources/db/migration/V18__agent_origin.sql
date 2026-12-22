@@ -15,3 +15,20 @@ CREATE TABLE agent_origin (
     PRIMARY KEY (agent, ref, tenant)
 );
 CREATE INDEX agent_origin_created ON agent_origin (created_at);
+
+-- The one action an agent's notification may carry (e.g. code0's "Approve plan"): a tool of that agent from a Zer0-side
+-- allowlist and its small arguments, run only as the recipient who clicks the button (the button holds only this row's
+-- id). status: PENDING, RUNNING (claimed by a click), DONE. Rows older than 30 days are deleted.
+CREATE TABLE agent_notify_action (
+    id            BIGSERIAL   PRIMARY KEY,
+    agent         TEXT        NOT NULL,
+    tenant        TEXT        NOT NULL,
+    recipient_sub TEXT        NOT NULL,
+    mention_user  TEXT        NOT NULL,
+    tool          TEXT        NOT NULL,
+    args          JSONB       NOT NULL,
+    status        TEXT        NOT NULL DEFAULT 'PENDING',
+    decided_by    TEXT,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX agent_notify_action_created ON agent_notify_action (created_at);

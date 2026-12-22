@@ -103,7 +103,8 @@ final class SystemPrompt {
             out.append("  ").append("""
                     - To approve a code0 plan ("approve the code0 plan b_…"), call code0__get_status first, give the \
                     plan's summary and files in two lines, then call code0__approve_repo_change with that change_id and its \
-                    plan_version. To change the plan instead, give the change's code0 link.
+                    plan_version (an earlier code0 message in the thread may already give both: use them). To change the plan \
+                    instead, give the change's code0 link.
                     """);
         }
         if (tools.contains("code0__publish_repo_change")) {

@@ -405,7 +405,8 @@ Content-Type: application/json
 { "v": 1, "agent": "code0", "tenant": "smalltech", "recipient_sub": "u_…" | "slack:<team>:<user>",
   "kind": "needs_you" | "succeeded" | "failed", "title": "≤ 150 characters", "text": "≤ 1000 characters",
   "url": "https://…", "demo_url": "https://…" | null, "deadline_at": "2026-12-04T15:10:00Z" | null,
-  "dedupe_key": "code0:<build_id>:<event_seq>", "ref": "<build or change id>" | null }
+  "dedupe_key": "code0:<build_id>:<event_seq>", "ref": "<build or change id>" | null,
+  "action": { "tool": "approve_repo_change", "label": "Approve plan", "args": { "change_id": "b_…", "plan_version": 2 } } | null }
 ```
 
 1. **Client.** client_secret_basic exactly as `POST /oauth2/token` (form-url-encoded id and secret, compared in constant
@@ -447,6 +448,17 @@ Content-Type: application/json
    the agent. Never at the agent's request: an agent only gives the `ref`; the channel is only ever one Zer0 recorded
    from its own conversation. No `ref`, no origin, another recipient, or a failed post (`not_in_channel`,
    `channel_not_found`, archived): the DM above. Dedupe is unchanged.
+   **Action button.** `action` (only for `needs_you`; unknown keys refused) adds a primary button. `tool` must be on a
+   Zer0-side allowlist of notification-actionable tools (today `code0:approve_repo_change`) and be a tool the
+   authenticated agent itself exposes in Zer0's registry (never another agent's); `label` 1–30 plain characters;
+   `args` at most 5 entries, keys `[a-z][a-z0-9_]*`, values strings (≤200) or integers; else 400. Zer0 stores it
+   (`agent_notify_action`, V18); the button carries only that row's id. Only the notification's recipient (a `slack:`
+   sub, or the Slack account linked to the `u_` sub) may press it, anyone else is told so ephemerally; the tool runs
+   once (claimed in one statement) through Zer0's confirm-path pieces, as the person who pressed, with their own
+   identity and roles (the agent checks them again; Zer0 requires editor). On success the button is replaced by
+   "Approved by <@U> — code0 is making the change"; on a refusal the agent's reason is shown to that person only and
+   the button stays. The remembered turn names the tool and its args, so "approve it" typed in the thread also works
+   (Zer0's agent proposes `approve_repo_change`, the person confirms as usual).
 7. **Answer.** `202 {"delivered": true}` when at least one DM was sent, or for a repeat of a delivered key;
    `200 {"delivered": false, "reason": "no_slack_link" | "no_access" | "unknown_recipient"}` (the agent does not retry
    these); `503 {"delivered": false, "reason": "slack_unavailable"}` when every Slack call failed: the key is released,
@@ -480,6 +492,7 @@ is no per-client rate limit (Zer0 has no rate-limit pattern yet); dedupe and the
 | `login_state` | a Google sign-in in progress: hashed state, hashed browser binding, nonce, PKCE verifier, return path; 10 min |
 | `agent_link` (V7, v1.1) | (tenant, `source_agent`, `target_agent`) primary key, `scopes` (space-separated), `enabled`, `created_by`, `created_at`, `updated_by`, `updated_at`. No row = not allowed |
 | `delegation_grant` (V7, v1.1) | `id`, SHA-256 of the `z0d_` token, `client_id`, `user_id` (Zer0 user id = `sub`), `tenant`, `subject_jti` (unique: one delegation per subject token), `source` (`id_token` / `identity`), `created_at`, `expires_at`, `revoked_at`, `slack_user_id` (copied from the subject) |
+| `agent_notify_action` | the action of a notification button (tool, small args, recipient); 30 days (V18) |
 | `agent_origin` | (agent, ref, tenant) → Slack team, channel, thread key and asker of work Zer0 started for a person, so notifications about it reply in that thread; no message content; 30 days (V18) |
 | `agent_notification` | (agent, dedupe key) of each agent notification with tenant, sub, kind and outcome, for 24 h dedupe; no message content (V17) |
 

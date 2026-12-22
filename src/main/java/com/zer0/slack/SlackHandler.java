@@ -91,12 +91,14 @@ public class SlackHandler {
     private final ProactiveReplies proactive;
     private final TrackedItems tracked;
     private final AgentOrigins origins;
+    private final NotifyActions notifyActions;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
             AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections,
             AskerAccess access, ChannelSettings settings, AddressClassifier classifier, ChannelMessages messages,
             Backfill backfill, ChannelBriefs briefs, ChannelFeedback feedback, ProactiveReplies proactive,
-            TrackedItems tracked, AgentOrigins origins) {
+            TrackedItems tracked, AgentOrigins origins, NotifyActions notifyActions) {
+        this.notifyActions = notifyActions;
         this.origins = origins;
         this.proactive = proactive;
         this.tracked = tracked;
@@ -932,6 +934,10 @@ public class SlackHandler {
             return;
         }
         String actionId = text(action, "action_id");
+        if (AgentNotifier.ACT_ACTION.equals(actionId)) {
+            notifyAction(payload, action);
+            return;
+        }
         if (ReplyRenderer.CONFIRM_ALL.equals(actionId) || ReplyRenderer.CANCEL_ALL.equals(actionId)) {
             decideBatch(payload, action, ReplyRenderer.CONFIRM_ALL.equals(actionId));
             return;
@@ -1050,6 +1056,72 @@ public class SlackHandler {
     private static String denied(List<String> servers) {
         return "You need editor access to " + String.join(" and ", servers) + " for this. Ask a teammate who has it, "
                 + "or a Zer0 admin.";
+    }
+
+    /**
+     * The button of an agent's notification (value: the stored action's id; the payload is never trusted for what to
+     * run). Only the notification's recipient may press it; the tool runs as that person, with their own roles
+     * (the agent checks them too), once. On success the button is replaced by who used it; on refusal the reason is
+     * shown to them alone and the button stays.
+     */
+    private void notifyAction(JsonObject payload, JsonObject action) {
+        Press press = press(payload);
+        long id;
+        try {
+            id = Long.parseLong(text(action, "value"));
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (press.user() == null || press.channel() == null || notifyActions == null) {
+            return;
+        }
+        var found = notifyActions.find(id);
+        if (found.isEmpty() || "DONE".equals(found.get().status())) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), HANDLED);
+            return;
+        }
+        NotifyActions.Row row = found.get();
+        AskerAccess.Asker presser = access.resolve(press.team(), press.user());
+        boolean recipient = row.tenant().equals(presser.tenant()) && (AgentNotifier.isSlackSub(row.recipientSub())
+                ? row.recipientSub().equals("slack:" + presser.teamId() + ":" + presser.slackUserId())
+                : presser.user() != null && row.recipientSub().equals(presser.user().id()));
+        if (!recipient) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), "Only <@" + row.mentionUser()
+                    + "> can use this button.");
+            return;
+        }
+        if (!mayChange(presser, row.agent())) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), denied(List.of(row.agent())));
+            return;
+        }
+        String identity = access.identity(presser, row.agent());
+        if (!notifyActions.claim(id, press.user())) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), HANDLED);
+            return;
+        }
+        McpResultView done;
+        try {
+            done = view(agents.callDirect(row.agent(), row.tool(), row.args().deepCopy(), identity));
+        } catch (RuntimeException e) {
+            log.warn("Notification action failed: id={} error={}", id, e.getMessage());
+            notifyActions.reopen(id);
+            ephemeral(press.channel(), press.threadTs(), press.user(),
+                    "❌ " + ReplyRenderer.escape(row.agent() + " could not be reached right now."));
+            return;
+        }
+        if (done.error() != null) {
+            notifyActions.reopen(id);
+            ephemeral(press.channel(), press.threadTs(), press.user(), "❌ " + ReplyRenderer.escape(done.error()));
+            return;
+        }
+        notifyActions.done(id);
+        log.info("Notification action run: id={} agent={} tool={} by={}", id, row.agent(), row.tool(), press.user());
+        String line = AgentNotifier.doneLine(row.agent(), row.tool(), press.user());
+        JsonArray blocks = press.blocks() == null ? null : ReplyRenderer.withoutNotifyButton(press.blocks(), line);
+        Card card = new Card(press.channel(), press.messageTs(), blocks, press.text(), press.threadTs());
+        if (blocks == null || !update(card, blocks)) {
+            post(press.channel(), press.threadTs(), line);
+        }
     }
 
     /**
