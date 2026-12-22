@@ -18,6 +18,7 @@ src/main/java/com/zer0/
   slack/        SlackSignature, SlackApi (Web API over HTTP), SlackEventsController (/slack/events,
                 /slack/interactions, hold-open), AudienceBuilder, ReplyRenderer, SlackHandler,
                 AskerAccess (Slack user -> tenant, linked Zer0 user, agent roles; mints X-Zer0-Identity),
+                AgentNotifier (an agent's notification as a Slack DM: recipient checks, plain-text rendering, dedupe),
                 Addressing (Phase 6: reply / silent / 👀 rules), ChannelSettings (Phase 6: On / Quiet / Off,
                 quiet threads, intro posted)
   memory/       (Phase 8) ChannelMessages, NoiseFilter, Backfill, ChannelBriefs, ChannelFeedback, BackgroundBudget
@@ -33,10 +34,10 @@ src/main/java/com/zer0/
   web/          HealthController, AdminController (/admin/turns, /admin/feedback/summary), AuthController
                 (/login, Google callback, /logout), OidcProviderController (discovery, JWKS, authorize, token),
                 MeController (/me, invitations), SlackLinkController (/link/slack), AdminPagesController (/admin
-                pages), Html, WebAuth, SecurityHeadersFilter, AppHeadersInterceptor, StaticSite +
+                pages), AgentNotifyController (POST /api/agents/notify), Html, WebAuth, SecurityHeadersFilter, AppHeadersInterceptor, StaticSite +
                 StaticSiteController (the website), ChannelsPageController (Phase 6: /admin/t/<tenant>/channels),
                 ModelsPageController (Phase 7: /admin/models), TickController (Phase 8: POST /internal/tick)
-src/main/resources/db/migration/   Flyway V1..V7; SMA-191 adds V8..V12 (see "Slack teammate (SMA-191)")
+src/main/resources/db/migration/   Flyway V1..V16; agent notifications add V17 (see "Slack teammate (SMA-191)")
 slack/manifest.yml                 the Slack app manifest (scopes, events); pasted by hand in Slack
 web/            git submodule smallTechOrg/zer0-frontend-web: the zer0.smalltech.in website (Next.js app in web/code)
 ```
@@ -94,7 +95,7 @@ it was published from that repo to GitHub Pages; that deployment is retired once
   `/st-analytics.js`, `/icon.svg`, `/favicon.ico`, `/apple-icon.png`, `/opengraph-image`, `/sitemap.xml`,
   `/robots.txt`, `/logo*.svg`, `/send.svg`, `/google6770a8f1244f6a6a.html` (Search Console). App: `/login`,
   `/logout`, `/me`, `/me/invites/*`, `/admin/**` (pages, `/admin/turns`, `/admin/feedback/summary`),
-  `/oauth2/authorize`, `/oauth2/token`, `/.well-known/openid-configuration`, `/.well-known/jwks.json`,
+  `/oauth2/authorize`, `/oauth2/token`, `/api/agents/notify`, `/.well-known/openid-configuration`, `/.well-known/jwks.json`,
   `/auth/google/callback`, `/link/slack`, `/slack/events`, `/slack/interactions`, `/health`, `/error`. No actuator.
   The only shared path is `/` (handled as above). A GET on a POST-only app path gets the site's 404.
 - **Headers:** every response: `X-Content-Type-Options: nosniff`, HSTS on HTTPS (`SecurityHeadersFilter`). App
@@ -103,6 +104,12 @@ it was published from that repo to GitHub Pages; that deployment is retired once
   (no CSP, framable). Cache: `/_next/static/**` one year, immutable (content-hashed names); pages (`.html`, `.txt`)
   60 s; other files 10 minutes (as GitHub Pages); the 404 page `no-cache`. `Last-Modified` and 304s; gzip
   (`server.compression`).
+
+## Agent notifications
+
+Agents registered as OIDC clients (code0 first) send `POST /api/agents/notify` with their client credentials; Zer0
+checks the recipient's membership and role, and sends a Slack DM to their linked Slack account(s). Contract, checks,
+rendering and dedupe: `spec/identity.md` ("Agent notifications").
 
 ## Admin endpoints (read-only)
 
