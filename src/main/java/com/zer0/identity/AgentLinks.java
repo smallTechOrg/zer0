@@ -47,9 +47,12 @@ public class AgentLinks {
 
     private final com.zer0.connections.GoogleWorkspace workspace;
 
+    private final com.zer0.connections.FigmaConnections figma;
+
     public AgentLinks(JdbcClient jdbc, Zer0Properties props, com.zer0.agents.Agents registry,
             com.zer0.connections.GitHubSettings github, com.zer0.connections.GoogleConnections googleConnections,
-            com.zer0.connections.GoogleWorkspace workspace) {
+            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.FigmaConnections figma) {
+        this.figma = figma;
         this.googleConnections = googleConnections;
         this.workspace = workspace;
         this.registry = registry;
@@ -71,6 +74,10 @@ public class AgentLinks {
         if ((googleConnections != null && googleConnections.configured())
                 || (workspace != null && workspace.configured())) {
             out.put(com.zer0.connections.GoogleLending.TARGET, com.zer0.connections.GoogleLending.SCOPES);
+        }
+        // Plus figma (C.6) when Figma connections can be stored (a connections key is set).
+        if (figma != null && figma.configured()) {
+            out.put(com.zer0.connections.FigmaLending.TARGET, com.zer0.connections.FigmaLending.SCOPES);
         }
         return out;
     }

@@ -54,7 +54,14 @@ public class ConnectionsPageController {
             Map.entry("workspace-off", "Google Workspace access is off. Agents can no longer act as people in your Workspace."),
             Map.entry("workspace-domain", "Set the organisation's Google domain first, and check while signed in with an email in "
                     + "that domain."),
-            Map.entry("workspace-error", "Zer0 could not reach Google or sign for its Workspace account. Try again."));
+            Map.entry("workspace-error", "Zer0 could not reach Google or sign for its Workspace account. Try again."),
+            Map.entry("figma-connected", "Figma is connected. Agents with a link to figma can now read through it."),
+            Map.entry("figma-removed", "Figma is disconnected. Agents can no longer borrow Figma access. To stop the token "
+                    + "in Figma too, revoke it in Figma's settings."),
+            Map.entry("figma-empty", "Paste a Figma personal access token first. Nothing changed."),
+            Map.entry("figma-rejected", "Figma did not accept that token (check it is complete, not expired, and has the "
+                    + "current_user:read scope). Nothing changed."),
+            Map.entry("figma-error", "Figma could not be reached. Try again. Nothing changed."));
 
     private final WebAuth auth;
     private final Directory directory;
@@ -62,12 +69,14 @@ public class ConnectionsPageController {
     private final GitHubApp github;
     private final Clock clock;
     private com.zer0.connections.GoogleWorkspace workspace;
+    private com.zer0.connections.FigmaConnections figma;
 
     @Autowired
     public ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
-            com.zer0.connections.GoogleWorkspace workspace) {
+            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.FigmaConnections figma) {
         this(auth, directory, connections, github, Clock.systemUTC());
         this.workspace = workspace;
+        this.figma = figma;
     }
 
     ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
@@ -134,6 +143,7 @@ public class ConnectionsPageController {
                 + "repositories). Write scopes work only for people with the editor role on that agent. Each token "
                 + "lasts at most an hour.</p>");
         workspaceSection(b, base, t, s);
+        figmaSection(b, base, tenant, s);
         return Html.page(HttpStatus.OK, "Connections · " + t.name(), b.toString(), Html.nav(true));
     }
 
@@ -177,6 +187,47 @@ public class ConnectionsPageController {
                 + "at most an hour.</p>");
     }
 
+    /**
+     * C.6: the tenant's Figma connection, a personal access token the admin pastes (no Figma OAuth app yet). The token
+     * is never shown again; the page shows only the Figma account it belongs to.
+     */
+    private void figmaSection(StringBuilder b, String base, String tenant, WebSessions.Session s) {
+        b.append("<h2>Figma</h2>");
+        if (figma == null || !figma.configured()) {
+            b.append("<p>Zer0's Figma connection is not set up on this server (no connections key).</p>");
+            return;
+        }
+        Optional<com.zer0.connections.FigmaConnections.Connection> c = figma.find(tenant);
+        if (c.isPresent()) {
+            b.append("<p>Connected as <b>").append(Html.e(c.get().account() == null ? "an unnamed Figma account"
+                    : c.get().account())).append("</b>, by ")
+                    .append(Html.e(c.get().connectedByEmail() == null ? "-" : c.get().connectedByEmail()))
+                    .append(c.get().connectedAt() == null ? "" : ", " + Html.e(WHEN.format(c.get().connectedAt()
+                            .atZoneSameInstant(ZoneOffset.UTC))))
+                    .append(c.get().lastUsedAt() == null ? "" : ". Last lent " + Html.e(WHEN.format(c.get().lastUsedAt()
+                            .atZoneSameInstant(ZoneOffset.UTC))))
+                    .append(".</p>");
+        } else {
+            b.append("<p>Not connected. Agents read your Figma files through a personal access token you paste here "
+                    + "(Figma › Settings › Security › Personal access tokens). Give it read scopes only: "
+                    + "current_user:read, file_content:read, file_metadata:read and library_content:read "
+                    + "(file_variables:read too on Figma Enterprise). It reaches the files its owner can see.</p>");
+        }
+        b.append("<form method=\"post\" action=\"").append(base).append("/connections\">").append(Html.csrf(s))
+                .append("<input type=\"hidden\" name=\"action\" value=\"figma-save\">")
+                .append("<label>Personal access token <input type=\"password\" name=\"figma_token\" autocomplete=\"off\" "
+                        + "maxlength=\"512\" required></label> <button>")
+                .append(c.isPresent() ? "Replace token" : "Connect Figma").append("</button></form>");
+        if (c.isPresent()) {
+            b.append("<form method=\"post\" action=\"").append(base).append("/connections\">").append(Html.csrf(s))
+                    .append("<input type=\"hidden\" name=\"action\" value=\"figma-remove\"><button>Remove</button></form>");
+        }
+        b.append("<p class=\"note\">Agents borrow Figma through Zer0, never with their own keys: enable an agent link to "
+                + "<b>figma</b> on <a href=\"").append(base).append("/agent-links\">Agent links</a> with figma:read. "
+                + "Zer0 checks the token with Figma when you save it and again at most every 10 minutes while lending "
+                + "it; agents ask again every hour.</p>");
+    }
+
     @PostMapping("/admin/t/{tenant}/connections")
     public ResponseEntity<String> change(@PathVariable String tenant, @RequestParam MultiValueMap<String, String> form,
             HttpServletRequest request) {
@@ -206,6 +257,18 @@ public class ConnectionsPageController {
         if (workspace != null && "workspace-off".equals(action)) {
             workspace.turnOff(tenant, session.get().user().id());
             return back(tenant, "workspace-off");
+        }
+        if (figma != null && figma.configured() && "figma-save".equals(action)) {
+            return back(tenant, switch (figma.save(tenant, form.getFirst("figma_token"), session.get().user().id())) {
+                case DONE -> "figma-connected";
+                case EMPTY -> "figma-empty";
+                case REJECTED -> "figma-rejected";
+                case UNREACHABLE -> "figma-error";
+            });
+        }
+        if (figma != null && "figma-remove".equals(action)) {
+            figma.disconnect(tenant, session.get().user().id());
+            return back(tenant, "figma-removed");
         }
         if ("disconnect".equals(action)) {
             connections.find(tenant, Connections.GITHUB).ifPresent(c -> {

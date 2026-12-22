@@ -78,6 +78,11 @@ zer0:
   # (base64 of 32 random bytes). Secret: Secret Manager zer0-google-connections-key. Unset = Google is not offered.
   google-connections:
     key: ${ZER0_GOOGLE_CONNECTIONS_KEY:}
+  # C.6: the tenant's Figma connection (a personal access token an admin pastes on the connections page), stored
+  # encrypted with this key (base64 of 32 random bytes); by default the Google connections key. Unset = no Figma.
+  figma:
+    connections-key: ${ZER0_FIGMA_CONNECTIONS_KEY:${zer0.google-connections.key:}}
+    api-url: ${ZER0_FIGMA_API_URL:https://api.figma.com}
   # SMA-190: Zer0's own Google Workspace delegation identity (keyless; zer0-run signs JWTs for it). Each tenant's
   # Workspace admin approves the client ID once in the Google Admin console. Unset = no Workspace access.
   google-workspace:
