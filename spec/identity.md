@@ -211,6 +211,53 @@ repositories; separate because it can also delete them). The GitHub App must hol
 connected for <tenant>…", `invalid_scope` "… can only read on GitHub …", `temporarily_unavailable` when GitHub
 fails). Zer0 caches installation tokens per permission set until 10 minutes before they expire.
 
+### C.6 Borrowed connections: Figma (content0)
+
+Same shape as C.5: Zer0 holds one Figma connection per tenant and lends it; agents keep no Figma keys. First user:
+content0 (brand setup reads a design file's styles and frames' text).
+
+> **Assumed (owner decision, 2026-12-22):** the connection is a Figma **personal access token** that a tenant owner
+> or admin pastes on `/admin/t/<tenant>/connections`; there is no Figma OAuth app for now. OAuth can come later
+> behind the same contract (same audience, scope and answer; only `figma_header` changes to `Authorization`).
+
+- **Connect.** The admin pastes the token in the Figma section of the connections page ("Save" stores or replaces
+  it, "Remove" deletes it). Zer0 checks it once with Figma (`GET https://api.figma.com/v1/me`, header
+  `X-Figma-Token`); a token Figma refuses is not stored. The Figma account (the token owner's email, else handle) is
+  shown on the page and returned to agents.
+- **Storage.** V17 `figma_connection(tenant)`: the token encrypted with AES-256-GCM, associated data
+  `figma_connection:<tenant>`, under `ZER0_FIGMA_CONNECTIONS_KEY`, which falls back to `ZER0_GOOGLE_CONNECTIONS_KEY`
+  (one connections key in production; the associated data keeps the two kinds apart). Without a key, Figma is not
+  offered. Every change writes `connection_change tenant provider=figma before after by`; never the token.
+- **Scope on links** (target `figma`): `figma:read` only, which needs the viewer role on the calling agent. A
+  personal access token reaches what its owner can see in Figma; Zer0 cannot narrow it, so `figma:read` is enforced
+  by the agent link and by the token the admin stores (Figma lets a token be created with read scopes only; the
+  page asks for one).
+- **Lending.** The exchange of C.1 with `requested_token_type` = `urn:ietf:params:oauth:token-type:access_token`,
+  `audience` = `figma`, `scope` = `figma:read`. `audience` `figma` gives only an access token. Zer0 issues it only if
+  the subject is valid, the person has a role (≥ viewer) on the calling agent, the tenant admin has enabled the agent
+  link (caller → `figma`) with `figma:read`, and the tenant has connected Figma. Response (200):
+
+  | field | value |
+  |---|---|
+  | `access_token` | the stored Figma token |
+  | `issued_token_type` | `urn:ietf:params:oauth:token-type:access_token` |
+  | `token_type` | `Bearer` |
+  | `expires_in` | `3600`: a lease, not Figma's expiry. The agent asks again after it instead of keeping the token, so removing the connection or the link takes effect within the hour |
+  | `scope` | `figma:read` |
+  | `figma_account` | the Figma account's email, else its handle, else `null` |
+  | `figma_header` | the HTTP header to send the token in: `X-Figma-Token` for a personal access token |
+
+  Errors as in C.1: `invalid_target` ("Figma is not connected for <tenant>. Ask a Zer0 admin to connect it at
+  …/connections."; also a missing or disabled link, and a stored token Figma no longer accepts), `invalid_scope` (a
+  scope other than `figma:read`, or one the link does not allow), `temporarily_unavailable` (Figma could not be
+  reached while re-checking the token). Zer0 re-checks the stored token with Figma at most every 10 minutes per
+  tenant. Each exchange logs `reason=figma_token` (or `figma_token_background`).
+- **Background jobs.** As E.4: `subject_token=<email>`, `subject_token_type=urn:zer0:params:oauth:token-type:mailbox`,
+  `requested_token_type=…:access_token`, `audience=figma`, `scope=figma:read`. The email names a person in exactly one
+  tenant whose verified Google domain is the email's domain, who is a member there and holds a role on the calling
+  agent; the link and connection rules are the same. The person selects the tenant and whose role allows the call; the
+  token lent is the tenant's.
+
 ### Testing without Zer0 (v1.1)
 
 The fake issuer also serves the token-exchange grant and revocation, and covers: delegation from ID token (12 h) and
@@ -308,8 +355,12 @@ token exchange, authenticated with the agent's client secret, with `subject_toke
 - Workspace access covers them (else their own `/me` connection, as for a person asking).
 
 **Decided (Sai, 2026-12-17):** background jobs ask Zer0, and Zer0 decides. Who an agent may act as is who has a role
-on it in Zer0: removing someone's role stops it at once. A mailbox subject gives nothing but a Google access token. Each
-exchange logs `reason=google_token_background`.
+on it in Zer0: removing someone's role stops it at once. A mailbox subject gives nothing but a Google access token
+or (C.6) the tenant's Figma token. Each exchange logs `reason=google_token_background` (`figma_token_background`).
+
+**content0 → google.** content0 (brand sources from Google Docs and Drive files) borrows Google like sales0: a tenant
+admin adds the link `content0 → google` on the agent-links page with `google:drive.read` (a viewer scope; Google Docs
+are read through Drive's export, so no separate Docs scope is needed). Person and background subjects both work.
 
 ### Choices within the contract
 
@@ -544,6 +595,8 @@ managed on the admin page.
 | `ZER0_OIDC_SECRET_<NAME>` | secret | none (admin page) |
 | `ZER0_AGENT_LINK_SCOPES` (v1.1) | variable | `inbox0=inbox0:invoices.read` (format `agent=scope scope;agent2=…`): the scopes each target agent offers on the agent-links page |
 | `ZER0_DELEGATION_TTL_SIGNIN` / `ZER0_DELEGATION_TTL_IDENTITY` (v1.1) | variable | `PT12H` / `PT30M` |
+| `ZER0_FIGMA_CONNECTIONS_KEY` (C.6) | secret | `ZER0_GOOGLE_CONNECTIONS_KEY`; neither set: Figma is not offered |
+| `ZER0_FIGMA_API_URL` (C.6) | variable | `https://api.figma.com` |
 
 Assumed (v1.1): a 12-hour delegation from sign-in matches the longest agent session in use (tools0: 12 h absolute);
 a person who signs out of Zer0 everywhere or loses a role stops agent-to-agent calls at once (revocation / per-call
