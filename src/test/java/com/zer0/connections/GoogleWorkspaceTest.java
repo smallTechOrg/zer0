@@ -34,7 +34,9 @@ import org.springframework.test.web.servlet.MockMvc;
  * tenant's domain). Nobody else connects anything.
  */
 @SpringBootTest(properties = {
-        "zer0.identity.oidc-clients=tools0=https://tools0.example/auth/zer0/callback",
+        "zer0.identity.oidc-clients=tools0=https://tools0.example/auth/zer0/callback;"
+                + "content0=https://content0.example/auth/zer0/callback",
+        "ZER0_OIDC_SECRET_CONTENT0=" + GoogleWorkspaceTest.CONTENT0_SECRET,
         "zer0.mcp.servers=tools0=http://127.0.0.1:1/mcp",
         "ZER0_OIDC_SECRET_TOOLS0=" + GoogleWorkspaceTest.TOOLS0_SECRET,
         "zer0.google-workspace.service-account=zer0-workspace@test.iam.gserviceaccount.com",
@@ -44,6 +46,8 @@ import org.springframework.test.web.servlet.MockMvc;
 class GoogleWorkspaceTest {
 
     static final String TOOLS0_SECRET = "t0-oidc-secret-1234567890-abcdefghijklmn";
+    static final String CONTENT0_SECRET = "c0-content0-secret-1234567890-abcdefghij";
+    static final String DRIVE_READ = "https://www.googleapis.com/auth/drive.readonly";
     static final String GMAIL_READ = "https://www.googleapis.com/auth/gmail.readonly";
     static final String DRIVE = "https://www.googleapis.com/auth/drive";
     static final FakeGoogle GOOGLE = start();
@@ -263,6 +267,46 @@ class GoogleWorkspaceTest {
         assertThat(json(borrowMailbox("ana@smalltech.in", "github:read", "github")).get("error").getAsString())
                 .isEqualTo("invalid_request");
         assertThat(GOOGLE.delegatedAs).noneMatch(d -> d.startsWith("bob@") || d.startsWith("carl@"));
+    }
+
+    /** content0 borrows Drive read (Google Docs and Drive files as brand sources) the way sales0 borrows Gmail. */
+    MockHttpServletResponse borrowAsContent0(String subject, String subjectType, String scope) throws Exception {
+        String basic = "Basic " + Base64.getEncoder().encodeToString(("content0:" + CONTENT0_SECRET)
+                .getBytes(StandardCharsets.UTF_8));
+        return mvc.perform(post("/oauth2/token").contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .header("Authorization", basic).param("grant_type", TokenExchange.GRANT_TYPE)
+                .param("subject_token", subject).param("subject_token_type", subjectType)
+                .param("requested_token_type", TokenExchange.TYPE_ACCESS_TOKEN).param("audience", "google")
+                .param("scope", scope)).andReturn().getResponse();
+    }
+
+    @Test
+    void content0ReadsDriveForAViewerAndForItsBackgroundJobsOnceItsLinkIsEnabled() throws Exception {
+        GOOGLE.approvedScopes.add(DRIVE_READ);
+        check();
+        IdentityData.role(jdbc, "smalltech", ana, "content0", "viewer");
+        String identity = tokens.forAgentCall("content0", directory.user(ana).orElseThrow(), "smalltech", "viewer",
+                "U0SLACK");
+        MockHttpServletResponse noLink = borrowAsContent0(identity, TokenExchange.TYPE_JWT, "google:drive.read");
+        assertThat(json(noLink).get("error_description").getAsString())
+                .contains("content0 is not allowed to use Google");
+
+        jdbc.sql("INSERT INTO agent_link (tenant, source_agent, target_agent, scopes, enabled) VALUES "
+                + "('smalltech', 'content0', 'google', 'google:drive.read', true)").update();
+        String identity2 = tokens.forAgentCall("content0", directory.user(ana).orElseThrow(), "smalltech", "viewer",
+                "U0SLACK");
+        MockHttpServletResponse r = borrowAsContent0(identity2, TokenExchange.TYPE_JWT, "google:drive.read");
+        assertThat(r.getStatus()).isEqualTo(200);
+        assertThat(json(r).get("google_email").getAsString()).isEqualTo("ana@smalltech.in");
+        assertThat(GOOGLE.delegatedAs).contains("ana@smalltech.in " + DRIVE_READ);
+
+        MockHttpServletResponse background = borrowAsContent0("ana@smalltech.in", TokenExchange.TYPE_MAILBOX,
+                "google:drive.read");
+        assertThat(background.getStatus()).isEqualTo(200);
+        assertThat(json(background).get("scope").getAsString()).isEqualTo("google:drive.read");
+        // Changing Drive is not on content0's link.
+        assertThat(json(borrowAsContent0("ana@smalltech.in", TokenExchange.TYPE_MAILBOX, "google:drive"))
+                .get("error").getAsString()).isEqualTo("invalid_scope");
     }
 
     @Test
