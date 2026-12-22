@@ -15,8 +15,18 @@ public class MeController {
 
     private final WebAuth auth;
     private final Directory directory;
+    private final com.zer0.claude.ClaudeAccess claude;
+    private final com.zer0.connections.GoogleConnections google;
+    private final GoogleConnectController googleConnect;
+    private final com.zer0.connections.GoogleWorkspace workspace;
 
-    public MeController(WebAuth auth, Directory directory) {
+    public MeController(WebAuth auth, Directory directory, com.zer0.claude.ClaudeAccess claude,
+            com.zer0.connections.GoogleConnections google, GoogleConnectController googleConnect,
+            com.zer0.connections.GoogleWorkspace workspace) {
+        this.workspace = workspace;
+        this.google = google;
+        this.googleConnect = googleConnect;
+        this.claude = claude;
         this.auth = auth;
         this.directory = directory;
     }
@@ -43,6 +53,24 @@ public class MeController {
             directory.cancelInvite(tenant, user.email());
         } else {
             return Html.page(HttpStatus.NOT_FOUND, "Not found", "<p>Not found.</p>");
+        }
+        return ResponseEntity.status(HttpStatus.SEE_OTHER).location(java.net.URI.create("/me")).body("");
+    }
+
+    /** SMA-225: disconnects one of the person's Claude connections. */
+    @org.springframework.web.bind.annotation.PostMapping("/me/claude/disconnect")
+    public ResponseEntity<String> disconnect(
+            @org.springframework.web.bind.annotation.RequestParam(name = "grant", required = false) String grant,
+            @org.springframework.web.bind.annotation.RequestParam(name = com.zer0.identity.WebSessions.CSRF_FIELD,
+                    required = false) String csrf, HttpServletRequest request) {
+        var session = auth.session(request);
+        if (session.isEmpty() || !com.zer0.identity.WebSessions.csrfValid(session.get(), csrf) || grant == null) {
+            return Html.page(HttpStatus.FORBIDDEN, "Not allowed",
+                    "<p class=\"err\">Your session or this form has expired. Reload My access and try again.</p>");
+        }
+        if (claude.revoke(grant, session.get().user().id())) {
+            org.slf4j.LoggerFactory.getLogger(MeController.class).info("User {} disconnected Claude grant {}",
+                    session.get().user().id(), grant);
         }
         return ResponseEntity.status(HttpStatus.SEE_OTHER).location(java.net.URI.create("/me")).body("");
     }
@@ -106,7 +134,83 @@ public class MeController {
             }
             body.append("</table>");
         }
+        if (google.configured() && !memberships.isEmpty()) {
+            googleSection(body, user, memberships, session.get());
+        }
+        var grants = claude.grants(user.id());
+        body.append("<h2>Claude</h2>");
+        if (grants.isEmpty()) {
+            body.append("<p>No Claude connection. Add the connector <code>/mcp</code> of this site in Claude to use "
+                    + "Zer0's agents there (your organisation's admin must allow it).</p>");
+        } else {
+            body.append("<table><tr><th>App</th><th>Organisation</th><th>Connected</th><th>Last used</th><th></th></tr>");
+            for (var g : grants) {
+                body.append("<tr><td>").append(Html.e(g.clientName())).append("</td><td>").append(Html.e(g.tenant()))
+                        .append("</td><td>").append(Html.e(String.valueOf(g.createdAt().toLocalDate())))
+                        .append("</td><td>").append(g.lastUsedAt() == null ? "-"
+                                : Html.e(g.lastUsedAt().withNano(0).toLocalDateTime().toString().replace('T', ' ')))
+                        .append("</td><td><form class=\"inline\" method=\"post\" action=\"/me/claude/disconnect\">")
+                        .append(Html.csrf(session.get())).append("<input type=\"hidden\" name=\"grant\" value=\"")
+                        .append(Html.e(g.id())).append("\"><button>Disconnect</button></form></td></tr>");
+            }
+            body.append("</table>");
+        }
         boolean admin = memberships.stream().anyMatch(m -> Roles.manages(m.tenantRole()));
         return Html.page(HttpStatus.OK, "My access", body.toString(), Html.nav(admin));
+    }
+
+    /**
+     * SMA-190: per organisation, the person's Google connection for agents: what agents may do with it, and a
+     * connect, reconnect (when agents now use more than was granted) or disconnect control.
+     */
+    private void googleSection(StringBuilder body, Directory.AppUser user, java.util.List<Directory.Membership> ms,
+            com.zer0.identity.WebSessions.Session session) {
+        StringBuilder rows = new StringBuilder();
+        for (Directory.Membership m : ms) {
+            java.util.List<String> wanted = googleConnect.wanted(m.tenant());
+            var c = google.find(m.tenant(), user.id());
+            String domain = directory.tenant(m.tenant()).map(Directory.Tenant::googleDomain).orElse(null);
+            if (c.isEmpty() && (wanted.isEmpty() || workspace.covers(m.tenant(), domain, user.email()))) {
+                continue; // nothing to connect, or the organisation's Workspace access already covers this person
+            }
+            String connectLink = "/me/google/connect?tenant=" + java.net.URLEncoder.encode(m.tenant(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            rows.append("<tr><td>").append(Html.e(m.tenantName())).append("</td><td>");
+            if (c.isPresent()) {
+                rows.append(Html.e(c.get().googleEmail())).append("<br><span class=\"note\">since ")
+                        .append(Html.e(String.valueOf(c.get().connectedAt().toLocalDate()))).append("</span>");
+            } else {
+                rows.append("not connected");
+            }
+            java.util.List<String> granted = c.map(com.zer0.connections.GoogleConnections.Connection::zer0Scopes)
+                    .orElse(java.util.List.of());
+            java.util.List<String> shown = c.isPresent() ? granted : wanted;
+            rows.append("</td><td>").append(shown.stream()
+                    .map(sc -> Html.e(com.zer0.connections.GoogleLending.LABELS.getOrDefault(sc, sc)))
+                    .collect(java.util.stream.Collectors.joining("<br>"))).append("</td><td>");
+            java.util.List<String> missing = wanted.stream().filter(w -> !granted.contains(w)).toList();
+            if (c.isEmpty()) {
+                rows.append("<a href=\"").append(Html.e(connectLink)).append("\"><b>Connect Google</b></a>");
+            } else {
+                if (!missing.isEmpty()) {
+                    rows.append("<a href=\"").append(Html.e(connectLink))
+                            .append("\"><b>Allow more</b></a> <span class=\"note\">agents now also want to ")
+                            .append(Html.e(missing.stream().map(sc -> com.zer0.connections.GoogleLending.LABELS
+                                    .getOrDefault(sc, sc)).collect(java.util.stream.Collectors.joining(", "))))
+                            .append("</span> ");
+                }
+                rows.append("<form class=\"inline\" method=\"post\" action=\"/me/google/disconnect\">")
+                        .append(Html.csrf(session)).append("<input type=\"hidden\" name=\"tenant\" value=\"")
+                        .append(Html.e(m.tenant())).append("\"><button>Disconnect</button></form>");
+            }
+            rows.append("</td></tr>");
+        }
+        if (rows.isEmpty()) {
+            return; // no organisation has agents that use Google, and nothing is connected
+        }
+        body.append("<h2 id=\"google\">Google</h2><p>Agents act on your Gmail, Drive or Calendar only through this "
+                + "connection, only for what their link allows, and only when you ask them.</p>")
+                .append("<table><tr><th>Organisation</th><th>Connection</th><th>Agents may</th><th></th></tr>")
+                .append(rows).append("</table>");
     }
 }

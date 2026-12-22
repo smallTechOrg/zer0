@@ -35,9 +35,11 @@ public class Directory {
     public record SlackLink(String teamId, String slackUserId, String tenant) {}
 
     private final JdbcClient jdbc;
+    private final Delegations delegations;
 
-    public Directory(JdbcClient jdbc) {
+    public Directory(JdbcClient jdbc, Delegations delegations) {
         this.jdbc = jdbc;
+        this.delegations = delegations;
     }
 
     // ---- tenants ----
@@ -260,10 +262,14 @@ public class Directory {
                 .param(tenant).param(userId).update();
     }
 
-    /** Removes the member and remembers their email as removed from this tenant (see {@link #removedEmail}). */
+    /**
+     * Removes the member, revokes their delegations in this tenant (contract v1.1 C.2) and remembers their email as
+     * removed from this tenant (see {@link #removedEmail}).
+     */
     @Transactional
     public void removeMember(String tenant, String userId) {
         jdbc.sql("DELETE FROM membership WHERE tenant = ? AND user_id = ?").param(tenant).param(userId).update();
+        delegations.revokeAll(userId, tenant);
         jdbc.sql("""
                 INSERT INTO tenant_removed_email (tenant, email) SELECT ?, lower(email) FROM app_user WHERE id = ?
                 ON CONFLICT (tenant, email) DO UPDATE SET removed_at = now()""").param(tenant).param(userId).update();

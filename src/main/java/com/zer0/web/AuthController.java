@@ -32,8 +32,11 @@ public class AuthController {
     private final SignInService signIn;
     private final WebSessions sessions;
     private final Directory directory;
+    private final GoogleConnectController connect;
 
-    public AuthController(GoogleSignIn google, SignInService signIn, WebSessions sessions, Directory directory) {
+    public AuthController(GoogleSignIn google, SignInService signIn, WebSessions sessions, Directory directory,
+            GoogleConnectController connect) {
+        this.connect = connect;
         this.google = google;
         this.signIn = signIn;
         this.sessions = sessions;
@@ -44,9 +47,13 @@ public class AuthController {
 
     @GetMapping("/login")
     public ResponseEntity<String> login(@RequestParam(name = "return_to", required = false) String returnTo,
+            @RequestParam(name = "prompt", required = false) String prompt,
             HttpServletRequest request, HttpServletResponse response) {
         String target = WebSessions.safeReturnTo(returnTo);
-        if (sessions.current(request).isPresent()) {
+        // prompt=select_account (or login): always ask Google which account, even with a Zer0 session. The old
+        // session stays until the callback succeeds; then it is replaced by the new person's session.
+        boolean askGoogle = "select_account".equals(prompt) || "login".equals(prompt);
+        if (!askGoogle && sessions.current(request).isPresent()) {
             return Html.redirect(target);
         }
         if (!google.configured()) {
@@ -68,6 +75,10 @@ public class AuthController {
         Optional<WebSessions.LoginState> login = sessions.finishLogin(request, response, state);
         if (login.isEmpty()) {
             return failed(HttpStatus.BAD_REQUEST, "This sign-in link is not valid any more. Please start again.");
+        }
+        if (login.get().purpose() != null && login.get().purpose().startsWith(GoogleConnectController.PURPOSE)) {
+            // SMA-190: back from connecting Google for agents, not a sign-in.
+            return connect.finish(login.get(), code, error, request);
         }
         if (error != null || code == null || code.isBlank()) {
             return failed(HttpStatus.BAD_REQUEST, "Google sign-in was cancelled or refused.");
@@ -98,7 +109,8 @@ public class AuthController {
         boolean admin = directory.memberships(session.get().user().id()).stream()
                 .anyMatch(m -> Roles.manages(m.tenantRole()));
         return Html.page(HttpStatus.OK, "Sign out", "<p>Signed in as " + Html.e(session.get().user().email())
-                + ". Signing out of Zer0 does not end the sessions each agent keeps.</p>"
+                + ". Signing out of Zer0 does not end the sessions each agent keeps, but it stops agents from calling "
+                + "other agents for you until you sign in to them again.</p>"
                 + "<form method=\"post\" action=\"/logout\">" + Html.csrf(session.get())
                 + "<button type=\"submit\">Sign out of Zer0</button></form>", Html.nav(admin));
     }
@@ -111,6 +123,7 @@ public class AuthController {
             return Html.page(HttpStatus.FORBIDDEN, "Not signed out", "<p class=\"err\">The form expired. "
                     + "<a href=\"/logout\">Try again</a>.</p>");
         }
+        session.ifPresent(s -> signIn.signOutEverywhere(s.user().id()));
         sessions.destroy(request, response);
         return Html.page(HttpStatus.OK, "Signed out", "<p>You are signed out of Zer0.</p>"
                 + "<p><a href=\"/login\">Sign in again</a></p>");

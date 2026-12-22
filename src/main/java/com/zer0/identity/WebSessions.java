@@ -30,7 +30,13 @@ public class WebSessions {
     public record Session(AppUser user, String csrf) {}
 
     /** A Google sign-in in progress. */
-    public record LoginState(String nonce, String codeVerifier, String returnTo) {}
+    /** A Google round trip in progress. {@code purpose}: null for a sign-in, {@code google_connect:<tenant>} (SMA-190). */
+    public record LoginState(String nonce, String codeVerifier, String returnTo, String purpose) {
+
+        public LoginState(String nonce, String codeVerifier, String returnTo) {
+            this(nonce, codeVerifier, returnTo, null);
+        }
+    }
 
     private final JdbcClient jdbc;
     private final Directory directory;
@@ -94,10 +100,11 @@ public class WebSessions {
         String browser = Secrets.token(24);
         jdbc.sql("DELETE FROM login_state WHERE expires_at < now()").update();
         jdbc.sql("""
-                INSERT INTO login_state (state_hash, browser_hash, nonce, code_verifier, return_to, expires_at)
-                VALUES (?, ?, ?, ?, ?, ?)""")
+                INSERT INTO login_state (state_hash, browser_hash, nonce, code_verifier, return_to, expires_at, purpose)
+                VALUES (?, ?, ?, ?, ?, ?, ?)""")
                 .param(Secrets.sha256(state)).param(Secrets.sha256(browser)).param(login.nonce())
                 .param(login.codeVerifier()).param(login.returnTo()).param(OffsetDateTime.now().plus(LOGIN_LIFETIME))
+                .param(login.purpose())
                 .update();
         setCookie(response, LOGIN_COOKIE, browser, LOGIN_LIFETIME);
     }
@@ -113,7 +120,7 @@ public class WebSessions {
         }
         var row = jdbc.sql("""
                 DELETE FROM login_state WHERE state_hash = ?
-                RETURNING browser_hash, nonce, code_verifier, return_to, expires_at > now() AS live""")
+                RETURNING browser_hash, nonce, code_verifier, return_to, purpose, expires_at > now() AS live""")
                 .param(Secrets.sha256(state)).query().listOfRows();
         if (row.isEmpty() || browser == null) {
             return Optional.empty();
@@ -124,7 +131,7 @@ public class WebSessions {
             return Optional.empty();
         }
         return Optional.of(new LoginState((String) r.get("nonce"), (String) r.get("code_verifier"),
-                (String) r.get("return_to")));
+                (String) r.get("return_to"), (String) r.get("purpose")));
     }
 
     // ---- helpers ----

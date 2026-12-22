@@ -19,8 +19,9 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
- * The agents registered as OIDC clients (client_id = agent name). From ZER0_OIDC_CLIENTS
- * ({@code name=uri[ uri...];name=...}, secrets in ZER0_OIDC_SECRET_&lt;NAME&gt;) at start, and from the admin page.
+ * The agents registered as OIDC clients (client_id = agent name). From the agent registry (agents.json) and
+ * ZER0_OIDC_CLIENTS ({@code name=uri[ uri...];name=...}) at start, secrets in ZER0_OIDC_SECRET_&lt;NAME&gt;, and from
+ * the admin page.
  * Only a SHA-256 of each secret is stored; a secret generated on the admin page is shown once.
  */
 @Component
@@ -48,16 +49,30 @@ public class OidcClients {
     private final Zer0Properties.Identity settings;
     private final Environment env;
 
-    public OidcClients(JdbcClient jdbc, Zer0Properties props, Environment env) {
+    private final com.zer0.agents.Agents registry;
+
+    public OidcClients(JdbcClient jdbc, Zer0Properties props, Environment env, com.zer0.agents.Agents registry) {
+        this.registry = registry;
         this.jdbc = jdbc;
         this.settings = props.identity();
         this.env = env;
     }
 
-    /** Applies ZER0_OIDC_CLIENTS and the ZER0_OIDC_SECRET_* values to the registry. */
+    /**
+     * Applies the agent registry's redirect URIs, then ZER0_OIDC_CLIENTS (adds or overrides, for local runs), and the
+     * ZER0_OIDC_SECRET_* values.
+     */
     @EventListener(ApplicationReadyEvent.class)
     public void syncFromEnvironment() {
-        Map<String, List<String>> configured = parse(settings.oidcClients());
+        Map<String, List<String>> configured = new LinkedHashMap<>();
+        registry.redirectUris().forEach((name, uris) -> {
+            if (uris.stream().allMatch(OidcClients::validRedirectUri)) {
+                configured.put(name, uris);
+            } else {
+                log.warn("Agent registry: {} has an invalid redirect URI and is skipped", name);
+            }
+        });
+        configured.putAll(parse(settings.oidcClients()));
         for (var e : configured.entrySet()) {
             String name = e.getKey();
             String secret = env.getProperty("ZER0_OIDC_SECRET_" + name.toUpperCase(Locale.ROOT).replace('-', '_'), "")
@@ -85,7 +100,7 @@ public class OidcClients {
             log.info("OIDC client {}: {} redirect URI(s), secret {}", name, e.getValue().size(),
                     secret.isBlank() ? "managed on the admin page" : "from ZER0_OIDC_SECRET_*");
         }
-        // Clients that left ZER0_OIDC_CLIENTS stay, managed on the admin page from now on.
+        // Clients that left the registry and ZER0_OIDC_CLIENTS stay, managed on the admin page from now on.
         List<String> names = new ArrayList<>(configured.keySet());
         for (Client c : all()) {
             if (c.fromEnv() && !names.contains(c.clientId())) {

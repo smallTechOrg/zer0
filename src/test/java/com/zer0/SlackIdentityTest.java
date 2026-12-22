@@ -83,6 +83,8 @@ class SlackIdentityTest {
         registry.add("ZER0_MCP_TOKEN_SALES0", () -> "s0-mcp");
         // The legacy list would allow nobody on sales0; it only matters while the tenant has no owner.
         registry.add("ZER0_AGENT_USERS_SALES0", () -> "ULEGACY");
+        // No small writes here: linear_create_issue must keep going through Confirm in these tests.
+        registry.add("ZER0_NO_CONFIRM_TOOLS", () -> "");
     }
 
     /** A model that asks every agent it is offered, once, then replies. Records what it was offered. */

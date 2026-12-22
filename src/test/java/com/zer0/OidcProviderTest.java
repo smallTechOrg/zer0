@@ -14,12 +14,15 @@ import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 import com.zer0.identity.Secrets;
+import com.zer0.support.FakeGoogle;
 import com.zer0.support.IdentityData;
+import jakarta.servlet.http.Cookie;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.Map;
+import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -46,8 +49,28 @@ class OidcProviderTest {
     static final String VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk-and-some-more";
     static final String CHALLENGE = Secrets.s256(VERIFIER);
 
+    static final FakeGoogle google;
+
+    static {
+        try {
+            google = new FakeGoogle();
+        } catch (Exception e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @AfterAll
+    static void stopGoogle() {
+        google.close();
+    }
+
     @DynamicPropertySource
     static void wire(DynamicPropertyRegistry registry) {
+        registry.add("zer0.identity.google.client-id", () -> FakeGoogle.CLIENT_ID);
+        registry.add("zer0.identity.google.client-secret", () -> FakeGoogle.CLIENT_SECRET);
+        registry.add("zer0.identity.google.authorization-uri", () -> google.base() + "/auth");
+        registry.add("zer0.identity.google.token-uri", () -> google.base() + "/token");
+        registry.add("zer0.identity.google.jwks-uri", () -> google.base() + "/jwks");
         registry.add("zer0.identity.oidc-clients", () -> "sales0=" + CALLBACK
                 + " http://localhost:8080/auth/zer0/callback;tools0=https://tools0.smalltech.in/auth/zer0/callback;"
                 + "bad=ftp://x;evil=https://e.example/cb#frag;weak=https://weak.example/cb");
@@ -76,6 +99,7 @@ class OidcProviderTest {
         IdentityData.member(jdbc, "smalltech", ana, "member");
         IdentityData.role(jdbc, "smalltech", ana, "sales0", "editor");
         browser = IdentityData.signIn(jdbc, ana);
+        google.tokenRequests.clear();
     }
 
     static MockHttpServletRequestBuilder authorize(Map<String, String> overrides) {
@@ -136,6 +160,7 @@ class OidcProviderTest {
         assertThat(d.get("jwks_uri").getAsString()).isEqualTo("http://localhost:8090/.well-known/jwks.json");
         assertThat(d.get("code_challenge_methods_supported").toString()).isEqualTo("[\"S256\"]");
         assertThat(d.get("id_token_signing_alg_values_supported").toString()).isEqualTo("[\"RS256\"]");
+        assertThat(d.get("prompt_values_supported").toString()).isEqualTo("[\"none\",\"login\",\"select_account\"]");
         JWKSet jwks = JWKSet.parse(mvc.perform(get("/.well-known/jwks.json")).andExpect(status().isOk()).andReturn()
                 .getResponse().getContentAsString());
         assertThat(jwks.getKeys()).hasSize(1);
@@ -379,5 +404,285 @@ class OidcProviderTest {
                 .andReturn().getResponse().getHeader("Strict-Transport-Security")).contains("max-age=");
         assertThat(mvc.perform(get("/.well-known/openid-configuration")).andReturn().getResponse()
                 .getHeader("Strict-Transport-Security")).isNull();
+    }
+
+    // ---- OIDC prompt (none / login / select_account) and the Google round trip ----
+
+    static final String LOGIN_SELECT = "/login?prompt=select_account&return_to=";
+
+    /** Where Google sent the browser back (the callback's answer) and the cookies it now holds. */
+    record RoundTrip(MockHttpServletResponse callback, Cookie session) {}
+
+    /**
+     * Follows a Location to /login with the given cookies, checks it goes to (fake) Google, lets Google answer as
+     * this person (or with an error), and returns the callback's response.
+     */
+    RoundTrip throughGoogle(String loginLocation, Cookie session, FakeGoogle.Person person, String googleError)
+            throws Exception {
+        var login = follow(loginLocation);
+        if (session != null) {
+            login.cookie(session);
+        }
+        MockHttpServletResponse started = mvc.perform(login).andExpect(status().isFound()).andReturn().getResponse();
+        String atGoogle = started.getHeader("Location");
+        assertThat(atGoogle).startsWith(google.base() + "/auth?");
+        Map<String, String> g = query(atGoogle);
+        assertThat(g).containsEntry("prompt", "select_account");
+        Cookie loginCookie = started.getCookie("__Host-zer0_login");
+        assertThat(loginCookie).isNotNull();
+        var callback = get("/auth/google/callback").param("state", g.get("state"));
+        if (googleError != null) {
+            callback.param("error", googleError);
+        } else {
+            google.willAnswer("gc-" + person.sub(), person, g.get("nonce"));
+            callback.param("code", "gc-" + person.sub());
+        }
+        callback.cookie(session == null ? new Cookie[] {loginCookie} : new Cookie[] {loginCookie, session});
+        MockHttpServletResponse r = mvc.perform(callback).andReturn().getResponse();
+        return new RoundTrip(r, r.getCookie("__Host-zer0_session"));
+    }
+
+    /**
+     * A GET of a same-site Location as a browser on a servlet container sends it: the query decoded as form data
+     * ('+' is a space), which MockMvc's URI parsing does not do.
+     */
+    static MockHttpServletRequestBuilder follow(String location) {
+        int q = location.indexOf('?');
+        var b = get(q < 0 ? location : location.substring(0, q));
+        if (q >= 0) {
+            for (String pair : location.substring(q + 1).split("&")) {
+                int eq = pair.indexOf('=');
+                b.param(java.net.URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8),
+                        java.net.URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8));
+            }
+        }
+        return b;
+    }
+
+    FakeGoogle.Person googlePerson(String userId, String email) {
+        // IdentityData.user stores google_sub = "g-" + id.
+        return new FakeGoogle.Person("g-" + userId, email, true, email.substring(0, email.indexOf('@')), null);
+    }
+
+    /** Follows the callback's redirect back to /oauth2/authorize; asserts it lands on the client with a code. */
+    String resume(RoundTrip trip) throws Exception {
+        assertThat(trip.callback().getStatus()).isEqualTo(302);
+        String back = trip.callback().getHeader("Location");
+        assertThat(back).startsWith("/oauth2/authorize?").doesNotContain("prompt");
+        assertThat(trip.session()).isNotNull();
+        String location = mvc.perform(follow(back).cookie(trip.session())).andExpect(status().isFound())
+                .andReturn().getResponse().getHeader("Location");
+        // Not to /login again: no loop.
+        assertThat(location).startsWith(CALLBACK + "?code=");
+        Map<String, String> q = query(location);
+        assertThat(q.get("state")).isEqualTo("st+ate/1=");
+        return q.get("code");
+    }
+
+    String subOf(String code) throws Exception {
+        MockHttpServletResponse r = token(basic("sales0", SALES0_SECRET), code, CALLBACK, VERIFIER);
+        assertThat(r.getStatus()).isEqualTo(200);
+        return SignedJWT.parse(json(r).get("id_token").getAsString()).getJWTClaimsSet().getSubject();
+    }
+
+    long count(String table) {
+        return jdbc.sql("SELECT count(*) FROM " + table).query(Long.class).single();
+    }
+
+    boolean sessionRowExists(Cookie session) {
+        return jdbc.sql("SELECT count(*) FROM web_session WHERE id_hash = ?").param(Secrets.sha256(session.getValue()))
+                .query(Long.class).single() == 1;
+    }
+
+    String sessionUser(Cookie session) {
+        return jdbc.sql("SELECT user_id FROM web_session WHERE id_hash = ?").param(Secrets.sha256(session.getValue()))
+                .query(String.class).single();
+    }
+
+    @Test
+    void signedOutWithoutPromptGoesThroughGoogleAndBackToACode() throws Exception {
+        String location = mvc.perform(authorize(Map.of())).andExpect(status().isFound()).andReturn().getResponse()
+                .getHeader("Location");
+        assertThat(location).startsWith("/login?return_to=");
+        RoundTrip trip = throughGoogle(location, null, googlePerson(ana, "ana@smalltech.in"), null);
+        String code = resume(trip);
+        assertThat(subOf(code)).isEqualTo(ana);
+        assertThat(sessionUser(trip.session())).isEqualTo(ana);
+    }
+
+    @Test
+    void signedOutWithSelectAccountGoesThroughGoogleAndBackToACode() throws Exception {
+        String location = mvc.perform(authorize(Map.of("prompt", "select_account"))).andExpect(status().isFound())
+                .andReturn().getResponse().getHeader("Location");
+        assertThat(location).startsWith(LOGIN_SELECT);
+        String code = resume(throughGoogle(location, null, googlePerson(ana, "ana@smalltech.in"), null));
+        assertThat(subOf(code)).isEqualTo(ana);
+        assertThat(count("oidc_code")).isEqualTo(1);
+    }
+
+    @Test
+    void signedInWithoutPromptGetsACodeSilently() throws Exception {
+        String code = code(Map.of());
+        assertThat(subOf(code)).isEqualTo(ana);
+        assertThat(google.tokenRequests).isEmpty();
+    }
+
+    @Test
+    void signedInWithSelectAccountOrLoginIsAskedAgainAndGetsExactlyOneCode() throws Exception {
+        for (String prompt : List.of("select_account", "login", "consent select_account")) {
+            google.tokenRequests.clear();
+            jdbc.sql("DELETE FROM oidc_code").update();
+            IdentityData.Browser b = IdentityData.signIn(jdbc, ana);
+            MockHttpServletResponse r = mvc.perform(authorize(Map.of("prompt", prompt)).cookie(b.cookie()))
+                    .andExpect(status().isFound()).andReturn().getResponse();
+            String location = r.getHeader("Location");
+            assertThat(location).as(prompt).startsWith(LOGIN_SELECT);
+            String back = java.net.URLDecoder.decode(location.substring(LOGIN_SELECT.length()), StandardCharsets.UTF_8);
+            assertThat(back).startsWith("/oauth2/authorize?").contains("client_id=sales0").doesNotContain("prompt");
+            // No code yet, although a session exists.
+            assertThat(count("oidc_code")).isZero();
+
+            // /login goes to Google even though the browser has a Zer0 session.
+            RoundTrip trip = throughGoogle(location, b.cookie(), googlePerson(ana, "ana@smalltech.in"), null);
+            assertThat(google.tokenRequests).hasSize(1);
+            String code = resume(trip);
+            assertThat(count("oidc_code")).isEqualTo(1);
+            assertThat(subOf(code)).isEqualTo(ana);
+        }
+    }
+
+    @Test
+    void pickingAnotherAccountAtGoogleSwitchesTheZer0SessionToThatPerson() throws Exception {
+        String bea = IdentityData.user(jdbc, "bea@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", bea, "member");
+        IdentityData.role(jdbc, "smalltech", bea, "sales0", "viewer");
+
+        String location = mvc.perform(authorize(Map.of("prompt", "select_account")).cookie(browser.cookie()))
+                .andExpect(status().isFound()).andReturn().getResponse().getHeader("Location");
+        RoundTrip trip = throughGoogle(location, browser.cookie(), googlePerson(bea, "bea@smalltech.in"), null);
+        String code = resume(trip);
+
+        // The code is for Bea, not Ana.
+        assertThat(jdbc.sql("SELECT user_id FROM oidc_code").query(String.class).single()).isEqualTo(bea);
+        MockHttpServletResponse t = token(basic("sales0", SALES0_SECRET), code, CALLBACK, VERIFIER);
+        JWTClaimsSet c = SignedJWT.parse(json(t).get("id_token").getAsString()).getJWTClaimsSet();
+        assertThat(c.getSubject()).isEqualTo(bea);
+        assertThat(c.getStringClaim("email")).isEqualTo("bea@smalltech.in");
+        assertThat(c.getStringListClaim("roles")).containsExactly("viewer");
+
+        // The browser's Zer0 session is now Bea's; Ana's old session row is gone.
+        assertThat(sessionUser(trip.session())).isEqualTo(bea);
+        assertThat(sessionRowExists(browser.cookie())).isFalse();
+        assertThat(count("web_session")).isEqualTo(1);
+        mvc.perform(get("/me").cookie(browser.cookie())).andExpect(status().isFound());
+    }
+
+    @Test
+    void aCancelledGoogleSignInIssuesNoCodeAndKeepsTheOldSession() throws Exception {
+        String location = mvc.perform(authorize(Map.of("prompt", "select_account")).cookie(browser.cookie()))
+                .andExpect(status().isFound()).andReturn().getResponse().getHeader("Location");
+        RoundTrip trip = throughGoogle(location, browser.cookie(), null, "access_denied");
+        assertThat(trip.callback().getStatus()).isEqualTo(400);
+        assertThat(trip.callback().getHeader("Location")).isNull();
+        assertThat(trip.callback().getContentAsString()).contains("Sign-in failed");
+        assertThat(trip.session()).isNull();
+        assertThat(count("oidc_code")).isZero();
+        assertThat(google.tokenRequests).isEmpty();
+        // The person did not switch: still Ana.
+        assertThat(sessionUser(browser.cookie())).isEqualTo(ana);
+        assertThat(count("web_session")).isEqualTo(1);
+    }
+
+    @Test
+    void aTamperedStateAtTheCallbackChangesNoSessionAndIssuesNoCode() throws Exception {
+        MockHttpServletResponse started = mvc.perform(follow(LOGIN_SELECT + "%2Fme").cookie(browser.cookie()))
+                .andExpect(status().isFound()).andReturn().getResponse();
+        Cookie loginCookie = started.getCookie("__Host-zer0_login");
+        String bea = IdentityData.user(jdbc, "bea@smalltech.in");
+        google.willAnswer("gc-x", googlePerson(bea, "bea@smalltech.in"), query(started.getHeader("Location")).get("nonce"));
+        for (String state : List.of("made-up", "")) {
+            MockHttpServletResponse r = mvc.perform(get("/auth/google/callback").param("state", state)
+                    .param("code", "gc-x").cookie(loginCookie, browser.cookie())).andReturn().getResponse();
+            assertThat(r.getStatus()).isEqualTo(400);
+            assertThat(r.getCookie("__Host-zer0_session")).isNull();
+        }
+        assertThat(google.tokenRequests).isEmpty();
+        assertThat(sessionUser(browser.cookie())).isEqualTo(ana);
+        assertThat(count("web_session")).isEqualTo(1);
+        assertThat(count("oidc_code")).isZero();
+    }
+
+    @Test
+    void loginWithSelectAccountStillOnlyReturnsToAPathOnZer0() throws Exception {
+        for (String target : List.of("https://evil.example", "//evil.example/x")) {
+            String location = LOGIN_SELECT + java.net.URLEncoder.encode(target, StandardCharsets.UTF_8);
+            RoundTrip trip = throughGoogle(location, browser.cookie(), googlePerson(ana, "ana@smalltech.in"), null);
+            assertThat(trip.callback().getHeader("Location")).as(target).isEqualTo("/me");
+        }
+        // Without prompt, an existing session is still just sent to the target (unchanged).
+        assertThat(mvc.perform(get("/login").param("return_to", "/admin").cookie(IdentityData.signIn(jdbc, ana).cookie()))
+                .andExpect(status().isFound()).andReturn().getResponse().getHeader("Location")).isEqualTo("/admin");
+    }
+
+    @Test
+    void promptNoneNeverShowsAPage() throws Exception {
+        // With a session: a code, as without prompt.
+        assertThat(subOf(code(Map.of("prompt", "none")))).isEqualTo(ana);
+
+        // Without a session: login_required back at the client, with state.
+        String location = mvc.perform(authorize(Map.of("prompt", "none"))).andExpect(status().isFound()).andReturn()
+                .getResponse().getHeader("Location");
+        assertThat(location).startsWith(CALLBACK + "?error=login_required");
+        assertThat(query(location).get("state")).isEqualTo("st+ate/1=");
+
+        // The chooser would be needed: interaction_required.
+        IdentityData.tenant(jdbc, "acme", "Acme Corp");
+        IdentityData.member(jdbc, "acme", ana, "admin");
+        IdentityData.role(jdbc, "acme", ana, "sales0", "viewer");
+        location = mvc.perform(authorize(Map.of("prompt", "none")).cookie(browser.cookie())).andExpect(status().isFound())
+                .andReturn().getResponse().getHeader("Location");
+        assertThat(location).startsWith(CALLBACK + "?error=interaction_required");
+        assertThat(query(location).get("state")).isEqualTo("st+ate/1=");
+        // Naming the tenant works with prompt=none.
+        assertThat(code(Map.of("prompt", "none", "tenant", "acme"))).isNotBlank();
+
+        // none with anything else is invalid.
+        location = mvc.perform(authorize(Map.of("prompt", "none login")).cookie(browser.cookie()))
+                .andExpect(status().isFound()).andReturn().getResponse().getHeader("Location");
+        assertThat(location).startsWith(CALLBACK + "?error=invalid_request");
+        assertThat(query(location).get("error_description")).contains("prompt=none");
+        assertThat(count("oidc_code")).isEqualTo(2);
+    }
+
+    @Test
+    void promptNoneWithoutAccessIsAccessDeniedNotAPage() throws Exception {
+        // A tenant the person is not a member of.
+        IdentityData.tenant(jdbc, "acme", "Acme Corp");
+        String location = mvc.perform(authorize(Map.of("prompt", "none", "tenant", "acme")).cookie(browser.cookie()))
+                .andExpect(status().isFound()).andReturn().getResponse().getHeader("Location");
+        assertThat(location).startsWith(CALLBACK + "?error=access_denied");
+        assertThat(query(location).get("error_description")).isEqualTo("no access to sales0");
+        assertThat(query(location).get("state")).isEqualTo("st+ate/1=");
+
+        // A member with no role for this agent.
+        jdbc.sql("DELETE FROM agent_role").update();
+        location = mvc.perform(authorize(Map.of("prompt", "none")).cookie(browser.cookie()))
+                .andExpect(status().isFound()).andReturn().getResponse().getHeader("Location");
+        assertThat(location).startsWith(CALLBACK + "?error=access_denied");
+        assertThat(query(location).get("state")).isEqualTo("st+ate/1=");
+        assertThat(count("oidc_code")).isZero();
+
+        // Without prompt=none it is still the 403 page.
+        mvc.perform(authorize(Map.of()).cookie(browser.cookie())).andExpect(status().isForbidden());
+        assertThat(count("oidc_code")).isZero();
+    }
+
+    @Test
+    void aRepeatedPromptIsInvalid() throws Exception {
+        String location = mvc.perform(authorize(Map.of("prompt", "login")).param("prompt", "none")
+                .cookie(browser.cookie())).andExpect(status().isFound()).andReturn().getResponse().getHeader("Location");
+        assertThat(location).startsWith(CALLBACK + "?error=invalid_request");
+        assertThat(query(location).get("error_description")).isEqualTo("prompt is repeated");
+        assertThat(count("oidc_code")).isZero();
     }
 }

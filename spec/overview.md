@@ -26,6 +26,11 @@ smallTech's team, in their Slack workspace: @mention Zer0 in a channel or DM it.
 Zer0 is also where people sign in: one Google sign-in for Zer0 and every agent, tenants (smallTech first) with
 members and per-agent roles, and a signed identity on every agent call (spec/identity.md).
 
+## Slack teammate (SMA-191, Phases 6–9)
+
+Channel manners, actions without needless Confirms, channel memory and concrete proactive input:
+spec/slack-teammate.md.
+
 ## Not in Phase 1
 
 Linear and Trello actions (Phase 2: move drafting from tools0 to Zer0, with confirm buttons), other agents

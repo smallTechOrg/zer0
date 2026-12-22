@@ -30,15 +30,19 @@ oauth_config:
       - users:read.email   # links a Slack user to their Zer0 account by profile email (spec/identity.md)
       - channels:join
       - reactions:read
+      - reactions:write   # the 👀 reaction when tagged in passing (Phase 6)
 settings:
   event_subscriptions:
     request_url: https://zer0.smalltech.in/slack/events
     bot_events:
       - app_mention
+      - member_joined_channel   # Zer0 added to a channel: one intro line (Phase 6)
       - message.channels
       - message.groups
       - message.im
       - message.mpim
+      - reaction_added     # reactions on Zer0's messages feed the channel brief's answer style (Phase 8)
+      - reaction_removed
   interactivity:
     is_enabled: true
     request_url: https://zer0.smalltech.in/slack/interactions

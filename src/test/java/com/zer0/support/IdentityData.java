@@ -19,10 +19,11 @@ public final class IdentityData {
      */
     public static void reset(JdbcClient jdbc) {
         jdbc.sql("TRUNCATE app_user, invite, slack_workspace, slack_user_link, oidc_code, web_session, login_state, "
-                + "membership, agent_role, slack_link_code, tenant_removed_email, preassigned_role, agent_notification CASCADE").update();
+                + "membership, agent_role, slack_link_code, tenant_removed_email, preassigned_role, agent_link, delegation_grant, tenant_connection, mcp_grant, mcp_client, google_connection, agent_notification "
+                + "CASCADE").update();
         jdbc.sql("DELETE FROM oidc_client WHERE managed_by = 'admin'").update();
         jdbc.sql("DELETE FROM tenant WHERE slug <> 'smalltech'").update();
-        jdbc.sql("UPDATE tenant SET name = 'smallTech', google_domain = 'smalltech.in', had_owner = false WHERE slug = 'smalltech'").update();
+        jdbc.sql("UPDATE tenant SET name = 'smallTech', google_domain = 'smalltech.in', had_owner = false, claude_enabled = false WHERE slug = 'smalltech'").update();
         jdbc.sql("DELETE FROM tenant_default_role").update();
         jdbc.sql("INSERT INTO tenant_default_role (tenant, agent, role) VALUES ('smalltech', 'tools0', 'viewer')").update();
     }

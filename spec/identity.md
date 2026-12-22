@@ -83,8 +83,9 @@ redirect URIs (e.g. `https://sales0.smalltech.in/auth/zer0/callback`). Zer0 keep
 Flow:
 1. Agent login page shows "Sign in with Google". It redirects to Zer0's `authorization_endpoint` with
    `response_type=code`, `client_id`, `redirect_uri`, `scope=openid email profile`, `state`, `nonce`,
-   PKCE `code_challenge` (S256), and optionally `tenant=<slug>`.
-2. Zer0 signs the person in with Google if they have no Zer0 session (one Google login everywhere), then:
+   PKCE `code_challenge` (S256), and optionally `tenant=<slug>` and `prompt` (below).
+2. Zer0 signs the person in with Google if they have no Zer0 session (one Google login everywhere), or always
+   when `prompt=select_account` or `prompt=login` asks to choose the Google account again, then:
    - if `tenant` was given, uses it; else if the person belongs to exactly one tenant, uses it; else shows a
      tenant chooser;
    - if the person has **no role for this client agent** in that tenant, shows "You don't have access to
@@ -111,7 +112,204 @@ REQUIRE_IDENTITY false/true; and for web sign-in: state/nonce mismatch, PKCE, co
 
 ---
 
+## Zer0 identity contract v1.1 (additive): agent-to-agent calls
+
+v1.1 adds one thing: an agent may call **another agent** on behalf of a person, sanctioned by Zer0. Everything in v1
+stays valid and unchanged; an agent that ignores v1.1 keeps working. First use: account0 → inbox0 (GST invoice
+pack, account0 `spec/roadmap.md` › P14). Additions to v1 tokens: ID tokens (section B) now also carry `jti`.
+
+### C.1 Token exchange (RFC 8693) at the token endpoint
+
+`POST {token_endpoint}` with `grant_type=urn:ietf:params:oauth:grant-type:token-exchange`, client authentication
+`client_secret_basic` as the **calling agent's** OIDC client (same client as its web sign-in), form-encoded body:
+
+| param | value |
+|---|---|
+| `subject_token` | the person's token the caller holds (below) |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` (an ID token or an `X-Zer0-Identity`) or `urn:zer0:params:oauth:token-type:delegation` |
+| `requested_token_type` | `urn:zer0:params:oauth:token-type:delegation` or `urn:ietf:params:oauth:token-type:jwt` (default) |
+| `audience` | target agent name, e.g. `inbox0` (required for a jwt; not allowed for a delegation) |
+| `scope` | space-separated scopes for the target, e.g. `inbox0:invoices.read` (required for a jwt) |
+
+Two exchanges are allowed:
+
+1. **jwt → delegation.** Subject: a Zer0 token with `aud` = the authenticated client, `typ` = `zer0-identity`,
+   unexpired, `linked` not false (a pseudo `slack:` subject is refused). An ID token (has `nonce`) gives a
+   delegation of **12 hours**; an MCP identity header (no `nonce`) gives **30 minutes**. Each subject `jti` can be
+   exchanged once. Response `access_token` = opaque `z0d_…` (32 random bytes, base64url), bound to (client, person,
+   tenant). Purpose: the ID token lives 300 s; the agent exchanges it **at sign-in** (or at the start of an MCP call)
+   and keeps the delegation server-side, encrypted, for later agent calls.
+2. **jwt or delegation → identity for another agent.** Response `access_token` = an `X-Zer0-Identity` JWT for
+   `aud` = `audience`, with the v1 section A claims plus:
+   | claim | value |
+   |---|---|
+   | `act` | `{"sub": "<calling agent client_id>"}` (RFC 8693 actor), e.g. `{"sub":"account0"}` |
+   | `scope` | the granted scopes, space-separated, e.g. `inbox0:invoices.read` |
+   | `roles` | the person's role for the **target** agent in the tenant |
+   `exp - iat` ≤ 300 s and never later than the delegation's expiry. `slack_user_id` is copied when the subject had it.
+
+Zer0 issues the identity only if **all** hold at that moment (re-checked on every exchange):
+- the client authenticated; the subject verified (and, for a delegation, it exists, is unexpired, unrevoked and
+  bound to this client);
+- the person (by `sub`) is a member of the tenant and has a role (≥ viewer) on **both** the calling agent and the
+  target agent in that tenant;
+- a tenant admin has **enabled the agent link** (tenant, source = calling client, target = `audience`), and every
+  requested scope is in that link's allowed scopes.
+
+Response (200, RFC 8693): `{"access_token", "issued_token_type", "token_type": "N_A", "expires_in", "scope"?}`.
+Errors (400 unless noted, `{"error","error_description"}` with a plain sentence the agent may show):
+`invalid_client` (401), `invalid_request` (missing/duplicate/URL-query parameters, wrong type combination),
+`invalid_grant` (subject invalid, expired, reused, revoked, unlinked Slack subject, no role on the calling agent),
+`invalid_target` ("<person> has no access to inbox0 in <tenant>", "account0 is not allowed to call inbox0 in
+<tenant>. Ask a Zer0 admin to enable the agent link."), `invalid_scope` ("Scope inbox0:invoices.read is not
+allowed for account0 → inbox0").
+
+### C.2 Revocation
+
+`POST {revocation_endpoint}` (RFC 7009, client_secret_basic, `token=<delegation>`): 200 always; the delegation stops
+working at once. Zer0 also revokes a person's delegations on "sign out everywhere" and when their membership is
+removed. Discovery adds `revocation_endpoint`, `grant_types_supported` (`authorization_code`,
+`urn:ietf:params:oauth:grant-type:token-exchange`) and `token_endpoint_auth_methods_supported`.
+
+### C.3 Agent rules for delegated calls (the receiving agent, e.g. inbox0)
+
+- Verify the header exactly as v1 section A (`aud` = own name, tenant, roles).
+- If `act` is present: `act.sub` must equal the caller the agent authenticated by its MCP bearer token (each calling
+  agent gets its own bearer token; Zer0's is `zer0`). Each tool that may be called on delegation names the scope it
+  needs; a tool whose scope is not in `scope` — or that names no scope — is refused (`isError`, plain reason).
+- If `act` is absent, the call is from Zer0 itself and v1 rules apply; a tool may declare itself **delegated-only**
+  (refused without `act`).
+- Log `sub`, `tenant`, `act.sub`, tool, decision; never the token.
+
+### C.4 Scope names
+
+`<target agent>:<resource>.<action>`, e.g. `inbox0:invoices.read` (inbox0 tools `find_invoices`,
+`get_invoice_document`, `list_mailboxes`). The scopes a target offers are configured in Zer0
+(`ZER0_AGENT_LINK_SCOPES`) and listed on the agent-links admin page.
+
+### C.5 Borrowed connections: GitHub (SMA-202)
+
+Zer0 holds external connections per tenant and lends them; agents keep no keys of their own. GitHub first: Zer0's
+GitHub App, installed on the tenant's organisation by a tenant owner or admin at `/admin/t/<tenant>/connections`.
+The app's callback URL is `{issuer}/admin/connections/github/callback` with "request user authorization during
+installation" on: Zer0 checks the `state` (bound to the admin's session and tenant, 15 minutes) and, with the OAuth
+`code`, that the installer can see the installation (their user token is revoked right after). One installation
+belongs to at most one tenant (V13 `tenant_connection`).
+
+To borrow, the agent runs the exchange of C.1 with `requested_token_type` =
+`urn:ietf:params:oauth:token-type:access_token`, `audience` = `github` and `scope` = `github:read` and/or
+`github:write`, `github:code.write` and/or `github:repo.create`. `audience` `github` gives only an access token, and an access token only for `github`. Zer0 issues it
+only if the subject is valid, the person has a role on the calling agent, the tenant admin has enabled the agent link
+(caller → `github`) with every requested scope, `github:write`, `github:code.write` and `github:repo.create` come from a
+person with the editor role on the caller,
+and the tenant has connected GitHub. Response: `{"access_token": "<GitHub installation token>", "issued_token_type",
+"token_type": "Bearer", "expires_in" (GitHub's expiry, at most 3600), "scope", "github_account": "<org login>"}`.
+The token is narrowed to the scopes: `github:read` = metadata, contents, issues, pull_requests, checks, statuses
+(read); `github:write` adds issues and pull_requests write; `github:code.write` adds contents write, pull_requests write
+and deployments read (push a branch, open a pull request); `github:repo.create` adds administration write (create
+repositories; separate because it can also delete them). The GitHub App must hold these permissions. Errors as in C.1 (`invalid_target` "GitHub is not
+connected for <tenant>…", `invalid_scope` "… can only read on GitHub …", `temporarily_unavailable` when GitHub
+fails). Zer0 caches installation tokens per permission set until 10 minutes before they expire.
+
+### Testing without Zer0 (v1.1)
+
+The fake issuer also serves the token-exchange grant and revocation, and covers: delegation from ID token (12 h) and
+from identity (30 min); jti reuse refused; identity with `act` + `scope`; link disabled / scope not allowed / no role
+on target → the matching error; revoked delegation; on the receiving side: `act.sub` ≠ bearer caller, missing scope,
+delegated-only tool without `act`.
+
+---
+
+### D. Claude as an MCP client (SMA-225)
+
+People use Zer0 from Claude (claude.ai, Desktop, Claude Code) by adding the connector `<ZER0_PUBLIC_URL>/mcp`.
+`/mcp` is an MCP server (Streamable HTTP, plain JSON answers, no sessions) and a gateway to the agents.
+
+- **Discovery.** Without a token `/mcp` answers 401 with `WWW-Authenticate: Bearer resource_metadata=…`.
+  `/.well-known/oauth-protected-resource[/mcp]` (RFC 9728) names Zer0 as the authorization server.
+  `/.well-known/oauth-authorization-server` (RFC 8414) adds `registration_endpoint`.
+- **Registration** (`POST /oauth2/register`, RFC 7591): only public clients (`none`). The redirect URIs must be
+  Claude's (`ZER0_CLAUDE_REDIRECT_URIS`) or loopback `http`. At most 300 registrations an hour; unused ones are
+  dropped after a day. Client ids start with `mcp_`.
+- **Authorize:**
+  - PKCE S256 and an exact redirect URI are required; `resource` must be `<issuer>/mcp` when given; no `openid`
+    scope is needed.
+  - The tenant is chosen as for agents. The tenant must have Claude turned on (tenant admin page; off by default).
+  - The person approves on a consent page. "Allow" is a link carrying an HMAC of the request keyed by the session's
+    CSRF secret: a plain link, because the pages' CSP has `form-action 'self'`.
+- **Token** (no client authentication, `client_id` in the body):
+  - `authorization_code` makes a grant (person, tenant, client) and returns a 1-hour access token plus a 30-day
+    refresh token.
+  - `refresh_token` rotates the refresh token, and the old one stops working.
+  - Membership and the tenant switch are checked again on both grants.
+  - The access token is a JWT with `typ: zer0-mcp`, `aud: <issuer>/mcp` and `gid` (the grant). Every `/mcp`
+    request checks the grant is live, the person is still a member, and Claude is still on.
+- **Revoke:** the person disconnects on `/me`. A client may revoke a refresh or access token at `/oauth2/revoke`.
+  Turning Claude off for a tenant stops all its connections at once.
+- **Tools:**
+  - `tools/list` shows the tools of the agents the person has at least viewer on in the grant's tenant, named
+    `<agent>__<tool>`. Injected and code-only arguments and tools are left out, as for the model in Slack.
+    `readOnlyHint` comes from the agent; any other tool is also marked `destructiveHint`, so Claude asks first.
+  - `tools/call` sends the call with the person's X-Zer0-Identity for that agent. The audience is the person alone
+    (their linked Slack id in the tenant, else `zer0:<id>`, plus their email). Each call is logged as `mcp_call`.
+
+### E. Google connections held by Zer0 (SMA-190)
+
+**Main path: Google Workspace, one admin approval.** Zer0 has its own keyless delegation identity, `zer0-workspace`
+(client ID `118295084311257856308`); zer0-run signs JWTs for it with IAM signJwt.
+- On `/admin/t/<tenant>/connections` the tenant admin sees the client ID and the scope list to paste into the Google
+  Admin console › Security › API controls › Domain-wide delegation.
+- "Check and turn on" asks Google for a token for each scope, acting as the admin, whose email must be in the
+  tenant's `google_domain`. The scopes that work are stored in `tenant.google_workspace_scopes` (V16). Empty means off.
+- From then on, a token exchange with `audience=google` for a person whose email is in that domain returns a token
+  acting as them (`google_access: workspace`), cached until 5 minutes before it expires. A scope the admin did not
+  approve is refused with a plain reason.
+- No employee does anything, and `/me` shows nothing to connect for people the Workspace access covers.
+
+**Fallback: each person connects** (people outside the domain, or tenants without Workspace access):
+
+
+- **Connect.** `GET /me/google/connect?tenant=` (a link, since the page CSP allows forms only to this site). It asks
+  Google for every Google scope that the organisation's enabled links `<agent> → google` use, with `access_type=offline`,
+  `prompt=consent`, `include_granted_scopes=true` and PKCE. It returns through `/auth/google/callback`, where
+  `login_state.purpose = google_connect:<tenant>` marks it as a connect rather than a sign-in. The Google account must
+  be the one the person signs in to Zer0 with; any other account is refused and revoked at Google.
+- **Storage.** `google_connection(tenant, user_id)` holds the Google sub and email, the granted scopes, and the
+  refresh token encrypted with AES-256-GCM under `ZER0_GOOGLE_CONNECTIONS_KEY` (secret
+  `zer0-google-connections-key`). The associated data is the tenant and person. Without the key, Google is not
+  offered.
+- **Scopes on links** (target `google`): `google:gmail.read`, `google:gmail.modify`, `google:gmail.compose`,
+  `google:gmail.settings`, `google:drive.read`, `google:drive`, `google:sheets`, `google:calendar.read`. The read
+  scopes need viewer; every other scope needs editor on the calling agent.
+- **Lending.** A token exchange with `requested_token_type=…:access_token` and `audience=google`. Every time, Zer0
+  checks that the link is enabled with the scopes, the person's role, and the connection with those Google scopes. It
+  then refreshes at Google, narrowed to exactly those Google scopes, and answers `{access_token, token_type: Bearer,
+  expires_in, scope, google_email}`.
+- **When the grant is gone.** If Google answers `invalid_grant` (revoked, expired, or the person removed Zer0), the
+  connection is removed and the agent is told to have the person connect again on `/me`.
+- **More scopes later.** If links now use scopes the connection lacks, `/me` shows "Allow more". Disconnecting there
+  deletes the row and revokes the token at Google.
+- **Google's checks.** Gmail modify and compose are restricted scopes. Until Zer0's Google app is verified, Google
+  shows an "unverified app" screen and limits it to 100 users. That's fine for smallTech; customers need verification
+  first (SMA-126).
+
 ## Zer0's implementation
+
+#### E.4 Background jobs (SMA-235)
+
+An agent's scheduled job (no person asking, e.g. sales0's Gmail sync) asks Zer0 for a mailbox by email. It is the same
+token exchange, authenticated with the agent's client secret, with `subject_token=<email>`,
+`subject_token_type=urn:zer0:params:oauth:token-type:mailbox`, `requested_token_type=...:access_token`,
+`audience=google` and the `google:*` scopes it needs. Zer0 lends access as that person only when:
+
+- the email is a known Zer0 person in exactly one tenant whose verified Google domain is the email's domain;
+- they are a member there and hold a role on the calling agent (editor for scopes that change something);
+- the link `<agent> → google` is enabled and allows every requested scope;
+- Workspace access covers them (else their own `/me` connection, as for a person asking).
+
+**Decided (Sai, 2026-12-17):** background jobs ask Zer0, and Zer0 decides. Who an agent may act as is who has a role
+on it in Zer0: removing someone's role stops it at once. A mailbox subject gives nothing but a Google access token. Each
+exchange logs `reason=google_token_background`.
 
 ### Choices within the contract
 
@@ -144,17 +342,20 @@ REQUIRE_IDENTITY false/true; and for web sign-in: state/nonce mismatch, PKCE, co
 
 | Path | What |
 |---|---|
-| `GET /.well-known/openid-configuration` | discovery: issuer, `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `code` + `S256` + `client_secret_basic` + `RS256` |
+| `GET /.well-known/openid-configuration` | discovery: issuer, `authorization_endpoint`, `token_endpoint`, `jwks_uri`, `code` + `S256` + `client_secret_basic` + `RS256`, `prompt_values_supported` (`none`, `login`, `select_account`) |
 | `GET /.well-known/jwks.json` | the public signing key |
 | `GET /oauth2/authorize` | authorization endpoint (below) |
 | `POST /oauth2/token` | token endpoint (below) |
-| `GET /login?return_to=/path` | signs in to Zer0 with Google, then back to `return_to` (a path on Zer0 only, else `/me`) |
+| `GET /login?return_to=/path` | signs in to Zer0 with Google, then back to `return_to` (a path on Zer0 only, else `/me`). With a Zer0 session it goes straight to `return_to`; with `prompt=select_account` (or `login`) it always asks Google |
 | `GET /auth/google/callback` | Google's redirect URI: `<ZER0_PUBLIC_URL>/auth/google/callback` |
 | `GET /logout`, `POST /logout` | "sign out everywhere" for Zer0 (a page with a button; the POST needs the CSRF token). Agents' own sessions are theirs |
 | `GET /me` | My access: organisations, organisation role, agent roles, linked Slack accounts |
 | `GET /admin`, `/admin/t/<tenant>`, `/admin/clients` | admin pages (below) |
 | `GET /admin/turns`, `/admin/feedback/summary` | read-only JSON (architecture.md): bearer `ZER0_ADMIN_TOKEN` or a sign-in as owner/admin of the default tenant |
 | `POST /api/agents/notify` | an agent tells one person something in Slack (below, "Agent notifications"): the agent's OIDC client credentials |
+| `POST /oauth2/token` (v1.1) | also the token-exchange grant (contract C.1) |
+| `POST /oauth2/revoke` (v1.1) | delegation revocation (contract C.2) |
+| `GET /admin/t/<tenant>/agent-links`, `POST …/agent-links` (v1.1) | agent links page (below) |
 
 **Authorize.** An unknown `client_id` or a `redirect_uri` that is not exactly one of the client's registered URIs
 is shown as an error page (400) and never redirected. Every other request error is redirected to the redirect URI
@@ -165,6 +366,22 @@ must be a member), else their only tenant, else a chooser page listing their ten
 Without a role for the client agent in that tenant: "You don't have access to <agent> in <tenant>. Ask an admin."
 (403), no code. Otherwise a 302 to `redirect_uri?code=…&state=…`. A code is 32 random bytes, stored as SHA-256,
 valid 60 s, bound to client, person, tenant, redirect URI, PKCE challenge and nonce.
+
+**Prompt.** `prompt` is a space-separated list. Unknown values (e.g. `consent`) are ignored. A repeated `prompt`
+parameter is `invalid_request`.
+
+| `prompt` | What Zer0 does |
+|---|---|
+| absent | as above: an existing Zer0 session is used silently, else `/login` and back |
+| `none` | never shows a page. With a session, as above. Without one: `error=login_required`. When the tenant chooser would be needed: `error=interaction_required`. When the person has no access (the named `tenant` is not one of theirs, no membership for this client, or no role for this agent): `error=access_denied` instead of the 403 page. All go to the redirect URI with `state`. `none` with any other value: `invalid_request` |
+| `login`, `select_account` | asks Google which account, even with a Zer0 session: 302 to `/login?prompt=select_account&return_to=<this request without prompt>` |
+
+The return path is the same authorize request with `prompt` removed. So after Google it uses the new session and
+issues the code; it never goes to Google again (no loop). It is a path on Zer0, checked like any `return_to`.
+If the person picks another Google account, Zer0's session becomes that person: the browser's old session row is
+deleted and a new one is created (as at every sign-in). If the Google sign-in is cancelled or refused, or the state
+is not valid, the callback shows the failure page, no code is issued, and the old Zer0 session stays as it was.
+The MCP (Claude) authorize path ignores `prompt`.
 
 **Token.** Only `client_secret_basic` (form-url-encoded id and secret in the Basic header; `client_secret_post` is
 refused). Unknown client or wrong secret: 401 `invalid_client` (the comparison takes the same time either way, and
@@ -202,7 +419,7 @@ Content-Type: application/json
    printable ASCII characters without spaces. Unknown fields are ignored.
 3. **Scope** (403 `forbidden`): `agent` must equal the authenticated `client_id`, and `tenant` must be an existing
    tenant within the client's tenant scope (`oidc_client.tenant`; none = any tenant, as for sign-in).
-4. **Dedupe.** The pair (agent, `dedupe_key`) is claimed in one statement (`agent_notification`, V7). If the agent sent
+4. **Dedupe.** The pair (agent, `dedupe_key`) is claimed in one statement (`agent_notification`, V17). If the agent sent
    that key in the last 24 hours, nothing is sent and the first answer is repeated (delivered while the first request
    is still sending). Only the key, tenant, sub, kind and outcome are stored, never the title, text or links; rows
    older than two days are deleted.
@@ -250,7 +467,26 @@ is no per-client rate limit (Zer0 has no rate-limit pattern yet); dedupe and the
 | `oidc_code` | one-time codes (hash only), 60 s |
 | `web_session` | Zer0 browser sessions (hash of the cookie value), CSRF token, 7-day expiry |
 | `login_state` | a Google sign-in in progress: hashed state, hashed browser binding, nonce, PKCE verifier, return path; 10 min |
-| `agent_notification` | (agent, dedupe key) of each agent notification with tenant, sub, kind and outcome, for 24 h dedupe; no message content (V7) |
+| `agent_link` (V7, v1.1) | (tenant, `source_agent`, `target_agent`) primary key, `scopes` (space-separated), `enabled`, `created_by`, `created_at`, `updated_by`, `updated_at`. No row = not allowed |
+| `delegation_grant` (V7, v1.1) | `id`, SHA-256 of the `z0d_` token, `client_id`, `user_id` (Zer0 user id = `sub`), `tenant`, `subject_jti` (unique: one delegation per subject token), `source` (`id_token` / `identity`), `created_at`, `expires_at`, `revoked_at`, `slack_user_id` (copied from the subject) |
+| `agent_notification` | (agent, dedupe key) of each agent notification with tenant, sub, kind and outcome, for 24 h dedupe; no message content (V17) |
+
+**Token exchange (v1.1) implementation.** `TokenExchange` in `identity/` (called by `OidcProviderController` for the
+grant type): client auth as for codes (constant time, `client_secret_basic` only, parameters only in the body);
+subject JWTs verified with Zer0's own key (`IdentityTokens`); the person, memberships and `agent_role` rows read in
+one transaction with the `agent_link` row; then `IdentityTokens.mintDelegated(person, tenant, target, roles, act,
+scope, maxExp)`. Delegations are stored hashed; expired rows are deleted daily. Each exchange writes one log line
+(`token_exchange client sub tenant audience scope decision reason`). The access rule runs on every exchange, so a
+role removed or a link disabled takes effect on the next call (≤ 300 s for identities already issued).
+
+**Agent links page** (`/admin/t/<tenant>/agent-links`, owners and admins, CSRF on every POST): a table of links
+(source → target, scopes as checkboxes from `ZER0_AGENT_LINK_SCOPES`, enabled, last changed by/when), **Add link**
+(source and target chosen from the registered OIDC clients that are also MCP agents; source ≠ target; when the target
+is a connection (`github`, `google`) the source may be any registered OIDC client, since the exchange authenticates
+the OIDC client, not an MCP server), **Enable /
+Disable**, **Save scopes**. Text under the table: "A link lets <source> act for a person who has access to both agents,
+with only the scopes ticked. Zer0 checks the person's roles on every call." Changes are audit-logged
+(`agent_link_change tenant source target before after by`).
 
 ### Google sign-in (Zer0's own)
 
@@ -329,9 +565,9 @@ decide and the lists are ignored for good. A tenant that had owners and has none
 start: redirect URIs come from the setting (each an absolute `https` URL without fragment; `http` only for
 localhost). With `ZER0_OIDC_SECRET_<NAME>` set (at least 32 characters; a shorter one is ignored with a warning),
 its SHA-256 is the client's secret; without it the secret is
-managed on the admin page. Clients can also be added on the admin page. `deploy/deploy.sh` mounts `ZER0_OIDC_SECRET_<NAME>` from Secret Manager
-(`zer0-oidc-secret-<name>`) for every MCP agent and for the agents that only sign people in through Zer0
-(`OIDC_ONLY_AGENTS`: scraper0, whose one client serves staging and production with two redirect URIs). A client that leaves the setting stays,
+managed on the admin page. Clients can also be added on the admin page. The agent registry (`src/main/resources/agents.json`, spec/agent-standard.md) lists every agent's redirect URIs and
+is applied first; `ZER0_OIDC_CLIENTS` adds or overrides. `deploy/deploy.sh` mounts `ZER0_OIDC_SECRET_<NAME>` from
+Secret Manager (`zer0-oidc-secret-<name>`) for every registry agent. A client that leaves the setting stays,
 managed on the admin page.
 
 ### Admin pages
@@ -363,6 +599,21 @@ managed on the admin page.
 | `ZER0_OPERATORS` | variable | none (bootstrap owners who own the default tenant are operators too) |
 | `ZER0_OIDC_CLIENTS` | variable | none |
 | `ZER0_OIDC_SECRET_<NAME>` | secret | none (admin page) |
+| `ZER0_AGENT_LINK_SCOPES` (v1.1) | variable | `inbox0=inbox0:invoices.read` (format `agent=scope scope;agent2=…`): the scopes each target agent offers on the agent-links page |
+| `ZER0_DELEGATION_TTL_SIGNIN` / `ZER0_DELEGATION_TTL_IDENTITY` (v1.1) | variable | `PT12H` / `PT30M` |
+
+Assumed (v1.1): a 12-hour delegation from sign-in matches the longest agent session in use (tools0: 12 h absolute);
+a person who signs out of Zer0 everywhere or loses a role stops agent-to-agent calls at once (revocation / per-call
+check), so the longer lifetime does not widen access.
+Assumed (v1.1): unlinked Slack subjects (`linked: false`) cannot get delegations, because agents must not create
+durable per-person state for them and the person has no Zer0 account to hold agent roles.
+Assumed (v1.1): ID tokens carry no `typ` (an ID token must not pass as an identity token), so the exchange tells the two
+subject kinds apart as: `typ: "zer0-identity"` without `nonce` = identity token (30 min); no `typ` with `nonce` = ID token
+(12 h); anything else (e.g. an ID token from a sign-in without `nonce`) is `invalid_grant`. Agents always send a nonce.
+Assumed (v1.1): `delegation_grant` also keeps the subject's `slack_user_id` (nullable), so identities minted from a
+delegation carry it as C.1 asks; a jwt → identity exchange does not use up the subject's `jti` (only delegations do).
+Assumed (v1.1): `act` names only the direct caller; chained delegation (an agent passing an `act` token on to a third
+agent) is refused — a subject token that already has `act` is `invalid_grant`.
 
 ### Rollout
 

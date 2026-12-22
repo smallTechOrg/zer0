@@ -24,11 +24,16 @@ zer0:
     max-steps: 8
   monthly-budget-usd: 50
   admin-token: ""
+  memory:
+    message-retention-days: 0
+    background-budget-usd: 50
+    tick-token: ""
   slack:
     bot-token: ""
     signing-secret: ""
     hold-open-seconds: 20
     api-base: http://127.0.0.1:1/api/
+  agents-file: none
   mcp:
     servers: ""
   identity:
@@ -39,6 +44,9 @@ zer0:
     signing-key: ""
     signing-key-id: ""
     oidc-clients: ""
+    agent-link-scopes: inbox0=inbox0:invoices.read inbox0:mailboxes.read
+    delegation-ttl-signin: PT12H
+    delegation-ttl-identity: PT30M
     google:
       client-id: ""
       client-secret: ""
