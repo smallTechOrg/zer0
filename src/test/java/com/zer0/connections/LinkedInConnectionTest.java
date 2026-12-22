@@ -63,6 +63,7 @@ class LinkedInConnectionTest {
 
     @DynamicPropertySource
     static void wire(DynamicPropertyRegistry r) {
+        r.add("zer0.linkedin.enabled", () -> "true");
         r.add("zer0.linkedin.connections-key", () -> Base64.getEncoder().encodeToString(new byte[32]));
         r.add("zer0.linkedin.api-url", LINKEDIN::base);
         r.add("zer0.linkedin.oauth-url", LINKEDIN::base);

@@ -507,6 +507,9 @@ public class TokenExchange {
      */
     private Outcome issueLinkedIn(String clientId, Subject s, String name, Map<String, String> roles, Request req) {
         String target = LinkedInLending.TARGET;
+        if (!linkedin.enabled()) {
+            throw new Refusal("invalid_target", "linkedin_off", "LinkedIn page lending is switched off in this Zer0.");
+        }
         String linkRefused = clientId + " is not allowed to use LinkedIn in " + s.tenant()
                 + ". Ask a Zer0 admin to enable the agent link " + clientId + " → linkedin.";
         AgentLinks.Link link = links.find(s.tenant(), clientId, target)

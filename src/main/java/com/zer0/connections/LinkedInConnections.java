@@ -131,6 +131,7 @@ public class LinkedInConnections {
 
     private final JdbcClient jdbc;
     private final SecretKeySpec key;
+    private final boolean enabled;
     private final String api;
     private final String oauth;
     private final String version;
@@ -144,14 +145,16 @@ public class LinkedInConnections {
             @Value("${zer0.linkedin.connections-key:}") String key,
             @Value("${zer0.linkedin.api-url:https://api.linkedin.com}") String apiUrl,
             @Value("${zer0.linkedin.oauth-url:https://www.linkedin.com}") String oauthUrl,
-            @Value("${zer0.linkedin.version:202511}") String version) {
+            @Value("${zer0.linkedin.version:202511}") String version,
+            @Value("${zer0.linkedin.enabled:false}") boolean enabled) {
         this(jdbc, key, apiUrl, oauthUrl, version, props.identity().issuer(),
-                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build(), Clock.systemUTC());
+                HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build(), Clock.systemUTC(), enabled);
     }
 
     LinkedInConnections(JdbcClient jdbc, String key, String apiUrl, String oauthUrl, String version, String issuer,
-            HttpClient http, Clock clock) {
+            HttpClient http, Clock clock, boolean enabled) {
         this.jdbc = jdbc;
+        this.enabled = enabled;
         this.key = parse(key);
         this.api = base(apiUrl, "https://api.linkedin.com");
         this.oauth = base(oauthUrl, "https://www.linkedin.com");
@@ -181,9 +184,17 @@ public class LinkedInConnections {
         return new SecretKeySpec(raw, "AES");
     }
 
-    /** Whether LinkedIn can be connected: there is an encryption key. */
+    /**
+     * Whether LinkedIn page lending is switched on (ZER0_LINKEDIN_ENABLED, default off: C.7 is dormant). When off,
+     * the admin section and routes are gone, linkedin is not a link target and the token exchange refuses it.
+     */
+    public boolean enabled() {
+        return enabled;
+    }
+
+    /** Whether LinkedIn can be connected: switched on and there is an encryption key. */
     public boolean configured() {
-        return key != null;
+        return enabled && key != null;
     }
 
     /** The redirect URL the tenant's LinkedIn app must list, and that Zer0 sends. */

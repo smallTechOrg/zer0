@@ -86,6 +86,9 @@ zer0:
   # C.7: the tenant's LinkedIn page connection (the tenant's own LinkedIn app; client secret and tokens stored
   # encrypted with this key, base64 of 32 random bytes; by default the Google connections key). Unset = no LinkedIn.
   linkedin:
+    # Off by default: C.7 is dormant (the LinkedIn app approval route was dropped). true = the section, routes,
+    # link target and token exchange work.
+    enabled: ${ZER0_LINKEDIN_ENABLED:false}
     connections-key: ${ZER0_LINKEDIN_CONNECTIONS_KEY:${zer0.google-connections.key:}}
     api-url: ${ZER0_LINKEDIN_API_URL:https://api.linkedin.com}
     oauth-url: ${ZER0_LINKEDIN_OAUTH_URL:https://www.linkedin.com}

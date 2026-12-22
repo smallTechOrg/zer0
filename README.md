@@ -355,7 +355,7 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_GITHUB_APP_KEY` | secret `zer0-github-app-key`, optional | the GitHub App's private key (PEM) |
 | `ZER0_GITHUB_CLIENT_SECRET` | secret `zer0-github-client-secret`, optional | the GitHub App's OAuth client secret (checks who installed the app) |
 | `ZER0_FIGMA_CONNECTIONS_KEY` | secret `zer0-figma-connections-key`, optional | encrypts the tenant Figma tokens (spec/identity.md C.6), base64 of 32 bytes; default: `ZER0_GOOGLE_CONNECTIONS_KEY`. With either set, tenant admins paste a Figma personal access token at `/admin/t/<tenant>/connections` and agents borrow it (agent link to `figma`, scope `figma:read`) |
-| `ZER0_LINKEDIN_CONNECTIONS_KEY` | secret `zer0-linkedin-connections-key`, optional | encrypts each tenant's LinkedIn app secret and tokens (spec/identity.md C.7), base64 of 32 bytes; default: `ZER0_GOOGLE_CONNECTIONS_KEY`. With either set, tenant admins store their own LinkedIn app and connect a page at `/admin/t/<tenant>/connections`, and agents borrow it (agent link to `linkedin`, scopes `linkedin:post`, `linkedin:read`). `ZER0_LINKEDIN_VERSION` (variable, default `202511`) is the `LinkedIn-Version` header |
+| `ZER0_LINKEDIN_CONNECTIONS_KEY` | secret `zer0-linkedin-connections-key`, optional | encrypts each tenant's LinkedIn app secret and tokens (spec/identity.md C.7), base64 of 32 bytes; default: `ZER0_GOOGLE_CONNECTIONS_KEY`. Dormant unless `ZER0_LINKEDIN_ENABLED=true` (default off). Then, with either key set, tenant admins store their own LinkedIn app and connect a page at `/admin/t/<tenant>/connections`, and agents borrow it (agent link to `linkedin`, scopes `linkedin:post`, `linkedin:read`). `ZER0_LINKEDIN_VERSION` (variable, default `202511`) is the `LinkedIn-Version` header |
 | `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`, `_ACCOUNT0`, `_INBOX0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent: `account0-zer0-client-secret`, `inbox0-zer0-client-secret`); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
 | `ZER0_LLM_MODEL` | variable, optional | the **starting** default model (default `claude-haiku-5-5`); after that the model is chosen on `/admin/models` without a redeploy |
@@ -441,7 +441,7 @@ with read scopes (Figma section, **Connect Figma**; **Replace token** / **Remove
 role on content0 is enough for both. content0 sends the lent Figma token in the header the answer names
 (`figma_header`: `X-Figma-Token`) and asks again after `expires_in` (one hour).
 
-**Borrowing a LinkedIn page (content0).** Each tenant uses its own LinkedIn app (LinkedIn Developers: associate it
+**Borrowing a LinkedIn page (content0), dormant.** Off unless `ZER0_LINKEDIN_ENABLED=true` (spec/identity.md C.7). Each tenant uses its own LinkedIn app (LinkedIn Developers: associate it
 with the company page, request the Community Management API, add `<ZER0_PUBLIC_URL>/admin/connections/linkedin/callback`
 as an authorized redirect URL). On `/admin/t/<tenant>/connections` paste its client ID and secret (**Save app**), then
 **Connect LinkedIn** as a page admin and choose the page. On Agent links add `content0 → linkedin` with

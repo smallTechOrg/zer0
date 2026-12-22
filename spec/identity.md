@@ -260,6 +260,14 @@ content0 (brand setup reads a design file's styles and frames' text).
 
 ### C.7 Borrowed connections: LinkedIn page (content0)
 
+> **Dormant (2026-12-22).** Off by default (`ZER0_LINKEDIN_ENABLED`, default `false`). The owner dropped the LinkedIn
+> Community Management API route because LinkedIn's app approval does not work for us; content0 posts from its
+> ready-to-post pack instead, and a browser-automation publisher (SMA-187) is the future route. The code stays. While
+> off: the connections page has no LinkedIn section, its admin actions and `/admin/connections/linkedin/callback`
+> answer 404, `linkedin` is not offered on agent links, and a token exchange with `audience=linkedin` is refused with
+> `invalid_target` "LinkedIn page lending is switched off in this Zer0." With the setting `true`, everything below
+> applies.
+
 Same shape as C.5 and C.6: Zer0 holds one LinkedIn connection per tenant and lends it; agents keep no LinkedIn keys.
 First user: content0 (publishes posts to the tenant's LinkedIn company page and reads their numbers).
 
@@ -673,6 +681,7 @@ managed on the admin page.
 | `ZER0_DELEGATION_TTL_SIGNIN` / `ZER0_DELEGATION_TTL_IDENTITY` (v1.1) | variable | `PT12H` / `PT30M` |
 | `ZER0_FIGMA_CONNECTIONS_KEY` (C.6) | secret | `ZER0_GOOGLE_CONNECTIONS_KEY`; neither set: Figma is not offered |
 | `ZER0_FIGMA_API_URL` (C.6) | variable | `https://api.figma.com` |
+| `ZER0_LINKEDIN_ENABLED` (C.7) | variable | `false` (C.7 dormant) |
 | `ZER0_LINKEDIN_CONNECTIONS_KEY` (C.7) | secret | `ZER0_GOOGLE_CONNECTIONS_KEY`; neither set: LinkedIn is not offered |
 | `ZER0_LINKEDIN_VERSION` (C.7) | variable | `202511` (the `LinkedIn-Version` header) |
 | `ZER0_LINKEDIN_API_URL` / `ZER0_LINKEDIN_OAUTH_URL` (C.7) | variable | `https://api.linkedin.com` / `https://www.linkedin.com` |

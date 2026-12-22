@@ -259,8 +259,11 @@ public class ConnectionsPageController {
      * again), then a page admin connects through LinkedIn OAuth, then the admin chooses the page agents post as.
      */
     private void linkedinSection(StringBuilder b, String base, String tenant, WebSessions.Session s) {
+        if (linkedin == null || !linkedin.enabled()) {
+            return; // C.7 is dormant unless ZER0_LINKEDIN_ENABLED
+        }
         b.append("<h2>LinkedIn</h2>");
-        if (linkedin == null || !linkedin.configured()) {
+        if (!linkedin.configured()) {
             b.append("<p>Zer0's LinkedIn connection is not set up on this server (no connections key).</p>");
             return;
         }
@@ -367,6 +370,9 @@ public class ConnectionsPageController {
             return refused.get();
         }
         String action = String.valueOf(form.getFirst("action"));
+        if (action.startsWith("linkedin-") && (linkedin == null || !linkedin.enabled())) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("");
+        }
         if (workspace != null && "workspace-check".equals(action)) {
             Directory.Tenant t = directory.tenant(tenant).orElseThrow();
             String me = session.get().user().email();
@@ -476,6 +482,9 @@ public class ConnectionsPageController {
     public ResponseEntity<String> linkedinCallback(@RequestParam(name = "code", required = false) String code,
             @RequestParam(name = "state", required = false) String state,
             @RequestParam(name = "error", required = false) String error, HttpServletRequest request) {
+        if (linkedin == null || !linkedin.enabled()) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND).body("");
+        }
         var session = auth.session(request);
         if (session.isEmpty()) {
             return Html.redirect(WebAuth.loginFor(request));

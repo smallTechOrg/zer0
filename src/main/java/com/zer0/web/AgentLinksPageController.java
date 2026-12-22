@@ -174,7 +174,8 @@ public class AgentLinksPageController {
         if (linkSources.isEmpty() || (targets(linkable).size() < 2 && !hasConnectionTarget(linkable))) {
             b.append("<p>Links need two agents that are both registered OIDC clients (ZER0_OIDC_CLIENTS) and MCP "
                     + "agents (ZER0_MCP_SERVERS), or a registered OIDC client and a connection Zer0 lends (github, "
-                    + "google, figma, linkedin). Linkable now: ")
+                    + "google, figma" + (links.offeredScopes().containsKey(com.zer0.connections.LinkedInLending.TARGET)
+                    ? ", linkedin" : "") + "). Linkable now: ")
                     .append(linkable.isEmpty() ? "none" : Html.e(String.join(", ", linkable))).append(".</p>");
         } else {
             b.append("<form method=\"post\" action=\"").append(action).append("\">").append(Html.csrf(s))
