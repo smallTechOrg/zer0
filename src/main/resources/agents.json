@@ -62,6 +62,13 @@
         "https://scraper0.smalltech.in/auth/zer0/callback",
         "https://scraper0-staging-web-a23rjysfbq-uc.a.run.app/auth/zer0/callback"
       ]
+    },
+    {
+      "name": "code0",
+      "title": "code0: builds apps and changes repos",
+      "url": "https://code0.smalltech.in",
+      "mcp": "https://code0.smalltech.in/mcp",
+      "redirect_uris": ["https://code0.smalltech.in/auth/zer0/callback"]
     }
   ]
 }

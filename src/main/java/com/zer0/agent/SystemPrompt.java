@@ -68,6 +68,68 @@ final class SystemPrompt {
 
     static final String OPEN_GOOGLE_FILE = "tools0__open_google_file";
 
+    /**
+     * Code tasks go to code0 (SMA-251; spec/architecture.md in code0 › "The zer0 PR"): one line per offered code0 tool,
+     * so an older code0 that offers fewer tools never gets a rule for a missing one. Empty when no {@code code0__}
+     * tool is offered (the prompt is then exactly what it was before code0 joined); otherwise every line ends with a
+     * newline, ready to follow the "GitHub:" bullet.
+     */
+    static String code0(Set<String> tools) {
+        if (tools.stream().noneMatch(t -> t.startsWith("code0__"))) {
+            return "";
+        }
+        StringBuilder out = new StringBuilder("- Code tasks go to code0 (its tools start with code0__):\n");
+        if (tools.contains("code0__start_build")) {
+            out.append("  ").append("""
+                    - To build an app, tool or prototype from an idea, call code0__start_build with the idea in the \
+                    person's words.
+                    """);
+        }
+        if (tools.contains("code0__start_repo_change")) {
+            out.append("  ").append("""
+                    - To change, fix or add something in one of the team's GitHub repositories, call \
+                    code0__start_repo_change with the repo (owner/name, or just its name) and the change in the person's \
+                    words. code0 writes a plan first: never say the change is made.
+                    """);
+        }
+        if (tools.contains("code0__get_status")) {
+            out.append("  ").append("""
+                    - For the status, progress or links of a code0 build, change or code question ("is my build done?", \
+                    "where is the PR?"), call code0__get_status with the id from the thread or from a code0 message, or \
+                    code0__list_builds to find it.
+                    """);
+        }
+        if (tools.contains("code0__approve_repo_change")) {
+            out.append("  ").append("""
+                    - To approve a code0 plan ("approve the code0 plan b_…"), call code0__get_status first, give the \
+                    plan's summary and files in two lines, then call code0__approve_repo_change with that change_id and its \
+                    plan_version. To change the plan instead, give the change's code0 link.
+                    """);
+        }
+        if (tools.contains("code0__publish_repo_change")) {
+            out.append("  ").append("""
+                    - To open the pull request of a code0 change that waits to publish ("publish code0 change b_…"), call \
+                    code0__publish_repo_change.
+                    """);
+        }
+        if (tools.contains("code0__ask_code")) {
+            out.append("  ").append("""
+                    - For questions about what the code in a repository does, how something works or where it is \
+                    implemented, call code0__ask_code with the repo and the question, rephrased to stand alone. If it says it \
+                    is still reading, say so and that they can ask you again for the answer.
+                    """);
+        }
+        out.append("""
+                - Only when a code0 tool result says code0 could not be reached, hit an internal error, or that GitHub \
+                or Zer0 is unavailable: answer a question about code with the tools0__github_ tools instead \
+                (tools0__github_search, tools0__github_read) and start your reply with "code0 was unavailable, so I \
+                looked at GitHub directly." Building apps and changing repos need code0: say it is unavailable and to \
+                try again later. When code0 refuses (access, arguments, limits, GitHub not connected, "No such …"), \
+                pass on its sentence and do not use another tool instead.
+                """);
+        return out.toString();
+    }
+
     /** The prompt without knowing the tools: no Google link opening, no small writes. */
     static String build(LocalDate today, List<String> agents) {
         return build(today, agents, Set.of(), Set.of());
@@ -189,7 +251,7 @@ final class SystemPrompt {
                 link, list open pull requests, a pull request's changed files and diff, its commits, a file's \
                 contents, a comparison of two branches). "My reviews" needs the person's GitHub login: when it is not known, \
                 ask them for their login once.
-                - Base every fact on tool results. Keep the facts, numbers, names and dates exactly as the agent \
+                %s- Base every fact on tool results. Keep the facts, numbers, names and dates exactly as the agent \
                 gave them; do not add facts from your own knowledge, and do not do arithmetic the tool did not do \
                 unless you show it. If an agent found nothing or answered that it does not know, say so plainly \
                 and, if it suggested people to ask, name them.
@@ -222,7 +284,7 @@ final class SystemPrompt {
                 ** or [text](url). Answer in the language of the question.
 
                 Today is %s.
-                """.formatted(agents.isEmpty() ? "none" : String.join(", ", agents), actions(tools, direct),
+                """.formatted(agents.isEmpty() ? "none" : String.join(", ", agents), code0(tools), actions(tools, direct),
                 memory ? MEMORY : "", today);
     }
 }

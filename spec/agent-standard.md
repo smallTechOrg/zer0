@@ -88,5 +88,6 @@ Kept up to date by the work that changes them (SMA-176, SMA-121, SMA-128, SMA-18
 | account0 | yes | yes (no-login mode only on a developer machine) | yes | yes | yes |
 | inbox0 | yes | yes | yes (`search_mail` `total` is Gmail's estimate) | yes | yes |
 | scraper0 | yes | yes | yes | yes | yes |
+| code0 | yes | yes (dev login only on a developer machine) | yes (`list_builds` `limit` 20/50 with `total` / `truncated`) | yes (`status`, `version`) | yes |
 
 State on 2026-12-10. No agent reads an old setting name any more. Every agent's `/health` has an uptime check (infra `monitoring_alerts.tf`).
