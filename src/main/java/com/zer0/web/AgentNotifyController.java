@@ -7,6 +7,7 @@ import com.zer0.identity.Directory;
 import com.zer0.identity.OidcClients;
 import com.zer0.identity.Roles;
 import com.zer0.slack.AgentNotifier;
+import com.zer0.slack.AgentOrigins;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
@@ -110,7 +111,7 @@ public class AgentNotifyController {
         AgentNotifier.Notification n = new AgentNotifier.Notification(agent, tenant, string(body, "recipient_sub"),
                 string(body, "kind"), string(body, "title"), string(body, "text"), string(body, "url"),
                 string(body, "demo_url"), deadline == null ? null : OffsetDateTime.parse(deadline).toInstant(),
-                string(body, "dedupe_key"));
+                string(body, "dedupe_key"), string(body, "ref"));
         AgentNotifier.Outcome outcome = notifier.notify(n);
         return switch (outcome) {
             case DELIVERED -> answer(HttpStatus.ACCEPTED, Map.of("delivered", true));
@@ -165,6 +166,9 @@ public class AgentNotifyController {
         String key = string(body, "dedupe_key");
         if (key == null || !DEDUPE_KEY.matcher(key).matches()) {
             return "dedupe_key must be 1-" + MAX_DEDUPE_KEY + " printable ASCII characters without spaces";
+        }
+        if (!nullOr(body, "ref") || (string(body, "ref") != null && !AgentOrigins.validRef(string(body, "ref")))) {
+            return "ref must be 1-100 printable ASCII characters without spaces, or null";
         }
         return null;
     }

@@ -4,12 +4,15 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.zer0.identity.Directory;
 import com.zer0.identity.Roles;
+import com.zer0.memory.ChannelMessages;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -38,7 +41,13 @@ public class AgentNotifier {
 
     /** What an agent asked to send; every field already validated (AgentNotifyController). */
     public record Notification(String agent, String tenant, String recipientSub, String kind, String title,
-            String text, String url, String demoUrl, Instant deadlineAt, String dedupeKey) {}
+            String text, String url, String demoUrl, Instant deadlineAt, String dedupeKey, String ref) {
+
+        public Notification(String agent, String tenant, String recipientSub, String kind, String title, String text,
+                String url, String demoUrl, Instant deadlineAt, String dedupeKey) {
+            this(agent, tenant, recipientSub, kind, title, text, url, demoUrl, deadlineAt, dedupeKey, null);
+        }
+    }
 
     /** The answer: delivered (or a repeat of a delivered one), not delivered with a reason, or Slack failed. */
     public enum Outcome {
@@ -70,9 +79,11 @@ public class AgentNotifier {
     private final AskerAccess access;
     private final SlackApi slack;
     private final com.zer0.log.ConversationLog conversations;
+    private final AgentOrigins origins;
 
     public AgentNotifier(JdbcClient jdbc, Directory directory, AskerAccess access, SlackApi slack,
-            com.zer0.log.ConversationLog conversations) {
+            com.zer0.log.ConversationLog conversations, AgentOrigins origins) {
+        this.origins = origins;
         this.conversations = conversations;
         this.jdbc = jdbc;
         this.directory = directory;
@@ -116,6 +127,7 @@ public class AgentNotifier {
      */
     private Optional<Outcome> claim(Notification n) {
         jdbc.sql("DELETE FROM agent_notification WHERE created_at < now() - interval '2 days'").update();
+        jdbc.sql("DELETE FROM agent_origin WHERE created_at < now() - interval '30 days'").update();
         int claimed = jdbc.sql("""
                 INSERT INTO agent_notification (agent, dedupe_key, tenant, recipient_sub, kind) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (agent, dedupe_key) DO UPDATE SET tenant = EXCLUDED.tenant,
@@ -138,6 +150,7 @@ public class AgentNotifier {
 
     private Outcome deliver(Notification n) {
         List<String> slackUsers = new ArrayList<>();
+        Set<String> recipients = new HashSet<>(); // "team:user" of every Slack account the notification is for
         Matcher slackSub = SLACK_SUB.matcher(n.recipientSub());
         if (slackSub.matches()) {
             String team = slackSub.group(1);
@@ -155,6 +168,7 @@ public class AgentNotifier {
                 return Outcome.NO_ACCESS;
             }
             slackUsers.add(user);
+            recipients.add(team + ":" + user);
         } else {
             Optional<Directory.AppUser> person = directory.user(n.recipientSub());
             if (person.isEmpty() || directory.tenantRole(n.tenant(), person.get().id()).isEmpty()) {
@@ -163,10 +177,16 @@ public class AgentNotifier {
             if (!Roles.atLeast(directory.agentRoles(n.tenant(), person.get().id()).get(n.agent()), "viewer")) {
                 return Outcome.NO_ACCESS;
             }
-            directory.slackLinksIn(n.tenant(), person.get().id()).forEach(l -> slackUsers.add(l.slackUserId()));
+            directory.slackLinksIn(n.tenant(), person.get().id()).forEach(l -> {
+                slackUsers.add(l.slackUserId());
+                recipients.add(l.teamId() + ":" + l.slackUserId());
+            });
             if (slackUsers.isEmpty()) {
                 return Outcome.NO_SLACK_LINK;
             }
+        }
+        if (deliverInThread(n, recipients)) {
+            return Outcome.DELIVERED;
         }
         JsonArray blocks = blocks(n);
         String fallback = fallback(n);
@@ -186,16 +206,66 @@ public class AgentNotifier {
     }
 
     /**
+     * Posts the notification in the Slack thread where the person asked Zer0 to start this work, when Zer0 itself
+     * recorded that origin ({@link AgentOrigins}) for the agent's {@code ref} in this tenant and the person who asked
+     * is the recipient. Anything else, or any failure, returns false and the caller sends the DM as usual: an agent
+     * never chooses the channel.
+     */
+    private boolean deliverInThread(Notification n, Set<String> recipients) {
+        if (n.ref() == null || !AgentOrigins.validRef(n.ref())) {
+            return false;
+        }
+        try {
+            Optional<AgentOrigins.Origin> origin = origins.find(n.agent(), n.ref(), n.tenant());
+            if (origin.isEmpty() || !n.tenant().equals(origin.get().tenant())
+                    || !recipients.contains(origin.get().slackTeam() + ":" + origin.get().slackUserId())) {
+                return false;
+            }
+            AgentOrigins.Origin o = origin.get();
+            String thread = o.threadTs().isEmpty() ? null : o.threadTs();
+            String mention = "<@" + o.slackUserId() + ">";
+            JsonArray withMention = new JsonArray();
+            withMention.add(mentionBlock(mention));
+            blocks(n).forEach(withMention::add);
+            String ts = slack.postMessage(o.channelId(), thread, mention + " " + fallback(n), withMention);
+            rememberIn(n, o.channelId(), o.threadTs(), ts);
+            return true;
+        } catch (RuntimeException e) {
+            log.warn("Notify: agent={} tenant={} sub={} not posted in the thread, sending a DM: {}", n.agent(),
+                    n.tenant(), n.recipientSub(), e instanceof SlackApi.SlackException s ? s.code() : e.toString());
+            return false;
+        }
+    }
+
+    /** A context line Zer0 writes itself that pings the person (the agent's text never reaches this mrkdwn). */
+    private static JsonObject mentionBlock(String mention) {
+        JsonObject block = new JsonObject();
+        block.addProperty("type", "context");
+        JsonArray elements = new JsonArray();
+        JsonObject mrkdwn = new JsonObject();
+        mrkdwn.addProperty("type", "mrkdwn");
+        mrkdwn.addProperty("text", mention);
+        elements.add(mrkdwn);
+        block.add("elements", elements);
+        return block;
+    }
+
+    /**
      * Keeps the delivered notification as a turn of the person's DM conversation, so that "approve it" in that DM
      * reaches the agent with what Zer0 told them. Never fails the delivery: a failure is logged and ignored.
      */
     private void remember(Notification n, String dmChannel, String ts) {
+        rememberIn(n, dmChannel, "", ts);
+    }
+
+    /** As {@link #remember} for any conversation: the DM (empty thread key) or the thread the work was asked in. */
+    private void rememberIn(Notification n, String channel, String threadKey, String ts) {
         try {
-            long conversation = conversations.conversation(dmChannel, "", true, null);
+            long conversation = conversations.conversation(channel, threadKey, ChannelMessages.isDm(channel), null);
             conversations.insertNotification(conversation, "(Zer0 sent you this notification on behalf of "
                     + oneLine(n.agent()) + "; no question was asked)", memo(n), ts);
         } catch (RuntimeException e) {
-            log.warn("Notify: agent={} tenant={} sub={} not kept in the DM conversation: {}", n.agent(), n.tenant(),
+            log.warn("Notify: agent={} tenant={} sub={} not kept in the conversation: {}", n.agent(), n.tenant(),
                     n.recipientSub(), e.toString());
         }
     }

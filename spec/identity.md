@@ -405,7 +405,7 @@ Content-Type: application/json
 { "v": 1, "agent": "code0", "tenant": "smalltech", "recipient_sub": "u_…" | "slack:<team>:<user>",
   "kind": "needs_you" | "succeeded" | "failed", "title": "≤ 150 characters", "text": "≤ 1000 characters",
   "url": "https://…", "demo_url": "https://…" | null, "deadline_at": "2026-12-04T15:10:00Z" | null,
-  "dedupe_key": "code0:<build_id>:<event_seq>" }
+  "dedupe_key": "code0:<build_id>:<event_seq>", "ref": "<build or change id>" | null }
 ```
 
 1. **Client.** client_secret_basic exactly as `POST /oauth2/token` (form-url-encoded id and secret, compared in constant
@@ -416,7 +416,8 @@ Content-Type: application/json
    one of the three; `title` 1–150 and `text` 1–1000 characters (Unicode code points, not blank); `url` and
    `demo_url` (or null) absolute `https` URLs without user info, at most 2000 characters (`http` only for
    localhost); `deadline_at` null or an ISO-8601 date-time with offset, and only for `needs_you`; `dedupe_key` 1–200
-   printable ASCII characters without spaces. Unknown fields are ignored.
+   printable ASCII characters without spaces; `ref` (optional, null = absent) 1–100 printable ASCII characters without
+   spaces. Unknown fields are ignored.
 3. **Scope** (403 `forbidden`): `agent` must equal the authenticated `client_id`, and `tenant` must be an existing
    tenant within the client's tenant scope (`oidc_client.tenant`; none = any tenant, as for sign-in).
 4. **Dedupe.** The pair (agent, `dedupe_key`) is claimed in one statement (`agent_notification`, V17). If the agent sent
@@ -436,6 +437,16 @@ Content-Type: application/json
    `<!date^…^{date_short_pretty} at {time}|… UTC>`, so each reader sees their own local time. Link buttons to `url`
    ("Answer in <agent>" / "Open in <agent>") and `demo_url` ("Open demo"); Slack's click payload for them is ignored.
    The notification text is the kind and the title with `&`, `<`, `>` escaped.
+   **In the thread where it was asked.** When Zer0's agent calls an agent's start tool in a Slack conversation and the
+   result names the work it began (code0: `change_id` of `start_repo_change`, `build_id` of `start_build`), Zer0 records
+   (agent, ref, tenant, Slack team, channel, thread key, asker) in `agent_origin` (V18; no text; rows older than 30
+   days are deleted). A notification with a `ref` for which such a row exists in the same tenant, whose asker is the
+   recipient (a `slack:` sub compared directly; a `u_` sub through its Slack links in that workspace), is posted in that
+   channel and thread instead of by DM (a top-level DM: top level of that DM), with a `<@asker>` line Zer0 builds
+   itself so the asker is pinged, and is kept as a turn of that thread's conversation, so "approve it" there reaches
+   the agent. Never at the agent's request: an agent only gives the `ref`; the channel is only ever one Zer0 recorded
+   from its own conversation. No `ref`, no origin, another recipient, or a failed post (`not_in_channel`,
+   `channel_not_found`, archived): the DM above. Dedupe is unchanged.
 7. **Answer.** `202 {"delivered": true}` when at least one DM was sent, or for a repeat of a delivered key;
    `200 {"delivered": false, "reason": "no_slack_link" | "no_access" | "unknown_recipient"}` (the agent does not retry
    these); `503 {"delivered": false, "reason": "slack_unavailable"}` when every Slack call failed: the key is released,
@@ -469,6 +480,7 @@ is no per-client rate limit (Zer0 has no rate-limit pattern yet); dedupe and the
 | `login_state` | a Google sign-in in progress: hashed state, hashed browser binding, nonce, PKCE verifier, return path; 10 min |
 | `agent_link` (V7, v1.1) | (tenant, `source_agent`, `target_agent`) primary key, `scopes` (space-separated), `enabled`, `created_by`, `created_at`, `updated_by`, `updated_at`. No row = not allowed |
 | `delegation_grant` (V7, v1.1) | `id`, SHA-256 of the `z0d_` token, `client_id`, `user_id` (Zer0 user id = `sub`), `tenant`, `subject_jti` (unique: one delegation per subject token), `source` (`id_token` / `identity`), `created_at`, `expires_at`, `revoked_at`, `slack_user_id` (copied from the subject) |
+| `agent_origin` | (agent, ref, tenant) → Slack team, channel, thread key and asker of work Zer0 started for a person, so notifications about it reply in that thread; no message content; 30 days (V18) |
 | `agent_notification` | (agent, dedupe key) of each agent notification with tenant, sub, kind and outcome, for 24 h dedupe; no message content (V17) |
 
 **Token exchange (v1.1) implementation.** `TokenExchange` in `identity/` (called by `OidcProviderController` for the

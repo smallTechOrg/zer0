@@ -83,6 +83,9 @@ class AgentNotifyTest {
     @Autowired
     OidcClients clients;
 
+    @Autowired
+    com.zer0.slack.AgentOrigins origins;
+
     String ana;
     String owner;
 
@@ -95,7 +98,8 @@ class AgentNotifyTest {
         slack.flags.clear();
         slack.teams.clear();
         slack.failingChannels.clear();
-        jdbc.sql("DELETE FROM conversation WHERE channel_id LIKE 'D%'").update();
+        jdbc.sql("DELETE FROM conversation WHERE channel_id LIKE 'D%' OR channel_id LIKE 'C%'").update();
+        jdbc.sql("DELETE FROM agent_origin").update();
         jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T1', 'smalltech')").update();
         owner = IdentityData.user(jdbc, "owner@smalltech.in");
         IdentityData.member(jdbc, "smalltech", owner, "owner");
@@ -441,7 +445,11 @@ class AgentNotifyTest {
                 b -> b.remove("dedupe_key"),
                 b -> b.addProperty("dedupe_key", "has spaces"),
                 b -> b.addProperty("dedupe_key", "k".repeat(201)),
-                b -> b.remove("tenant"));
+                b -> b.remove("tenant"),
+                b -> b.addProperty("ref", "has space"),
+                b -> b.addProperty("ref", "r".repeat(101)),
+                b -> b.addProperty("ref", 5),
+                b -> b.addProperty("ref", ""));
         for (Consumer<JsonObject> change : bad) {
             JsonObject b = body(ana, change);
             MockHttpServletResponse r = send(b);
@@ -508,5 +516,140 @@ class AgentNotifyTest {
             jdbc.sql("ALTER TABLE turn_tmp RENAME TO turn").update();
         }
         assertThat(posts()).hasSize(1);
+    }
+
+    // ---- delivery in the thread where the work was asked ----
+
+    void origin(String ref, String channel, String thread, String slackUser) {
+        origins.record(new com.zer0.slack.AgentOrigins.Origin("code0", ref, "smalltech", "T1", channel, thread,
+                slackUser));
+    }
+
+    JsonObject withRef(String recipient, String ref) {
+        return body(recipient, b -> b.addProperty("ref", ref));
+    }
+
+    long turnsIn(String channel, String thread) {
+        return jdbc.sql("SELECT count(*) FROM turn t JOIN conversation c ON c.id = t.conversation_id "
+                + "WHERE c.channel_id = ? AND c.thread_ts = ?").param(channel).param(thread).query(Long.class).single();
+    }
+
+    @Test
+    void aNotificationWithTheRefOfWorkAskedInAChannelThreadIsPostedInThatThreadAndPingsTheAsker() throws Exception {
+        origin("b_5h4auxu2uz", "CPUB", "1700.100", "UANA");
+        assertDelivered(send(withRef(ana, "b_5h4auxu2uz")));
+
+        assertThat(slack.calls("conversations.open")).isEmpty();
+        assertThat(posts()).hasSize(1);
+        JsonObject message = posts().get(0).body();
+        assertThat(message.get("channel").getAsString()).isEqualTo("CPUB");
+        assertThat(message.get("thread_ts").getAsString()).isEqualTo("1700.100");
+        assertThat(message.get("text").getAsString()).isEqualTo("<@UANA> ✅ Done: Your build is ready");
+        JsonArray blocks = message.getAsJsonArray("blocks");
+        JsonObject ping = blocks.get(0).getAsJsonObject();
+        assertThat(ping.get("type").getAsString()).isEqualTo("context");
+        assertThat(ping.getAsJsonArray("elements").get(0).getAsJsonObject().get("text").getAsString()).isEqualTo("<@UANA>");
+        // The agent's own text stays plain_text.
+        assertThat(blocks.get(1).getAsJsonObject().get("type").getAsString()).isEqualTo("header");
+        assertThat(blocks.get(2).getAsJsonObject().getAsJsonObject("text").get("type").getAsString()).isEqualTo("plain_text");
+        // "approve it" in that thread reaches the agent with the notification as context.
+        var history = conversations.history(conversations.conversation("CPUB", "1700.100", false, null), 10);
+        assertThat(history).hasSize(1);
+        assertThat(history.get(0).reply()).contains("Done: Your build is ready");
+        assertThat(turnsIn("DUANA", "")).isZero();
+    }
+
+    @Test
+    void workAskedInADmIsPostedInThatDmAtTopLevelOrInItsThread() throws Exception {
+        origin("b_dm1", "DUANA", "", "UANA");
+        origin("b_dm2", "DUANA", "1800.200", "UANA");
+        assertDelivered(send(withRef(ana, "b_dm1")));
+        assertDelivered(send(withRef(ana, "b_dm2")));
+
+        assertThat(slack.calls("conversations.open")).isEmpty();
+        assertThat(posts()).hasSize(2);
+        assertThat(posts().get(0).body().has("thread_ts")).isFalse();
+        assertThat(posts().get(0).body().get("channel").getAsString()).isEqualTo("DUANA");
+        assertThat(posts().get(1).body().get("thread_ts").getAsString()).isEqualTo("1800.200");
+        assertThat(turnsIn("DUANA", "")).isEqualTo(1);
+        assertThat(turnsIn("DUANA", "1800.200")).isEqualTo(1);
+    }
+
+    @Test
+    void aSlackSubRecipientMatchesTheOriginAskerDirectly() throws Exception {
+        origin("b_s1", "CPUB", "1700.100", "UANA");
+        assertDelivered(send(withRef("slack:T1:UANA", "b_s1")));
+        assertThat(posts().get(0).body().get("channel").getAsString()).isEqualTo("CPUB");
+    }
+
+    @Test
+    void withoutARefAnUnknownRefOrAnotherRecipientTheDmIsUsedAsBefore() throws Exception {
+        origin("b_x", "CPUB", "1700.100", "UANA");
+        assertDelivered(send(body(ana)));                                  // no ref
+        assertDelivered(send(withRef(ana, "b_unknown")));                  // no origin for that ref
+        String bob = IdentityData.user(jdbc, "bob@smalltech.in");
+        IdentityData.member(jdbc, "smalltech", bob, "member");
+        IdentityData.role(jdbc, "smalltech", bob, "code0", "viewer");
+        link("T1", "UBOB", bob);
+        assertDelivered(send(withRef(bob, "b_x")));                        // bob is not who asked
+        origin("b_other", "CPUB", "1700.100", "UANA");
+        jdbc.sql("UPDATE agent_origin SET slack_team = 'T2' WHERE ref = 'b_other'").update();
+        assertDelivered(send(withRef(ana, "b_other")));                    // same user id, other workspace
+        assertThat(posts()).hasSize(4);
+        assertThat(posts().stream().map(c -> c.body().get("channel").getAsString()))
+                .containsExactly("DUANA", "DUANA", "DUBOB", "DUANA");
+        assertThat(turnsIn("CPUB", "1700.100")).isZero();
+    }
+
+    @Test
+    void anOriginOfAnotherTenantOrAgentIsNeverUsed() throws Exception {
+        origins.record(new com.zer0.slack.AgentOrigins.Origin("code0", "b_t", "othertenant", "T1", "CPUB", "1.1", "UANA"));
+        origins.record(new com.zer0.slack.AgentOrigins.Origin("sales0", "b_a", "smalltech", "T1", "CPUB", "1.1", "UANA"));
+        assertDelivered(send(withRef(ana, "b_t")));
+        assertDelivered(send(withRef(ana, "b_a")));
+        assertThat(posts().stream().map(c -> c.body().get("channel").getAsString())).containsExactly("DUANA", "DUANA");
+    }
+
+    @Test
+    void ifThePostInTheThreadFailsTheDmIsSentAndTheAnswerIsStill202() throws Exception {
+        origin("b_f", "CGONE", "1700.100", "UANA");
+        slack.failingChannels.add("CGONE");
+        assertDelivered(send(withRef(ana, "b_f")));
+        assertThat(posts()).hasSize(2); // the failed attempt (recorded by the fake) and the DM
+        assertThat(posts().get(1).body().get("channel").getAsString()).isEqualTo("DUANA");
+        assertThat(turnsIn("CGONE", "1700.100")).isZero();
+        assertThat(dmTurns()).isEqualTo(1);
+    }
+
+    @Test
+    void aDedupeRepeatDoesNotPostInTheThreadTwice() throws Exception {
+        origin("b_d", "CPUB", "1700.100", "UANA");
+        JsonObject b = withRef(ana, "b_d");
+        assertDelivered(send(b));
+        assertDelivered(send(b));
+        assertThat(posts()).hasSize(1);
+        assertThat(turnsIn("CPUB", "1700.100")).isEqualTo(1);
+    }
+
+    @Test
+    void theOriginIsReadFromTheStartToolsResultAndOldOnesArePruned() {
+        var change = JsonParser.parseString("{\"change_id\":\"b_5h4auxu2uz\",\"repo\":\"acme/app\"}").getAsJsonObject();
+        var build = JsonParser.parseString("{\"build_id\":\"b_123\"}").getAsJsonObject();
+        assertThat(com.zer0.slack.AgentOrigins.startedRef("code0", "start_repo_change", change)).isEqualTo("b_5h4auxu2uz");
+        assertThat(com.zer0.slack.AgentOrigins.startedRef("code0", "start_build", build)).isEqualTo("b_123");
+        // Other tools, other agents, a missing or odd id: no origin.
+        assertThat(com.zer0.slack.AgentOrigins.startedRef("code0", "get_status", build)).isNull();
+        assertThat(com.zer0.slack.AgentOrigins.startedRef("code0", "start_build", change)).isNull();
+        assertThat(com.zer0.slack.AgentOrigins.startedRef("tools0", "start_build", build)).isNull();
+        assertThat(com.zer0.slack.AgentOrigins.startedRef("code0", "start_build", null)).isNull();
+        assertThat(com.zer0.slack.AgentOrigins.startedRef("code0", "start_build",
+                JsonParser.parseString("{\"build_id\":\"a b\"}").getAsJsonObject())).isNull();
+
+        origin("b_old", "CPUB", "1.1", "UANA");
+        jdbc.sql("UPDATE agent_origin SET created_at = now() - interval '31 days'").update();
+        assertThat(origins.find("code0", "b_old", "smalltech")).isEmpty();
+        origin("b_new", "CPUB", "1.1", "UANA");
+        assertThat(origins.find("code0", "b_new", "smalltech")).isPresent();
+        assertThat(jdbc.sql("SELECT count(*) FROM agent_origin").query(Long.class).single()).isEqualTo(1); // pruned
     }
 }

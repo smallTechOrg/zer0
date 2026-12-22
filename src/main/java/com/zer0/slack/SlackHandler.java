@@ -90,12 +90,14 @@ public class SlackHandler {
     private final ChannelFeedback feedback;
     private final ProactiveReplies proactive;
     private final TrackedItems tracked;
+    private final AgentOrigins origins;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
             AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections,
             AskerAccess access, ChannelSettings settings, AddressClassifier classifier, ChannelMessages messages,
             Backfill backfill, ChannelBriefs briefs, ChannelFeedback feedback, ProactiveReplies proactive,
-            TrackedItems tracked) {
+            TrackedItems tracked, AgentOrigins origins) {
+        this.origins = origins;
         this.proactive = proactive;
         this.tracked = tracked;
         this.messages = messages;
@@ -459,6 +461,20 @@ public class SlackHandler {
     }
 
     /**
+     * Remembers where work an agent's start tool began was asked for (channel, thread, asker), so the agent's later
+     * notification about it is posted there (AgentNotifier). Nothing is recorded without a ref or a known asker.
+     */
+    private void recordOrigin(String agent, String ref, AskerAccess.Asker asker, String team, String channel,
+            String threadKey) {
+        if (origins == null || ref == null || asker == null || asker.tenant() == null || asker.slackUserId() == null
+                || team == null || channel == null) {
+            return;
+        }
+        origins.record(new AgentOrigins.Origin(agent, ref, asker.tenant(), team, channel,
+                threadKey == null ? "" : threadKey, asker.slackUserId()));
+    }
+
+    /**
      * Watches what Zer0 created in a channel thread (a small write's or a confirmed action's link to a Linear issue,
      * Trello card, sales0 company or Google file), with the asker as owner. DMs and other links are left out; a failure
      * is logged and changes nothing else.
@@ -741,6 +757,7 @@ public class SlackHandler {
             for (Zer0Agent.Done d : reply.done()) {
                 if (d.ok()) {
                     trackCreated(q.channel(), q.threadKey(), q.user(), d.url());
+                    recordOrigin(d.server(), d.ref(), asker, q.teamId(), q.channel(), q.threadKey());
                 }
             }
         }
@@ -1190,6 +1207,11 @@ public class SlackHandler {
             if (done.error() == null) {
                 pending.finish(call.id(), true, done.url(), null);
                 trackCreated(card.channel(), card.threadTs(), call.requestedBy(), done.url());
+                String ref = AgentOrigins.startedRef(call.server(), call.tool(), done.structured());
+                // A top-level DM is Zer0's conversation with the empty thread key; a card there has no thread.
+                String key = ChannelMessages.isDm(card.channel()) && card.threadTs() != null
+                        && card.threadTs().equals(card.ts()) ? "" : card.threadTs();
+                recordOrigin(call.server(), ref, presser, presser.teamId(), card.channel(), key);
                 return "✅ " + (done.link() != null ? done.link() : summary(call));
             }
             pending.finish(call.id(), false, null, done.error());
@@ -1235,14 +1257,14 @@ public class SlackHandler {
         return "Working";
     }
 
-    private record McpResultView(String error, String url, String link) {}
+    private record McpResultView(String error, String url, String link, JsonObject structured) {}
 
     private static McpResultView view(com.zer0.mcp.McpClient.Result result) {
         if (result.isError()) {
             String err = text(result.structured(), "error") != null ? text(result.structured(), "error")
                     : text(result.structured(), "message") != null ? text(result.structured(), "message")
                     : result.text() == null || result.text().isBlank() ? "the tool reported an error" : result.text();
-            return new McpResultView(err.length() > 300 ? err.substring(0, 299) + "…" : err, null, null);
+            return new McpResultView(err.length() > 300 ? err.substring(0, 299) + "…" : err, null, null, null);
         }
         JsonObject s = result.structured();
         String url = text(s, "url");
@@ -1250,7 +1272,7 @@ public class SlackHandler {
         boolean web = url != null && url.startsWith("http");
         // No label and no link: null, and the caller shows the proposal's summary instead.
         String link = label == null && !web ? null : ReplyRenderer.link(url, label == null ? "the result" : label);
-        return new McpResultView(null, url, link);
+        return new McpResultView(null, url, link, s);
     }
 
     private void ephemeral(String channel, String threadTs, String user, String text) {
