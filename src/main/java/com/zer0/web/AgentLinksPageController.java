@@ -34,7 +34,7 @@ public class AgentLinksPageController {
             "saved", "Saved.",
             "exists", "That link already exists.",
             "same", "An agent cannot be linked to itself.",
-            "unknown-agent", "Both agents must be registered OIDC clients that are also MCP agents.",
+            "unknown-agent", "The source must be a registered OIDC client, and links between two agents need both to be MCP agents too.",
             "bad-scope", "Only the scopes the target agent offers can be ticked.",
             "not-found", "That link does not exist.",
             "bad-input", "Some values were not valid.");
@@ -59,6 +59,24 @@ public class AgentLinksPageController {
         List<String> mcp = agents.servers();
         return clients.all().stream().map(OidcClients.Client::clientId).filter(mcp::contains).sorted().toList();
     }
+
+    /**
+     * Link sources: the linkable agents and, when a connection (github, google) can be a target, every registered OIDC
+     * client: the exchange authenticates the OIDC client, not an MCP server (code0 borrows GitHub this way).
+     */
+    List<String> linkSources(List<String> linkable) {
+        if (!hasConnectionTarget(linkable)) {
+            return linkable;
+        }
+        return clients.all().stream().map(OidcClients.Client::clientId).sorted().toList();
+    }
+
+    private boolean hasConnectionTarget(List<String> linkable) {
+        return targets(linkable).stream().anyMatch(CONNECTIONS::contains);
+    }
+
+    private static final List<String> CONNECTIONS = List.of(com.zer0.connections.GitHubLending.TARGET,
+            com.zer0.connections.GoogleLending.TARGET);
 
     /**
      * Link targets: the linkable agents, plus connections Zer0 lends when they are offered: github (SMA-202) and google
@@ -152,14 +170,16 @@ public class AgentLinksPageController {
 
         b.append("<h2>Add link</h2>");
         List<String> linkable = linkableAgents();
-        if (targets(linkable).size() < 2) {
+        List<String> linkSources = linkSources(linkable);
+        if (linkSources.isEmpty() || (targets(linkable).size() < 2 && !hasConnectionTarget(linkable))) {
             b.append("<p>Links need two agents that are both registered OIDC clients (ZER0_OIDC_CLIENTS) and MCP "
-                    + "agents (ZER0_MCP_SERVERS). Linkable now: ")
+                    + "agents (ZER0_MCP_SERVERS), or a registered OIDC client and a connection Zer0 lends (github, "
+                    + "google). Linkable now: ")
                     .append(linkable.isEmpty() ? "none" : Html.e(String.join(", ", linkable))).append(".</p>");
         } else {
             b.append("<form method=\"post\" action=\"").append(action).append("\">").append(Html.csrf(s))
                     .append(hidden("action", "add")).append("Source (the calling agent) ")
-                    .append(select("source", linkable)).append(" → target ").append(select("target", targets(linkable)))
+                    .append(select("source", linkSources)).append(" → target ").append(select("target", targets(linkable)))
                     .append(" <button>Add link</button></form><p class=\"note\">Scopes offered by each target: ");
             if (offered.isEmpty()) {
                 b.append("none configured (ZER0_AGENT_LINK_SCOPES).");
@@ -197,7 +217,10 @@ public class AgentLinksPageController {
                     return back(tenant, "same");
                 }
                 List<String> linkable = linkableAgents();
-                if (!linkable.contains(source) || !targets(linkable).contains(target)) {
+                List<String> targets = targets(linkable);
+                boolean validSource = CONNECTIONS.contains(target) ? linkSources(linkable).contains(source)
+                        : linkable.contains(source);
+                if (!validSource || !targets.contains(target)) {
                     return back(tenant, "unknown-agent");
                 }
                 result = links.add(tenant, source, target, by);

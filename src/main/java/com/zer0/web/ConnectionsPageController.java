@@ -129,8 +129,10 @@ public class ConnectionsPageController {
         }
         b.append("<p class=\"note\">Agents borrow GitHub through Zer0, never with their own keys: enable an agent link "
                 + "to <b>github</b> on <a href=\"").append(base).append("/agent-links\">Agent links</a> with "
-                + "github:read (code, issues, pull requests) and, if wanted, github:write (comments and new issues; "
-                + "only for people with the editor role on that agent). Each token lasts at most an hour.</p>");
+                + "github:read (code, issues, pull requests), and only if wanted github:write (comments and issues), "
+                + "github:code.write (push branches and open pull requests) or github:repo.create (create "
+                + "repositories). Write scopes work only for people with the editor role on that agent. Each token "
+                + "lasts at most an hour.</p>");
         workspaceSection(b, base, t, s);
         return Html.page(HttpStatus.OK, "Connections · " + t.name(), b.toString(), Html.nav(true));
     }

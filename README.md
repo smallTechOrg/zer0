@@ -428,6 +428,11 @@ by Zer0 (`spec/identity.md` › contract v1.1):
   `inbox0=inbox0:invoices.read`), **Enable**. Every exchange logs one `token_exchange …` line; every link change one
   `agent_link_change …` line.
 
+**Borrowing GitHub (code0).** An OIDC client does not need to be an MCP agent to borrow a connection: connect GitHub
+on `/admin/t/<tenant>/connections`, then on Agent links add `code0 → github`, tick `github:read github:code.write
+github:repo.create` and **Enable**. code0 needs no MCP registration for this. `github:code.write` lets it push
+branches and open pull requests, `github:repo.create` lets it create repositories; both need the editor role on code0.
+
 **Local run (P14):** in `.env` add account0 and inbox0 to `ZER0_OIDC_CLIENTS` and `ZER0_MCP_SERVERS` (commented
 examples in `.env.example`, with `ZER0_OIDC_SECRET_ACCOUNT0/INBOX0` = each agent's `<AGENT>_ZER0_CLIENT_SECRET` and
 `ZER0_MCP_TOKEN_ACCOUNT0/INBOX0` = each agent's MCP token), then `./mvnw spring-boot:run`, sign in at

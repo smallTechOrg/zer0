@@ -37,15 +37,18 @@ import org.springframework.test.web.servlet.MockMvc;
  * short-lived, narrowed GitHub token through the token exchange (audience github), with every rule checked per call.
  */
 @SpringBootTest(properties = {
-        "zer0.identity.oidc-clients=tools0=https://tools0.example/auth/zer0/callback",
+        "zer0.identity.oidc-clients=tools0=https://tools0.example/auth/zer0/callback;"
+                + "code0=https://code0.example/auth/zer0/callback",
         "zer0.mcp.servers=tools0=http://127.0.0.1:1/mcp",
-        "ZER0_OIDC_SECRET_TOOLS0=" + GitHubConnectionTest.TOOLS0_SECRET})
+        "ZER0_OIDC_SECRET_TOOLS0=" + GitHubConnectionTest.TOOLS0_SECRET,
+        "ZER0_OIDC_SECRET_CODE0=" + GitHubConnectionTest.CODE0_SECRET})
 @ActiveProfiles("test")
 @AutoConfigureMockMvc
 @ExtendWith(OutputCaptureExtension.class)
 class GitHubConnectionTest {
 
     static final String TOOLS0_SECRET = "t0-oidc-secret-1234567890-abcdefghijklmn";
+    static final String CODE0_SECRET = "c0-oidc-secret-1234567890-abcdefghijklmn";
     static final FakeGitHub GITHUB = start();
 
     static FakeGitHub start() {
@@ -105,6 +108,7 @@ class GitHubConnectionTest {
         ana = IdentityData.user(jdbc, "ana@smalltech.in");
         IdentityData.member(jdbc, "smalltech", ana, "member");
         IdentityData.role(jdbc, "smalltech", ana, "tools0", "editor");
+        IdentityData.role(jdbc, "smalltech", ana, "code0", "editor");
         anaUser = directory.user(ana).orElseThrow();
         admin = IdentityData.user(jdbc, "admin@smalltech.in");
         IdentityData.member(jdbc, "smalltech", admin, "admin");
@@ -116,9 +120,13 @@ class GitHubConnectionTest {
     }
 
     void link(boolean enabled, String scopes) {
+        linkFrom("tools0", enabled, scopes);
+    }
+
+    void linkFrom(String source, boolean enabled, String scopes) {
         jdbc.sql("DELETE FROM agent_link").update();
         jdbc.sql("INSERT INTO agent_link (tenant, source_agent, target_agent, scopes, enabled) VALUES (?, ?, ?, ?, ?)")
-                .param("smalltech").param("tools0").param("github").param(scopes).param(enabled).update();
+                .param("smalltech").param(source).param("github").param(scopes).param(enabled).update();
     }
 
     void connected() {
@@ -127,8 +135,12 @@ class GitHubConnectionTest {
     }
 
     MockHttpServletResponse borrow(String role, String scope) throws Exception {
-        String identity = tokens.forAgentCall("tools0", anaUser, "smalltech", role, "U0SLACK");
-        String basic = "Basic " + Base64.getEncoder().encodeToString(("tools0:" + TOOLS0_SECRET)
+        return borrowAs("tools0", TOOLS0_SECRET, role, scope);
+    }
+
+    MockHttpServletResponse borrowAs(String client, String secret, String role, String scope) throws Exception {
+        String identity = tokens.forAgentCall(client, anaUser, "smalltech", role, "U0SLACK");
+        String basic = "Basic " + Base64.getEncoder().encodeToString((client + ":" + secret)
                 .getBytes(StandardCharsets.UTF_8));
         return mvc.perform(post("/oauth2/token").contentType(MediaType.APPLICATION_FORM_URLENCODED)
                 .header("Authorization", basic).param("grant_type", TokenExchange.GRANT_TYPE)
@@ -237,7 +249,70 @@ class GitHubConnectionTest {
     void theAgentLinksPageOffersGithubAsATarget() throws Exception {
         String html = mvc.perform(get("/admin/t/smalltech/agent-links").cookie(adminBrowser.cookie()))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
-        assertThat(html).contains("<option value=\"github\"").contains("github: github:read github:write");
+        assertThat(html).contains("<option value=\"github\"")
+                .contains("github: github:read github:write github:code.write github:repo.create");
+    }
+
+    // ---- code0: a registered OIDC client that is not an MCP agent ----
+
+    @Test
+    void codeWriteLendsContentsAndPullRequestWriteWithoutAdministration(CapturedOutput out) throws Exception {
+        connected();
+        linkFrom("code0", true, "github:read github:code.write");
+        MockHttpServletResponse r = borrowAs("code0", CODE0_SECRET, "editor", "github:code.write");
+        assertThat(r.getStatus()).isEqualTo(200);
+        assertThat(json(r).get("github_account").getAsString()).isEqualTo("smallTechOrg");
+        assertThat(GITHUB.tokenRequests.get(GITHUB.tokenRequests.size() - 1)).contains("\"contents\":\"write\"")
+                .contains("\"pull_requests\":\"write\"").contains("\"deployments\":\"read\"")
+                .doesNotContain("administration");
+        assertThat(out.getOut()).contains("token_exchange client=code0").contains("reason=github_token")
+                .doesNotContain(json(r).get("access_token").getAsString());
+    }
+
+    @Test
+    void codeWriteNeedsTheEditorRoleOnCode0() throws Exception {
+        connected();
+        linkFrom("code0", true, "github:read github:code.write");
+        jdbc.sql("UPDATE agent_role SET role = 'viewer' WHERE user_id = ? AND agent = 'code0'").param(ana).update();
+        MockHttpServletResponse r = borrowAs("code0", CODE0_SECRET, "viewer", "github:code.write");
+        assertThat(r.getStatus()).isEqualTo(400);
+        assertThat(json(r).get("error").getAsString()).isEqualTo("invalid_scope");
+        assertThat(json(r).get("error_description").getAsString()).contains("can only read on GitHub");
+        assertThat(borrowAs("code0", CODE0_SECRET, "viewer", "github:read").getStatus()).isEqualTo(200);
+    }
+
+    @Test
+    void repoCreateIsASeparateScopeThatAddsAdministrationWrite() throws Exception {
+        connected();
+        linkFrom("code0", true, "github:read github:code.write");
+        MockHttpServletResponse refused = borrowAs("code0", CODE0_SECRET, "editor", "github:repo.create");
+        assertThat(refused.getStatus()).isEqualTo(400);
+        assertThat(json(refused).get("error").getAsString()).isEqualTo("invalid_scope");
+        assertThat(json(refused).get("error_description").getAsString())
+                .isEqualTo("Scope github:repo.create is not allowed for code0 → github.");
+        assertThat(GITHUB.tokenRequests).isEmpty();
+
+        linkFrom("code0", true, "github:read github:code.write github:repo.create");
+        assertThat(borrowAs("code0", CODE0_SECRET, "editor", "github:repo.create").getStatus()).isEqualTo(200);
+        assertThat(GITHUB.tokenRequests.get(GITHUB.tokenRequests.size() - 1)).contains("\"administration\":\"write\"");
+    }
+
+    String addLink(String source, String target) throws Exception {
+        return mvc.perform(post("/admin/t/smalltech/agent-links").contentType(MediaType.APPLICATION_FORM_URLENCODED)
+                .cookie(adminBrowser.cookie()).param("_csrf", adminBrowser.csrf()).param("action", "add")
+                .param("source", source).param("target", target)).andReturn().getResponse().getHeader("Location");
+    }
+
+    @Test
+    void anyOidcClientCanBeTheSourceOfAConnectionLinkButNotOfAnAgentLink() throws Exception {
+        String html = mvc.perform(get("/admin/t/smalltech/agent-links").cookie(adminBrowser.cookie()))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        assertThat(html).contains("<option value=\"code0\"").contains("<option value=\"tools0\"");
+        jdbc.sql("DELETE FROM agent_link").update();
+        assertThat(addLink("code0", "github")).isEqualTo("/admin/t/smalltech/agent-links?msg=added");
+        assertThat(addLink("code0", "tools0")).isEqualTo("/admin/t/smalltech/agent-links?msg=unknown-agent");
+        assertThat(addLink("signin0", "github")).isEqualTo("/admin/t/smalltech/agent-links?msg=unknown-agent");
+        assertThat(jdbc.sql("SELECT count(*) FROM agent_link").query(Integer.class).single()).isEqualTo(1);
     }
 
     // ---- connecting ----
