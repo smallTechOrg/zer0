@@ -126,7 +126,7 @@ pack, account0 `spec/roadmap.md` › P14). Additions to v1 tokens: ID tokens (se
 | param | value |
 |---|---|
 | `subject_token` | the person's token the caller holds (below) |
-| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` (an ID token or an `X-Zer0-Identity`) or `urn:zer0:params:oauth:token-type:delegation` |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` (an ID token or an `X-Zer0-Identity`) or `urn:zer0:params:oauth:token-type:delegation` (also `…:mailbox`, E.4, and `…:tenant`, C.6, for background jobs) |
 | `requested_token_type` | `urn:zer0:params:oauth:token-type:delegation` or `urn:ietf:params:oauth:token-type:jwt` (default) |
 | `audience` | target agent name, e.g. `inbox0` (required for a jwt; not allowed for a delegation) |
 | `scope` | space-separated scopes for the target, e.g. `inbox0:invoices.read` (required for a jwt) |
@@ -210,6 +210,55 @@ and deployments read (push a branch, open a pull request); `github:repo.create` 
 repositories; separate because it can also delete them). The GitHub App must hold these permissions. Errors as in C.1 (`invalid_target` "GitHub is not
 connected for <tenant>…", `invalid_scope` "… can only read on GitHub …", `temporarily_unavailable` when GitHub
 fails). Zer0 caches installation tokens per permission set until 10 minutes before they expire.
+
+### C.6 Borrowed connections: Trello (SMA-219)
+
+Trello moves from tools0's own key and token into Zer0, like GitHub (C.5) and Google (E): a tenant connection Zer0
+holds and lends; agents keep no Trello keys.
+
+- **Connect.** A tenant owner or admin, on `/admin/t/<tenant>/connections`: open https://trello.com/power-ups/admin,
+  make or open a Power-Up and copy its API key; paste it, then follow "Get a token that never expires"
+  (`https://trello.com/1/authorize?expiration=never&scope=read,write&response_type=token&name=Zer0&key=<key>`, built
+  in the browser as the key is typed: a constant inline script the page CSP allows by its SHA-256 hash); paste the
+  token; Connect. Zer0 checks the pair with Trello (`GET /1/members/me`, `GET /1/tokens/{token}?fields=dateExpires`;
+  key and token only in `Authorization: OAuth oauth_consumer_key="…", oauth_token="…"`) and shows Trello's own
+  refusal ("invalid key", "invalid token", "expired token") when it fails. The page never shows the key or token
+  again; it shows the account, who connected it and when, the token's expiry ("never expires", or the date with a
+  warning within 14 days), the last check, Disconnect, and a red "Trello refused the connection: <reason>. Reconnect."
+  with the form when broken.
+- **Storage** (V19, columns of `tenant_connection`, provider `trello`): `external_id` = Trello member id,
+  `account_login` = username, `secret_enc` = `{"key","token"}` encrypted with AES-256-GCM under
+  `ZER0_GOOGLE_CONNECTIONS_KEY` (the same key as E; associated data `tenant_connection:trello:<tenant>`),
+  `token_expires_at` (null = never), `verified_at`, `broken_reason`, `broken_at`. Without the key, Trello is not
+  offered. A Trello account may serve several tenants (a GitHub installation still belongs to one).
+- **Scopes on links** (target `trello`): `trello:read`; `trello:write` needs the editor role on the calling agent.
+  **A Trello token cannot be narrowed**: Zer0 lends the same key and token for both scopes, so `trello:read` vs
+  `trello:write` is enforced by Zer0's policy (link scopes, roles) and by the agent, not by Trello.
+- **Borrow** (person asking): the exchange of C.1 with `subject_token` = the person's token,
+  `requested_token_type=urn:ietf:params:oauth:token-type:access_token`, `audience=trello`, `scope=trello:read` and/or
+  `trello:write`. Same rules as C.5: the enabled link (caller → `trello`) allows every scope, writes need editor on
+  the caller, the tenant has connected Trello and it is not broken. Response:
+  `{"access_token": "<Trello token>", "trello_key": "<API key>", "issued_token_type":
+  "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": 300, "scope",
+  "trello_account": "<username>"}`. The Trello token itself never expires; `expires_in` is Zer0's lease: the agent
+  borrows again after 5 minutes and never stores it. Log reason `trello_token`.
+- **Background jobs** (nobody asking): `subject_token=<tenant slug>`,
+  `subject_token_type=urn:zer0:params:oauth:token-type:tenant`, only with `requested_token_type=…:access_token`,
+  `audience=trello` and `scope` exactly `trello:read`. The caller must be an authenticated agent (client_secret_basic)
+  with an enabled link `<agent> → trello` in that tenant allowing `trello:read`. No person is involved, so no person or
+  role is checked; everything else as above. Another audience or token type with this subject is `invalid_request`,
+  another scope `invalid_scope`; an unknown tenant is refused like a missing link (`invalid_target`). Log reason
+  `trello_token_background`.
+- **Re-check.** Before lending, when Zer0 last checked the pair more than 10 minutes ago it calls
+  `GET /1/members/me` again. A 401 marks the connection broken (`broken_reason` = Trello's text) and refuses
+  `invalid_target` "Trello no longer accepts Zer0's connection (<reason>). Ask a Zer0 admin to reconnect it at
+  <issuer>/admin/t/<tenant>/connections."; so does every borrow until an admin reconnects (which clears it). A token
+  past its expiry is broken ("expired token") without asking Trello. Any other Trello failure (5xx, timeout, 429,
+  other 4xx) refuses `temporarily_unavailable` and changes nothing.
+- **Errors** as in C.1: `invalid_target` "Trello is not connected for <tenant>. Ask a Zer0 admin to connect it at
+  <issuer>/admin/t/<tenant>/connections." / "<agent> is not allowed to use Trello in <tenant>. Ask a Zer0 admin to
+  enable the agent link <agent> → trello."; `invalid_scope` "Scope trello:write is not allowed for <agent> → trello."
+  / "<person> can only read on Trello: changes need the editor role on <agent>."
 
 ### Testing without Zer0 (v1.1)
 
@@ -507,7 +556,7 @@ role removed or a link disabled takes effect on the next call (≤ 300 s for ide
 **Agent links page** (`/admin/t/<tenant>/agent-links`, owners and admins, CSRF on every POST): a table of links
 (source → target, scopes as checkboxes from `ZER0_AGENT_LINK_SCOPES`, enabled, last changed by/when), **Add link**
 (source and target chosen from the registered OIDC clients that are also MCP agents; source ≠ target; when the target
-is a connection (`github`, `google`) the source may be any registered OIDC client, since the exchange authenticates
+is a connection (`github`, `google`, `trello`) the source may be any registered OIDC client, since the exchange authenticates
 the OIDC client, not an MCP server), **Enable /
 Disable**, **Save scopes**. Text under the table: "A link lets <source> act for a person who has access to both agents,
 with only the scopes ticked. Zer0 checks the person's roles on every call." Changes are audit-logged
@@ -626,6 +675,8 @@ managed on the admin page.
 | `ZER0_OIDC_SECRET_<NAME>` | secret | none (admin page) |
 | `ZER0_AGENT_LINK_SCOPES` (v1.1) | variable | `inbox0=inbox0:invoices.read` (format `agent=scope scope;agent2=…`): the scopes each target agent offers on the agent-links page |
 | `ZER0_DELEGATION_TTL_SIGNIN` / `ZER0_DELEGATION_TTL_IDENTITY` (v1.1) | variable | `PT12H` / `PT30M` |
+| `ZER0_GOOGLE_CONNECTIONS_KEY` | secret `zer0-google-connections-key` | none: Google connections (E) and Trello (C.6) are off. Base64 of 32 random bytes; encrypts both |
+| `ZER0_TRELLO_API_URL` (SMA-219) | variable | `https://api.trello.com/1` (tests point it at a fake) |
 
 Assumed (v1.1): a 12-hour delegation from sign-in matches the longest agent session in use (tools0: 12 h absolute);
 a person who signs out of Zer0 everywhere or loses a role stops agent-to-agent calls at once (revocation / per-call

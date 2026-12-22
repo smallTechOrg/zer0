@@ -439,6 +439,14 @@ on `/admin/t/<tenant>/connections`, then on Agent links add `code0 → github`, 
 github:repo.create` and **Enable**. code0 needs no MCP registration for this. `github:code.write` lets it push
 branches and open pull requests, `github:repo.create` lets it create repositories; both need the editor role on code0.
 
+**Borrowing Trello (tools0, SMA-219).** Trello is a tenant connection too: an owner or admin pastes a Power-Up API
+key and a never-expiring token on `/admin/t/<tenant>/connections` (needs `ZER0_GOOGLE_CONNECTIONS_KEY`, which
+encrypts them), then on Agent links adds `tools0 → trello`, ticks `trello:read` (and `trello:write` if wanted; editor
+role on tools0) and **Enable**. tools0 borrows the key and token by token exchange with `audience=trello` (contract
+C.6 in `spec/identity.md`), as the person asking or, for background jobs, with the tenant as subject (`trello:read`
+only). Zer0 re-checks the pair with Trello every 10 minutes of use; if Trello refuses it, the page shows it in red
+until someone reconnects.
+
 **Local run (P14):** in `.env` add account0 and inbox0 to `ZER0_OIDC_CLIENTS` and `ZER0_MCP_SERVERS` (commented
 examples in `.env.example`, with `ZER0_OIDC_SECRET_ACCOUNT0/INBOX0` = each agent's `<AGENT>_ZER0_CLIENT_SECRET` and
 `ZER0_MCP_TOKEN_ACCOUNT0/INBOX0` = each agent's MCP token), then `./mvnw spring-boot:run`, sign in at

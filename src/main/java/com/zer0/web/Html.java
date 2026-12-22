@@ -54,13 +54,34 @@ public final class Html {
 
     /** A full page. {@code nav} (already HTML) is shown on top when given. */
     public static ResponseEntity<String> page(HttpStatus status, String title, String body, String nav) {
+        return page(status, title, body, nav, null);
+    }
+
+    /**
+     * A full page with one inline script (a constant, never built from request data). The CSP allows exactly that
+     * script by its SHA-256 hash; everything else stays blocked.
+     */
+    public static ResponseEntity<String> page(HttpStatus status, String title, String body, String nav, String script) {
         String html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
                 + "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
                 + "<title>" + e(title) + " · Zer0</title><style>" + STYLE + "</style></head><body>"
                 + (nav == null ? "" : "<nav>" + nav + "</nav>")
-                + "<h1>" + e(title) + "</h1>" + body + "</body></html>";
+                + "<h1>" + e(title) + "</h1>" + body + (script == null ? "" : "<script>" + script + "</script>")
+                + "</body></html>";
+        String csp = script == null ? CSP : CSP + "; script-src '" + scriptHash(script) + "'";
         return ResponseEntity.status(status).contentType(new MediaType("text", "html", java.nio.charset.StandardCharsets.UTF_8))
-                .cacheControl(CacheControl.noStore()).header("Content-Security-Policy", CSP).body(html);
+                .cacheControl(CacheControl.noStore()).header("Content-Security-Policy", csp).body(html);
+    }
+
+    /** The CSP source of an inline script: {@code sha256-<base64>}. */
+    static String scriptHash(String script) {
+        try {
+            byte[] d = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(script.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return "sha256-" + java.util.Base64.getEncoder().encodeToString(d);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     public static ResponseEntity<String> redirect(String location) {

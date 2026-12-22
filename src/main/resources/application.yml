@@ -95,6 +95,10 @@ zer0:
     client-secret: ${ZER0_GITHUB_CLIENT_SECRET:}
     api-url: ${ZER0_GITHUB_API_URL:https://api.github.com}
     web-url: ${ZER0_GITHUB_WEB_URL:https://github.com}
+  # SMA-219: a tenant's Trello connection (a Power-Up API key and token pasted on the connections page) is stored
+  # encrypted with zer0.google-connections.key; without that key Trello is not offered. Only the API base is set here.
+  trello:
+    api-url: ${ZER0_TRELLO_API_URL:https://api.trello.com/1}
   # Bearer token for the read-only /admin endpoints (recent turns, ratings). Empty: they are disabled (401).
   admin-token: ${ZER0_ADMIN_TOKEN:}
   slack:

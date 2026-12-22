@@ -11,7 +11,8 @@ import org.springframework.transaction.annotation.Transactional;
 
 /**
  * External connections a tenant has given Zer0 (V13 {@code tenant_connection}, SMA-202). GitHub: one installation of
- * Zer0's GitHub App per tenant; an installation belongs to at most one tenant. Every change writes one audit line
+ * Zer0's GitHub App per tenant; an installation belongs to at most one tenant. Trello (SMA-219, V19) is written by
+ * {@link TrelloConnections}; finding and disconnecting work the same for both. Every change writes one audit line
  * {@code connection_change tenant provider before after by}.
  */
 @Component
@@ -20,6 +21,8 @@ public class Connections {
     private static final Logger log = LoggerFactory.getLogger(Connections.class);
 
     public static final String GITHUB = "github";
+    /** SMA-219: a Power-Up API key and token a tenant admin pasted ({@link TrelloConnections}). */
+    public static final String TRELLO = "trello";
 
     /** One connection. {@code connectedByEmail} is null when unknown. */
     public record Connection(String tenant, String provider, String externalId, String accountLogin,
@@ -85,11 +88,11 @@ public class Connections {
         return true;
     }
 
-    private static String state(Connection c) {
+    static String state(Connection c) {
         return c.provider() + ":" + c.externalId() + "@" + c.accountLogin();
     }
 
-    private static void audit(String tenant, String provider, String before, String after, String by) {
+    static void audit(String tenant, String provider, String before, String after, String by) {
         log.info("connection_change tenant={} provider={} before={} after={} by={}", tenant, provider, before, after,
                 by);
     }

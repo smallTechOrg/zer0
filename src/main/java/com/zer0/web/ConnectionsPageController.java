@@ -26,7 +26,7 @@ import org.springframework.web.bind.annotation.RestController;
 
 /**
  * {@code /admin/t/<tenant>/connections} (SMA-202): owners and admins connect the tenant's GitHub organisation by
- * installing Zer0's GitHub App, or disconnect it. GitHub returns to {@code /admin/connections/github/callback} (the
+ * installing Zer0's GitHub App, or disconnect it; and (SMA-219) paste a Trello Power-Up API key and token. GitHub returns to {@code /admin/connections/github/callback} (the
  * app's callback URL, with "request user authorization during installation" on) with {@code installation_id},
  * {@code code} and our {@code state}. The state binds the round trip to this browser session and tenant (HMAC with the
  * session's CSRF secret, 15 minutes). Zer0 then checks with the code that the installer can see that installation, so
@@ -54,7 +54,25 @@ public class ConnectionsPageController {
             Map.entry("workspace-off", "Google Workspace access is off. Agents can no longer act as people in your Workspace."),
             Map.entry("workspace-domain", "Set the organisation's Google domain first, and check while signed in with an email in "
                     + "that domain."),
-            Map.entry("workspace-error", "Zer0 could not reach Google or sign for its Workspace account. Try again."));
+            Map.entry("workspace-error", "Zer0 could not reach Google or sign for its Workspace account. Try again."),
+            Map.entry("trello-connected", "Trello is connected."),
+            Map.entry("trello-disconnected", "Trello is disconnected. Agents can no longer borrow it. To stop the token "
+                    + "in Trello too, revoke it in your Trello account settings under Applications."));
+
+    /** Trello's page that hands out a token for an API key; the key is appended in the browser. */
+    static final String TRELLO_AUTHORIZE = "https://trello.com/1/authorize?expiration=never&scope=read,write"
+            + "&response_type=token&name=Zer0&key=";
+    private static final java.time.Duration EXPIRY_WARNING = java.time.Duration.ofDays(14);
+
+    /**
+     * Builds the "Get a token" link from the key as it is typed, so the key never leaves the browser before Connect.
+     * A constant: the page CSP allows exactly this script by hash.
+     */
+    static final String TRELLO_SCRIPT = "(function(){var k=document.getElementById('trello-key'),"
+            + "a=document.getElementById('trello-authorize'),w=document.getElementById('trello-authorize-wait');"
+            + "if(!k||!a)return;var b=a.getAttribute('href');function u(){var v=k.value.trim();"
+            + "a.href=b+encodeURIComponent(v);a.hidden=!v;if(w)w.hidden=!!v;}"
+            + "k.addEventListener('input',u);u();})();";
 
     private final WebAuth auth;
     private final Directory directory;
@@ -62,12 +80,14 @@ public class ConnectionsPageController {
     private final GitHubApp github;
     private final Clock clock;
     private com.zer0.connections.GoogleWorkspace workspace;
+    private com.zer0.connections.TrelloConnections trello;
 
     @Autowired
     public ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
-            com.zer0.connections.GoogleWorkspace workspace) {
+            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.TrelloConnections trello) {
         this(auth, directory, connections, github, Clock.systemUTC());
         this.workspace = workspace;
+        this.trello = trello;
     }
 
     ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
@@ -98,11 +118,15 @@ public class ConnectionsPageController {
         if (refused.isPresent()) {
             return refused.get();
         }
-        WebSessions.Session s = session.get();
+        return render(tenant, session.get(), msg == null ? null : MESSAGES.get(msg), null, HttpStatus.OK);
+    }
+
+    /** The page, with an optional note on top and an optional Trello error (a failed connect, shown in place). */
+    private ResponseEntity<String> render(String tenant, WebSessions.Session s, String text, String trelloError,
+            HttpStatus status) {
         Directory.Tenant t = directory.tenant(tenant).orElseThrow();
         String base = "/admin/t/" + Html.e(tenant);
         StringBuilder b = new StringBuilder();
-        String text = msg == null ? null : MESSAGES.get(msg);
         if (text != null) {
             b.append("<p class=\"note\"><b>").append(Html.e(text)).append("</b></p>");
         }
@@ -134,7 +158,96 @@ public class ConnectionsPageController {
                 + "repositories). Write scopes work only for people with the editor role on that agent. Each token "
                 + "lasts at most an hour.</p>");
         workspaceSection(b, base, t, s);
-        return Html.page(HttpStatus.OK, "Connections · " + t.name(), b.toString(), Html.nav(true));
+        boolean form = trelloSection(b, base, tenant, s, trelloError);
+        return Html.page(status, "Connections · " + t.name(), b.toString(), Html.nav(true), form ? TRELLO_SCRIPT : null);
+    }
+
+    /**
+     * SMA-219: the tenant's Trello connection, a Power-Up API key and a never-expiring token pasted here. The key and
+     * token are never written back into the page. Returns whether the connect form is shown (it needs the script).
+     */
+    private boolean trelloSection(StringBuilder b, String base, String tenant, WebSessions.Session s, String error) {
+        b.append("<h2>Trello</h2>");
+        if (trello == null || !trello.configured()) {
+            b.append("<p>Trello connections are not set up on this server (ZER0_GOOGLE_CONNECTIONS_KEY is missing)."
+                    + "</p>");
+            return false;
+        }
+        Optional<com.zer0.connections.TrelloConnections.Status> c = trello.find(tenant);
+        String disconnect = "<form method=\"post\" action=\"" + base + "/connections\">" + Html.csrf(s)
+                + "<input type=\"hidden\" name=\"action\" value=\"trello-disconnect\"><button>Disconnect</button>"
+                + "</form>";
+        if (c.isPresent()) {
+            var x = c.get();
+            if (x.broken()) {
+                b.append("<p class=\"err\"><b>Trello refused the connection: ").append(Html.e(x.brokenReason()))
+                        .append(". Reconnect.</b></p>");
+            }
+            b.append("<p>").append(x.broken() ? "Was connected" : "Connected").append(" to <b>")
+                    .append(Html.e(x.username())).append("</b>, by ")
+                    .append(Html.e(x.connectedByEmail() == null ? "-" : x.connectedByEmail()))
+                    .append(x.connectedAt() == null ? "" : ", " + Html.e(when(x.connectedAt()))).append(".<br>Token: ")
+                    .append(expiry(x.tokenExpiresAt())).append(".<br>Last checked with Trello: ")
+                    .append(x.verifiedAt() == null ? "never" : Html.e(when(x.verifiedAt()))).append(".</p>");
+            if (!x.broken()) {
+                b.append(disconnect);
+                trelloNote(b, base);
+                return false;
+            }
+        }
+        if (error != null) {
+            b.append("<p class=\"err\"><b>").append(Html.e(error)).append("</b></p>");
+        }
+        if (c.isEmpty()) {
+            b.append("<p>Not connected.</p>");
+        }
+        b.append("<ol><li>Open <a href=\"https://trello.com/power-ups/admin\" target=\"_blank\" rel=\"noopener\">"
+                + "trello.com/power-ups/admin</a>, make a Power-Up (or open one) and copy its API key.</li>"
+                + "<li>Paste the key below, then open <a id=\"trello-authorize\" href=\"")
+                .append(Html.e(TRELLO_AUTHORIZE)).append("\" target=\"_blank\" rel=\"noopener\" hidden>"
+                        + "Get a token that never expires</a><span id=\"trello-authorize-wait\">the link to get a "
+                        + "token (it appears once the key is pasted)</span><noscript> "
+                        + "<code>").append(Html.e(TRELLO_AUTHORIZE)).append("</code> followed by the key</noscript>. "
+                        + "Allow, and copy the token Trello shows.</li><li>Paste the token and connect.</li></ol>")
+                .append("<form method=\"post\" action=\"").append(base).append("/connections\">").append(Html.csrf(s))
+                .append("<input type=\"hidden\" name=\"action\" value=\"trello-connect\">"
+                        + "<p><label>API key <input id=\"trello-key\" name=\"trello_key\" type=\"text\" "
+                        + "autocomplete=\"off\" spellcheck=\"false\" size=\"40\" required></label></p>"
+                        + "<p><label>Token <input name=\"trello_token\" type=\"password\" autocomplete=\"off\" "
+                        + "size=\"40\" required></label></p><button>")
+                .append(c.isPresent() ? "Reconnect Trello" : "Connect Trello").append("</button></form>");
+        if (c.isPresent()) {
+            b.append("<p>").append(disconnect).append("</p>");
+        }
+        trelloNote(b, base);
+        return true;
+    }
+
+    private static void trelloNote(StringBuilder b, String base) {
+        b.append("<p class=\"note\">Agents borrow Trello through Zer0, never with their own keys: enable an agent "
+                + "link to <b>trello</b> on <a href=\"").append(base).append("/agent-links\">Agent links</a> with "
+                + "trello:read, and only if wanted trello:write (changes, for people with the editor role on that "
+                + "agent). Trello cannot limit a token, so Zer0 lends the same token for both and the agent keeps to "
+                + "the scope.</p>");
+    }
+
+    private String expiry(java.time.OffsetDateTime at) {
+        if (at == null) {
+            return "never expires";
+        }
+        java.time.Instant now = clock.instant();
+        if (!at.toInstant().isAfter(now)) {
+            return "<span class=\"err\">expired " + Html.e(when(at)) + "</span>";
+        }
+        if (at.toInstant().isBefore(now.plus(EXPIRY_WARNING))) {
+            return "<span class=\"err\">expires " + Html.e(when(at)) + ", in less than 14 days. Reconnect with a "
+                    + "token that never expires.</span>";
+        }
+        return "expires " + Html.e(when(at));
+    }
+
+    private static String when(java.time.OffsetDateTime at) {
+        return WHEN.format(at.atZoneSameInstant(ZoneOffset.UTC));
     }
 
     /**
@@ -206,6 +319,19 @@ public class ConnectionsPageController {
         if (workspace != null && "workspace-off".equals(action)) {
             workspace.turnOff(tenant, session.get().user().id());
             return back(tenant, "workspace-off");
+        }
+        if (trello != null && "trello-connect".equals(action)) {
+            try {
+                trello.connect(tenant, form.getFirst("trello_key"), form.getFirst("trello_token"),
+                        session.get().user().id());
+                return back(tenant, "trello-connected");
+            } catch (com.zer0.connections.TrelloConnections.ConnectRefused e) {
+                return render(tenant, session.get(), null, e.getMessage(), HttpStatus.BAD_REQUEST);
+            }
+        }
+        if (trello != null && "trello-disconnect".equals(action)) {
+            trello.disconnect(tenant, session.get().user().id());
+            return back(tenant, "trello-disconnected");
         }
         if ("disconnect".equals(action)) {
             connections.find(tenant, Connections.GITHUB).ifPresent(c -> {
