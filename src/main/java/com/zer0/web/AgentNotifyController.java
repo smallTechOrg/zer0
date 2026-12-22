@@ -6,7 +6,9 @@ import com.google.gson.JsonParser;
 import com.zer0.identity.Directory;
 import com.zer0.identity.OidcClients;
 import com.zer0.identity.Roles;
+import com.zer0.mcp.AgentRegistry;
 import com.zer0.slack.AgentNotifier;
+import com.zer0.slack.AgentOrigins;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.OffsetDateTime;
@@ -43,6 +45,7 @@ public class AgentNotifyController {
     static final int MAX_TEXT = 1000;
     static final int MAX_URL = 2000;
     static final int MAX_DEDUPE_KEY = 200;
+    static final int MAX_LABEL = 30;
     static final List<String> KINDS = List.of("needs_you", "succeeded", "failed");
     private static final Pattern USER_SUB = Pattern.compile("u_[a-z0-9]{1,64}");
     private static final Pattern DEDUPE_KEY = Pattern.compile("[\\x21-\\x7e]{1," + MAX_DEDUPE_KEY + "}");
@@ -50,8 +53,11 @@ public class AgentNotifyController {
     private final OidcClients clients;
     private final Directory directory;
     private final AgentNotifier notifier;
+    private final AgentRegistry registry;
 
-    public AgentNotifyController(OidcClients clients, Directory directory, AgentNotifier notifier) {
+    public AgentNotifyController(OidcClients clients, Directory directory, AgentNotifier notifier,
+            AgentRegistry registry) {
+        this.registry = registry;
         this.clients = clients;
         this.directory = directory;
         this.notifier = notifier;
@@ -106,11 +112,15 @@ public class AgentNotifyController {
         if (problem != null) {
             return bad(clientId, problem);
         }
+        String actionProblem = registryProblem(agent, body);
+        if (actionProblem != null) {
+            return bad(clientId, actionProblem);
+        }
         String deadline = string(body, "deadline_at");
         AgentNotifier.Notification n = new AgentNotifier.Notification(agent, tenant, string(body, "recipient_sub"),
                 string(body, "kind"), string(body, "title"), string(body, "text"), string(body, "url"),
                 string(body, "demo_url"), deadline == null ? null : OffsetDateTime.parse(deadline).toInstant(),
-                string(body, "dedupe_key"));
+                string(body, "dedupe_key"), string(body, "ref"), action(body));
         AgentNotifier.Outcome outcome = notifier.notify(n);
         return switch (outcome) {
             case DELIVERED -> answer(HttpStatus.ACCEPTED, Map.of("delivered", true));
@@ -166,7 +176,73 @@ public class AgentNotifyController {
         if (key == null || !DEDUPE_KEY.matcher(key).matches()) {
             return "dedupe_key must be 1-" + MAX_DEDUPE_KEY + " printable ASCII characters without spaces";
         }
+        String actionProblem = actionProblem(body, kind);
+        if (actionProblem != null) {
+            return actionProblem;
+        }
+        if (!nullOr(body, "ref") || (string(body, "ref") != null && !AgentOrigins.validRef(string(body, "ref")))) {
+            return "ref must be 1-100 printable ASCII characters without spaces, or null";
+        }
         return null;
+    }
+
+    private static final Pattern ARG_KEY = Pattern.compile("[a-z][a-z0-9_]{0,39}");
+
+    /** The shape of {@code action} (null when absent): only for needs_you, a tool on Zer0's allowlist, small args. */
+    static String actionProblem(JsonObject body, String kind) {
+        JsonElement a = body.get("action");
+        if (a == null || a.isJsonNull()) {
+            return null;
+        }
+        String shape = "action must be {\"tool\": ..., \"label\": ..., \"args\": {...}}";
+        if (!a.isJsonObject() || !"needs_you".equals(kind)) {
+            return a.isJsonObject() ? "action is only for kind needs_you" : shape;
+        }
+        JsonObject o = a.getAsJsonObject();
+        if (!o.keySet().stream().allMatch(k -> k.equals("tool") || k.equals("label") || k.equals("args"))) {
+            return shape;
+        }
+        String tool = string(o, "tool");
+        String label = string(o, "label");
+        if (tool == null || label == null || !AgentNotifier.actionable(string(body, "agent"), tool)) {
+            return "action.tool is not a tool a notification may offer";
+        }
+        if (label.isBlank() || label.codePointCount(0, label.length()) > MAX_LABEL
+                || label.codePoints().anyMatch(Character::isISOControl)) {
+            return "action.label must be 1-" + MAX_LABEL + " characters of plain text";
+        }
+        if (!(o.get("args") instanceof JsonObject args) || args.size() > 5) {
+            return "action.args must be an object of at most 5 entries";
+        }
+        for (var e : args.entrySet()) {
+            JsonElement v = e.getValue();
+            boolean text = v.isJsonPrimitive() && v.getAsJsonPrimitive().isString()
+                    && v.getAsString().length() <= 200;
+            boolean whole = v.isJsonPrimitive() && v.getAsJsonPrimitive().isNumber()
+                    && v.getAsString().matches("-?[0-9]{1,15}");
+            if (!ARG_KEY.matcher(e.getKey()).matches() || !(text || whole)) {
+                return "action.args values must be short strings or integers";
+            }
+        }
+        return null;
+    }
+
+    /** The action tool must be one the authenticated agent itself exposes in Zer0's registry. */
+    private String registryProblem(String agent, JsonObject body) {
+        JsonElement a = body.get("action");
+        if (a == null || !a.isJsonObject()) {
+            return null;
+        }
+        String tool = string(a.getAsJsonObject(), "tool");
+        return registry.find(agent + "__" + tool).filter(t -> t.server().equals(agent)).isPresent() ? null
+                : "action.tool is not a tool of " + agent;
+    }
+
+    private static AgentNotifier.Action action(JsonObject body) {
+        if (!(body.get("action") instanceof JsonObject o)) {
+            return null;
+        }
+        return new AgentNotifier.Action(string(o, "tool"), string(o, "label"), o.getAsJsonObject("args"));
     }
 
     /** An absolute https URL without user info (http only for localhost), at most {@link #MAX_URL} characters. */

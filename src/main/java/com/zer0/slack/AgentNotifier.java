@@ -4,12 +4,15 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.zer0.identity.Directory;
 import com.zer0.identity.Roles;
+import com.zer0.memory.ChannelMessages;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.slf4j.Logger;
@@ -38,7 +41,34 @@ public class AgentNotifier {
 
     /** What an agent asked to send; every field already validated (AgentNotifyController). */
     public record Notification(String agent, String tenant, String recipientSub, String kind, String title,
-            String text, String url, String demoUrl, Instant deadlineAt, String dedupeKey) {}
+            String text, String url, String demoUrl, Instant deadlineAt, String dedupeKey, String ref,
+            Action action) {
+
+        public Notification(String agent, String tenant, String recipientSub, String kind, String title, String text,
+                String url, String demoUrl, Instant deadlineAt, String dedupeKey) {
+            this(agent, tenant, recipientSub, kind, title, text, url, demoUrl, deadlineAt, dedupeKey, null, null);
+        }
+    }
+
+    /** The one button an agent may add: one of its own allowlisted tools with small arguments (validated). */
+    public record Action(String tool, String label, JsonObject args) {}
+
+    /**
+     * The tools a notification may offer as a button, "agent:tool", with the line shown once someone used it
+     * ({@code %s} is the Slack mention of who did). Zer0 decides this, not the agent.
+     */
+    private static final java.util.Map<String, String> ACTIONABLE = java.util.Map.of(
+            "code0:approve_repo_change", "Approved by %s — code0 is making the change");
+    public static final String ACT_ACTION = "zer0_notify_act";
+
+    public static boolean actionable(String agent, String tool) {
+        return ACTIONABLE.containsKey(agent + ":" + tool);
+    }
+
+    /** What to show in place of the button once {@code user} ran it. */
+    public static String doneLine(String agent, String tool, String user) {
+        return ACTIONABLE.getOrDefault(agent + ":" + tool, "Done by %s").formatted("<@" + user + ">");
+    }
 
     /** The answer: delivered (or a repeat of a delivered one), not delivered with a reason, or Slack failed. */
     public enum Outcome {
@@ -70,9 +100,13 @@ public class AgentNotifier {
     private final AskerAccess access;
     private final SlackApi slack;
     private final com.zer0.log.ConversationLog conversations;
+    private final AgentOrigins origins;
+    private final NotifyActions actions;
 
     public AgentNotifier(JdbcClient jdbc, Directory directory, AskerAccess access, SlackApi slack,
-            com.zer0.log.ConversationLog conversations) {
+            com.zer0.log.ConversationLog conversations, AgentOrigins origins, NotifyActions actions) {
+        this.actions = actions;
+        this.origins = origins;
         this.conversations = conversations;
         this.jdbc = jdbc;
         this.directory = directory;
@@ -116,6 +150,8 @@ public class AgentNotifier {
      */
     private Optional<Outcome> claim(Notification n) {
         jdbc.sql("DELETE FROM agent_notification WHERE created_at < now() - interval '2 days'").update();
+        jdbc.sql("DELETE FROM agent_origin WHERE created_at < now() - interval '30 days'").update();
+        actions.prune();
         int claimed = jdbc.sql("""
                 INSERT INTO agent_notification (agent, dedupe_key, tenant, recipient_sub, kind) VALUES (?, ?, ?, ?, ?)
                 ON CONFLICT (agent, dedupe_key) DO UPDATE SET tenant = EXCLUDED.tenant,
@@ -138,6 +174,7 @@ public class AgentNotifier {
 
     private Outcome deliver(Notification n) {
         List<String> slackUsers = new ArrayList<>();
+        Set<String> recipients = new HashSet<>(); // "team:user" of every Slack account the notification is for
         Matcher slackSub = SLACK_SUB.matcher(n.recipientSub());
         if (slackSub.matches()) {
             String team = slackSub.group(1);
@@ -155,6 +192,7 @@ public class AgentNotifier {
                 return Outcome.NO_ACCESS;
             }
             slackUsers.add(user);
+            recipients.add(team + ":" + user);
         } else {
             Optional<Directory.AppUser> person = directory.user(n.recipientSub());
             if (person.isEmpty() || directory.tenantRole(n.tenant(), person.get().id()).isEmpty()) {
@@ -163,21 +201,29 @@ public class AgentNotifier {
             if (!Roles.atLeast(directory.agentRoles(n.tenant(), person.get().id()).get(n.agent()), "viewer")) {
                 return Outcome.NO_ACCESS;
             }
-            directory.slackLinksIn(n.tenant(), person.get().id()).forEach(l -> slackUsers.add(l.slackUserId()));
+            directory.slackLinksIn(n.tenant(), person.get().id()).forEach(l -> {
+                slackUsers.add(l.slackUserId());
+                recipients.add(l.teamId() + ":" + l.slackUserId());
+            });
             if (slackUsers.isEmpty()) {
                 return Outcome.NO_SLACK_LINK;
             }
         }
-        JsonArray blocks = blocks(n);
+        if (deliverInThread(n, recipients)) {
+            return Outcome.DELIVERED;
+        }
         String fallback = fallback(n);
         int sent = 0;
         for (String user : slackUsers) {
+            Long action = null;
             try {
                 String dm = slack.openDm(user);
-                String ts = slack.postMessage(dm, null, fallback, blocks);
+                action = newAction(n, user);
+                String ts = slack.postMessage(dm, null, fallback, blocks(n, action));
                 sent++;
                 remember(n, dm, ts);
             } catch (SlackApi.SlackException e) {
+                dropAction(action);
                 log.warn("Notify: agent={} tenant={} sub={} Slack DM failed: {}", n.agent(), n.tenant(),
                         n.recipientSub(), e.code());
             }
@@ -186,16 +232,97 @@ public class AgentNotifier {
     }
 
     /**
+     * Posts the notification in the Slack thread where the person asked Zer0 to start this work, when Zer0 itself
+     * recorded that origin ({@link AgentOrigins}) for the agent's {@code ref} in this tenant and the person who asked
+     * is the recipient. Anything else, or any failure, returns false and the caller sends the DM as usual: an agent
+     * never chooses the channel.
+     */
+    private boolean deliverInThread(Notification n, Set<String> recipients) {
+        if (n.ref() == null || !AgentOrigins.validRef(n.ref())) {
+            return false;
+        }
+        try {
+            Optional<AgentOrigins.Origin> origin = origins.find(n.agent(), n.ref(), n.tenant());
+            if (origin.isEmpty() || !n.tenant().equals(origin.get().tenant())
+                    || !recipients.contains(origin.get().slackTeam() + ":" + origin.get().slackUserId())) {
+                return false;
+            }
+            AgentOrigins.Origin o = origin.get();
+            String thread = o.threadTs().isEmpty() ? null : o.threadTs();
+            String mention = "<@" + o.slackUserId() + ">";
+            Long action = newAction(n, o.slackUserId());
+            try {
+                JsonArray withMention = new JsonArray();
+                withMention.add(mentionBlock(mention));
+                blocks(n, action).forEach(withMention::add);
+                String ts = slack.postMessage(o.channelId(), thread, mention + " " + fallback(n), withMention);
+                rememberIn(n, o.channelId(), o.threadTs(), ts);
+                return true;
+            } catch (RuntimeException e) {
+                dropAction(action);
+                throw e;
+            }
+        } catch (RuntimeException e) {
+            log.warn("Notify: agent={} tenant={} sub={} not posted in the thread, sending a DM: {}", n.agent(),
+                    n.tenant(), n.recipientSub(), e instanceof SlackApi.SlackException s ? s.code() : e.toString());
+            return false;
+        }
+    }
+
+    /** Stores the notification's action for a message to {@code mentionUser}; null without one (or if it cannot be kept). */
+    private Long newAction(Notification n, String mentionUser) {
+        if (n.action() == null) {
+            return null;
+        }
+        try {
+            return actions.create(n.agent(), n.tenant(), n.recipientSub(), mentionUser, n.action().tool(),
+                    n.action().args());
+        } catch (RuntimeException e) {
+            log.warn("Notify: agent={} tenant={} action not kept, sending without the button: {}", n.agent(),
+                    n.tenant(), e.toString());
+            return null;
+        }
+    }
+
+    private void dropAction(Long id) {
+        if (id != null) {
+            try {
+                actions.delete(id);
+            } catch (RuntimeException e) {
+                log.debug("Action not removed: {}", e.toString());
+            }
+        }
+    }
+
+    /** A context line Zer0 writes itself that pings the person (the agent's text never reaches this mrkdwn). */
+    private static JsonObject mentionBlock(String mention) {
+        JsonObject block = new JsonObject();
+        block.addProperty("type", "context");
+        JsonArray elements = new JsonArray();
+        JsonObject mrkdwn = new JsonObject();
+        mrkdwn.addProperty("type", "mrkdwn");
+        mrkdwn.addProperty("text", mention);
+        elements.add(mrkdwn);
+        block.add("elements", elements);
+        return block;
+    }
+
+    /**
      * Keeps the delivered notification as a turn of the person's DM conversation, so that "approve it" in that DM
      * reaches the agent with what Zer0 told them. Never fails the delivery: a failure is logged and ignored.
      */
     private void remember(Notification n, String dmChannel, String ts) {
+        rememberIn(n, dmChannel, "", ts);
+    }
+
+    /** As {@link #remember} for any conversation: the DM (empty thread key) or the thread the work was asked in. */
+    private void rememberIn(Notification n, String channel, String threadKey, String ts) {
         try {
-            long conversation = conversations.conversation(dmChannel, "", true, null);
+            long conversation = conversations.conversation(channel, threadKey, ChannelMessages.isDm(channel), null);
             conversations.insertNotification(conversation, "(Zer0 sent you this notification on behalf of "
                     + oneLine(n.agent()) + "; no question was asked)", memo(n), ts);
         } catch (RuntimeException e) {
-            log.warn("Notify: agent={} tenant={} sub={} not kept in the DM conversation: {}", n.agent(), n.tenant(),
+            log.warn("Notify: agent={} tenant={} sub={} not kept in the conversation: {}", n.agent(), n.tenant(),
                     n.recipientSub(), e.toString());
         }
     }
@@ -204,6 +331,12 @@ public class AgentNotifier {
     public static String memo(Notification n) {
         StringBuilder b = new StringBuilder(label(n.kind())).append(": ").append(oneLine(n.title()));
         b.append('\n').append(clean(n.text(), true).strip());
+        if (n.action() != null) {
+            // So that "approve it" in the thread reaches the agent with the ids its tool needs.
+            b.append("\nZer0 showed an \"").append(oneLine(n.action().label())).append("\" button: ")
+                    .append(oneLine(n.agent())).append("__").append(oneLine(n.action().tool())).append(' ')
+                    .append(n.action().args());
+        }
         b.append("\nLink: ").append(oneLine(n.url()));
         if (n.demoUrl() != null) {
             b.append("\nDemo: ").append(oneLine(n.demoUrl()));
@@ -223,6 +356,11 @@ public class AgentNotifier {
      * the reader's own time zone), and link buttons. The agent's text never reaches a mrkdwn field unescaped.
      */
     static JsonArray blocks(Notification n) {
+        return blocks(n, null);
+    }
+
+    /** As above, with the primary button of the stored action {@code actionId} first (null: none). */
+    static JsonArray blocks(Notification n, Long actionId) {
         JsonArray blocks = new JsonArray();
         JsonObject header = new JsonObject();
         header.addProperty("type", "header");
@@ -250,7 +388,17 @@ public class AgentNotifier {
         JsonArray buttons = new JsonArray();
         JsonObject open = button("needs_you".equals(n.kind()) ? "Answer in " + n.agent() : "Open in " + n.agent(),
                 OPEN_ACTION, n.url());
-        open.addProperty("style", "primary");
+        if (actionId != null) {
+            JsonObject act = new JsonObject();
+            act.addProperty("type", "button");
+            act.add("text", plain(oneLine(n.action().label())));
+            act.addProperty("action_id", ACT_ACTION);
+            act.addProperty("value", String.valueOf(actionId));
+            act.addProperty("style", "primary");
+            buttons.add(act);
+        } else {
+            open.addProperty("style", "primary");
+        }
         buttons.add(open);
         if (n.demoUrl() != null) {
             buttons.add(button("Open demo", DEMO_ACTION, n.demoUrl()));
