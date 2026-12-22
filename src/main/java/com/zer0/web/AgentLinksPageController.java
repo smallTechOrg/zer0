@@ -76,11 +76,12 @@ public class AgentLinksPageController {
     }
 
     private static final List<String> CONNECTIONS = List.of(com.zer0.connections.GitHubLending.TARGET,
-            com.zer0.connections.GoogleLending.TARGET, com.zer0.connections.FigmaLending.TARGET);
+            com.zer0.connections.GoogleLending.TARGET, com.zer0.connections.FigmaLending.TARGET,
+            com.zer0.connections.LinkedInLending.TARGET);
 
     /**
      * Link targets: the linkable agents, plus connections Zer0 lends when they are offered: github (SMA-202), google
-     * (SMA-190) and figma (C.6).
+     * (SMA-190), figma (C.6) and linkedin (C.7).
      */
     List<String> targets(List<String> linkable) {
         List<String> out = new java.util.ArrayList<>(linkable);
@@ -173,7 +174,7 @@ public class AgentLinksPageController {
         if (linkSources.isEmpty() || (targets(linkable).size() < 2 && !hasConnectionTarget(linkable))) {
             b.append("<p>Links need two agents that are both registered OIDC clients (ZER0_OIDC_CLIENTS) and MCP "
                     + "agents (ZER0_MCP_SERVERS), or a registered OIDC client and a connection Zer0 lends (github, "
-                    + "google, figma). Linkable now: ")
+                    + "google, figma, linkedin). Linkable now: ")
                     .append(linkable.isEmpty() ? "none" : Html.e(String.join(", ", linkable))).append(".</p>");
         } else {
             b.append("<form method=\"post\" action=\"").append(action).append("\">").append(Html.csrf(s))

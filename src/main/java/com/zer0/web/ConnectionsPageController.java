@@ -10,6 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import javax.crypto.Mac;
@@ -37,6 +38,7 @@ public class ConnectionsPageController {
 
     static final String CALLBACK = "/admin/connections/github/callback";
     private static final long STATE_SECONDS = 900;
+    private static final String LINKEDIN = "linkedin";
     private static final DateTimeFormatter WHEN = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm 'UTC'");
 
     private static final Map<String, String> MESSAGES = Map.ofEntries(
@@ -61,7 +63,27 @@ public class ConnectionsPageController {
             Map.entry("figma-empty", "Paste a Figma personal access token first. Nothing changed."),
             Map.entry("figma-rejected", "Figma did not accept that token (check it is complete, not expired, and has the "
                     + "current_user:read scope). Nothing changed."),
-            Map.entry("figma-error", "Figma could not be reached. Try again. Nothing changed."));
+            Map.entry("figma-error", "Figma could not be reached. Try again. Nothing changed."),
+            Map.entry("linkedin-app-saved", "LinkedIn app saved. Now connect it: a LinkedIn page admin signs in to LinkedIn "
+                    + "and approves."),
+            Map.entry("linkedin-app-empty", "Enter the LinkedIn app's client ID and client secret. Nothing changed."),
+            Map.entry("linkedin-app-bad", "That client ID or secret does not look right. Copy them from the app's Auth tab "
+                    + "on LinkedIn Developers. Nothing changed."),
+            Map.entry("linkedin-connected", "LinkedIn is connected. Choose the page agents post as."),
+            Map.entry("linkedin-connected-page", "LinkedIn is connected, and the page you administer is chosen."),
+            Map.entry("linkedin-no-pages", "LinkedIn is connected, but the person who approved administers no LinkedIn "
+                    + "page. Reconnect as a page admin."),
+            Map.entry("linkedin-cancelled", "Nothing was connected on LinkedIn."),
+            Map.entry("linkedin-rejected", "LinkedIn refused (check the app's client secret, its redirect URL and that it "
+                    + "has the Community Management API). Nothing changed."),
+            Map.entry("linkedin-error", "LinkedIn could not be reached. Try again. Nothing changed."),
+            Map.entry("linkedin-page-chosen", "The LinkedIn page is chosen. Agents with a link to linkedin now post as it."),
+            Map.entry("linkedin-page-unknown", "That page is not one the connected LinkedIn account administers. "
+                    + "Nothing changed."),
+            Map.entry("linkedin-removed", "LinkedIn is disconnected and the app removed from Zer0. Agents can no longer "
+                    + "post to LinkedIn."),
+            Map.entry("linkedin-expired", "That LinkedIn connect attempt expired or came from another browser. Start "
+                    + "again."));
 
     private final WebAuth auth;
     private final Directory directory;
@@ -70,13 +92,16 @@ public class ConnectionsPageController {
     private final Clock clock;
     private com.zer0.connections.GoogleWorkspace workspace;
     private com.zer0.connections.FigmaConnections figma;
+    private com.zer0.connections.LinkedInConnections linkedin;
 
     @Autowired
     public ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
-            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.FigmaConnections figma) {
+            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.FigmaConnections figma,
+            com.zer0.connections.LinkedInConnections linkedin) {
         this(auth, directory, connections, github, Clock.systemUTC());
         this.workspace = workspace;
         this.figma = figma;
+        this.linkedin = linkedin;
     }
 
     ConnectionsPageController(WebAuth auth, Directory directory, Connections connections, GitHubApp github,
@@ -144,6 +169,7 @@ public class ConnectionsPageController {
                 + "lasts at most an hour.</p>");
         workspaceSection(b, base, t, s);
         figmaSection(b, base, tenant, s);
+        linkedinSection(b, base, tenant, s);
         return Html.page(HttpStatus.OK, "Connections · " + t.name(), b.toString(), Html.nav(true));
     }
 
@@ -228,6 +254,106 @@ public class ConnectionsPageController {
                 + "it; agents ask again every hour.</p>");
     }
 
+    /**
+     * C.7: the tenant's LinkedIn page. The tenant's own LinkedIn app (client ID and secret, the secret never shown
+     * again), then a page admin connects through LinkedIn OAuth, then the admin chooses the page agents post as.
+     */
+    private void linkedinSection(StringBuilder b, String base, String tenant, WebSessions.Session s) {
+        b.append("<h2>LinkedIn</h2>");
+        if (linkedin == null || !linkedin.configured()) {
+            b.append("<p>Zer0's LinkedIn connection is not set up on this server (no connections key).</p>");
+            return;
+        }
+        String form = "<form method=\"post\" action=\"" + base + "/connections\">" + Html.csrf(s);
+        Optional<com.zer0.connections.LinkedInConnections.Connection> found = linkedin.find(tenant);
+        if (found.isEmpty()) {
+            b.append("<p>Not connected. Agents post to your LinkedIn company page through your own LinkedIn app: create "
+                    + "one on <a href=\"https://www.linkedin.com/developers/apps\">LinkedIn Developers</a>, associate it "
+                    + "with your page, request the Community Management API, and add this redirect URL on its Auth tab: "
+                    + "<code>").append(Html.e(linkedin.redirectUri())).append("</code>. Then paste its client ID and "
+                    + "client secret here.</p>");
+        } else {
+            var c = found.get();
+            b.append("<p>App <code>").append(Html.e(c.clientId())).append("</code>, saved by ")
+                    .append(Html.e(c.appSavedByEmail() == null ? "-" : c.appSavedByEmail()))
+                    .append(c.appSavedAt() == null ? "" : ", " + Html.e(WHEN.format(c.appSavedAt()
+                            .atZoneSameInstant(ZoneOffset.UTC))))
+                    .append(". Redirect URL on the app: <code>").append(Html.e(linkedin.redirectUri()))
+                    .append("</code>.</p>");
+            String connect = linkedin.authorizeUrl(tenant, state(s, tenant, LINKEDIN)).orElseThrow();
+            if (!c.connected()) {
+                b.append("<p>Not connected yet. A LinkedIn admin of your company page approves once.</p><p><a href=\"")
+                        // A link, not a form: the page's CSP (form-action 'self') blocks a POST that leaves the site.
+                        .append(Html.e(connect)).append("\"><b>Connect LinkedIn</b></a></p>");
+            } else {
+                String status = c.status(linkedin.now());
+                String end = c.endsAt().map(i -> WHEN.format(i.atZone(ZoneOffset.UTC))).orElse("-");
+                b.append("<p>Connected by ").append(Html.e(c.connectedByEmail() == null ? "-" : c.connectedByEmail()))
+                        .append(c.connectedAt() == null ? "" : ", " + Html.e(WHEN.format(c.connectedAt()
+                                .atZoneSameInstant(ZoneOffset.UTC))))
+                        .append(c.organizationUrn() == null ? ". No page chosen yet"
+                                : ". Posting as <b>" + Html.e(c.organizationName() == null ? c.organizationUrn()
+                                        : c.organizationName()) + "</b> (<code>" + Html.e(c.organizationUrn())
+                                        + "</code>)")
+                        .append(c.lastUsedAt() == null ? "" : ". Last lent " + Html.e(WHEN.format(c.lastUsedAt()
+                                .atZoneSameInstant(ZoneOffset.UTC))))
+                        .append(".</p>");
+                if ("expired".equals(status)) {
+                    b.append("<p class=\"err\"><b>Expired — reconnect.</b> Agents cannot post until a page admin "
+                            + "connects again.</p>");
+                } else if ("reconnect_soon".equals(status)) {
+                    b.append("<p class=\"err\"><b>Reconnect before ").append(Html.e(end))
+                            .append(".</b> LinkedIn gave this app no way to renew access by itself.</p>");
+                } else {
+                    b.append("<p>").append(c.hasRefresh() ? "Zer0 renews access by itself until " : "Access lasts until ")
+                            .append(Html.e(end)).append(".</p>");
+                }
+                b.append("<p><a href=\"").append(Html.e(connect)).append("\">Reconnect LinkedIn</a></p>");
+                if (!"expired".equals(status)) {
+                    pagePicker(b, form, tenant, c.organizationUrn());
+                }
+            }
+        }
+        b.append(form).append("<input type=\"hidden\" name=\"action\" value=\"linkedin-app\">")
+                .append("<label>Client ID <input name=\"linkedin_client_id\" autocomplete=\"off\" maxlength=\"100\" "
+                        + "required></label> <label>Client secret <input type=\"password\" name=\"linkedin_client_secret\" "
+                        + "autocomplete=\"off\" maxlength=\"512\" required></label> <button>")
+                .append(found.isPresent() ? "Replace app" : "Save app").append("</button></form>");
+        if (found.isPresent()) {
+            b.append(form).append("<input type=\"hidden\" name=\"action\" value=\"linkedin-remove\">"
+                    + "<button>Remove</button></form>");
+        }
+        b.append("<p class=\"note\">Agents borrow LinkedIn through Zer0, never with their own keys: enable an agent "
+                + "link to <b>linkedin</b> on <a href=\"").append(base).append("/agent-links\">Agent links</a> with "
+                + "linkedin:read (read the page's posts and numbers) and, to publish, linkedin:post (needs the editor "
+                + "role on that agent). Replacing the app drops the connection. Agents ask again every hour.</p>");
+    }
+
+    /** The pages the connected person administers, asked from LinkedIn on each view. */
+    private void pagePicker(StringBuilder b, String form, String tenant, String chosen) {
+        List<com.zer0.connections.LinkedInConnections.Organization> pages;
+        try {
+            pages = linkedin.organizations(tenant);
+        } catch (com.zer0.connections.LinkedInConnections.LinkedInException e) {
+            b.append("<p>LinkedIn did not list the pages just now").append(e.rejected
+                    ? " (it refused: reconnect)" : "").append(".</p>");
+            return;
+        }
+        if (pages.isEmpty()) {
+            b.append("<p>The connected LinkedIn account administers no page. Reconnect as a page admin.</p>");
+            return;
+        }
+        b.append(form).append("<input type=\"hidden\" name=\"action\" value=\"linkedin-page\">"
+                + "<label>Page <select name=\"organization\">");
+        for (var p : pages) {
+            b.append("<option value=\"").append(Html.e(p.id())).append("\"")
+                    .append(p.urn().equals(chosen) ? " selected" : "").append(">")
+                    .append(Html.e(p.name() == null ? p.urn() : p.name())).append("</option>");
+        }
+        b.append("</select></label> <button>").append(chosen == null ? "Use this page" : "Change page")
+                .append("</button></form>");
+    }
+
     @PostMapping("/admin/t/{tenant}/connections")
     public ResponseEntity<String> change(@PathVariable String tenant, @RequestParam MultiValueMap<String, String> form,
             HttpServletRequest request) {
@@ -269,6 +395,27 @@ public class ConnectionsPageController {
         if (figma != null && "figma-remove".equals(action)) {
             figma.disconnect(tenant, session.get().user().id());
             return back(tenant, "figma-removed");
+        }
+        if (linkedin != null && linkedin.configured() && "linkedin-app".equals(action)) {
+            return back(tenant, switch (linkedin.saveApp(tenant, form.getFirst("linkedin_client_id"),
+                    form.getFirst("linkedin_client_secret"), session.get().user().id())) {
+                case DONE -> "linkedin-app-saved";
+                case EMPTY -> "linkedin-app-empty";
+                default -> "linkedin-app-bad";
+            });
+        }
+        if (linkedin != null && linkedin.configured() && "linkedin-page".equals(action)) {
+            return back(tenant, switch (linkedin.choose(tenant, form.getFirst("organization"),
+                    session.get().user().id())) {
+                case DONE -> "linkedin-page-chosen";
+                case UNREACHABLE -> "linkedin-error";
+                case REJECTED -> "linkedin-rejected";
+                default -> "linkedin-page-unknown";
+            });
+        }
+        if (linkedin != null && "linkedin-remove".equals(action)) {
+            linkedin.disconnect(tenant, session.get().user().id());
+            return back(tenant, "linkedin-removed");
         }
         if ("disconnect".equals(action)) {
             connections.find(tenant, Connections.GITHUB).ifPresent(c -> {
@@ -321,13 +468,57 @@ public class ConnectionsPageController {
         }
     }
 
+    /**
+     * C.7: LinkedIn returns here with {@code code} and our {@code state} (or {@code error} when the person declined).
+     * The state binds the round trip to this browser session and tenant; the person must still manage the tenant.
+     */
+    @GetMapping(com.zer0.connections.LinkedInConnections.CALLBACK)
+    public ResponseEntity<String> linkedinCallback(@RequestParam(name = "code", required = false) String code,
+            @RequestParam(name = "state", required = false) String state,
+            @RequestParam(name = "error", required = false) String error, HttpServletRequest request) {
+        var session = auth.session(request);
+        if (session.isEmpty()) {
+            return Html.redirect(WebAuth.loginFor(request));
+        }
+        Optional<String> tenant = verifyState(session.get(), state, LINKEDIN);
+        if (tenant.isEmpty()) {
+            return Html.page(HttpStatus.BAD_REQUEST, "Connect LinkedIn", "<p class=\"err\">"
+                    + Html.e(MESSAGES.get("linkedin-expired")) + "</p>", Html.nav(auth.managesAny(session.get())));
+        }
+        var refused = refuse(session.get(), tenant.get());
+        if (refused.isPresent()) {
+            return refused.get();
+        }
+        if (linkedin == null || !linkedin.configured() || error != null || code == null || code.isBlank()
+                || code.length() > 2048) {
+            return back(tenant.get(), "linkedin-cancelled");
+        }
+        var connected = linkedin.connect(tenant.get(), code, session.get().user().id());
+        return back(tenant.get(), switch (connected.result()) {
+            case DONE -> connected.pages() == 1 ? "linkedin-connected-page"
+                    : connected.pages() == 0 ? "linkedin-no-pages" : "linkedin-connected";
+            case UNREACHABLE -> "linkedin-error";
+            case NO_APP -> "linkedin-cancelled";
+            default -> "linkedin-rejected";
+        });
+    }
+
     /** {@code tenant.expiry.mac}: HMAC-SHA256 with the session's CSRF secret over {@code tenant.expiry}. */
     String state(WebSessions.Session session, String tenant) {
+        return state(session, tenant, null);
+    }
+
+    /** A state for one provider's round trip: the purpose is in the MAC, so one provider's state fails at another. */
+    String state(WebSessions.Session session, String tenant, String purpose) {
         String body = tenant + "." + (clock.instant().getEpochSecond() + STATE_SECONDS);
-        return body + "." + mac(session.csrf(), body);
+        return body + "." + mac(session.csrf(), purpose == null ? body : purpose + ":" + body);
     }
 
     Optional<String> verifyState(WebSessions.Session session, String state) {
+        return verifyState(session, state, null);
+    }
+
+    Optional<String> verifyState(WebSessions.Session session, String state, String purpose) {
         if (state == null) {
             return Optional.empty();
         }
@@ -336,7 +527,8 @@ public class ConnectionsPageController {
             return Optional.empty();
         }
         String body = parts[0] + "." + parts[1];
-        if (!java.security.MessageDigest.isEqual(mac(session.csrf(), body).getBytes(StandardCharsets.UTF_8),
+        String signed = purpose == null ? body : purpose + ":" + body;
+        if (!java.security.MessageDigest.isEqual(mac(session.csrf(), signed).getBytes(StandardCharsets.UTF_8),
                 parts[2].getBytes(StandardCharsets.UTF_8))) {
             return Optional.empty();
         }

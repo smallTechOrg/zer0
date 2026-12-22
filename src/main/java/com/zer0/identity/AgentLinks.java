@@ -49,10 +49,14 @@ public class AgentLinks {
 
     private final com.zer0.connections.FigmaConnections figma;
 
+    private final com.zer0.connections.LinkedInConnections linkedin;
+
     public AgentLinks(JdbcClient jdbc, Zer0Properties props, com.zer0.agents.Agents registry,
             com.zer0.connections.GitHubSettings github, com.zer0.connections.GoogleConnections googleConnections,
-            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.FigmaConnections figma) {
+            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.FigmaConnections figma,
+            com.zer0.connections.LinkedInConnections linkedin) {
         this.figma = figma;
+        this.linkedin = linkedin;
         this.googleConnections = googleConnections;
         this.workspace = workspace;
         this.registry = registry;
@@ -78,6 +82,10 @@ public class AgentLinks {
         // Plus figma (C.6) when Figma connections can be stored (a connections key is set).
         if (figma != null && figma.configured()) {
             out.put(com.zer0.connections.FigmaLending.TARGET, com.zer0.connections.FigmaLending.SCOPES);
+        }
+        // Plus linkedin (C.7) when LinkedIn connections can be stored (a connections key is set).
+        if (linkedin != null && linkedin.configured()) {
+            out.put(com.zer0.connections.LinkedInLending.TARGET, com.zer0.connections.LinkedInLending.SCOPES);
         }
         return out;
     }

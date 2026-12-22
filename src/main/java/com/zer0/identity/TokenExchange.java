@@ -8,6 +8,8 @@ import com.zer0.connections.FigmaLending;
 import com.zer0.connections.GitHubApp;
 import com.zer0.connections.GitHubLending;
 import com.zer0.connections.GoogleConnections;
+import com.zer0.connections.LinkedInConnections;
+import com.zer0.connections.LinkedInLending;
 import com.zer0.connections.GoogleLending;
 import com.zer0.identity.Directory.AppUser;
 import java.text.ParseException;
@@ -35,7 +37,7 @@ import org.springframework.transaction.annotation.Transactional;
  * <li><b>mailbox → Google access token</b> (SMA-235): an agent's background job (nobody asking) names a mailbox by
  * email; Zer0 lends Google access as that person when they are in the tenant whose Google domain the email is in,
  * hold a role on this agent, and the agent link → google allows the scopes. The same subject selects the tenant for
- * a Figma access token (C.6). Nothing else accepts this subject.</li>
+ * a Figma (C.6) or LinkedIn (C.7) access token. Nothing else accepts this subject.</li>
  * Every rule is checked again on each exchange (membership, roles on both agents, the enabled agent link and its
  * scopes), in one transaction. Each exchange writes one log line
  * {@code token_exchange client sub tenant audience scope decision reason}; never a token.
@@ -90,11 +92,13 @@ public class TokenExchange {
     private final GoogleConnections googleConnections;
     private final com.zer0.connections.GoogleWorkspace workspace;
     private final FigmaConnections figma;
+    private final LinkedInConnections linkedin;
 
     public TokenExchange(IdentityTokens tokens, Delegations delegations, Directory directory, AgentLinks links,
             Zer0Properties props, Connections connections, GitHubApp github, GoogleConnections googleConnections,
-            com.zer0.connections.GoogleWorkspace workspace, FigmaConnections figma) {
+            com.zer0.connections.GoogleWorkspace workspace, FigmaConnections figma, LinkedInConnections linkedin) {
         this.figma = figma;
+        this.linkedin = linkedin;
         this.googleConnections = googleConnections;
         this.workspace = workspace;
         this.tokens = tokens;
@@ -131,15 +135,19 @@ public class TokenExchange {
             }
             boolean google = GoogleLending.TARGET.equals(req.audience());
             boolean figmaTarget = FigmaLending.TARGET.equals(req.audience());
+            boolean linkedinTarget = LinkedInLending.TARGET.equals(req.audience());
             boolean background = "mailbox".equals(subject.source());
             Outcome outcome = TYPE_DELEGATION.equals(requested) ? issueDelegation(clientId, subject)
                     : TYPE_ACCESS_TOKEN.equals(requested) && google ? issueGoogle(clientId, subject, name, roles, req)
                     : TYPE_ACCESS_TOKEN.equals(requested) && figmaTarget ? issueFigma(clientId, subject, req)
+                    : TYPE_ACCESS_TOKEN.equals(requested) && linkedinTarget
+                            ? issueLinkedIn(clientId, subject, name, roles, req)
                     : TYPE_ACCESS_TOKEN.equals(requested) ? issueGitHub(clientId, subject, name, roles, req)
                     : issueIdentity(clientId, subject, person, name, roles, req);
             logLine(clientId, who, req, "allow", TYPE_DELEGATION.equals(requested) ? "delegation"
                     : TYPE_ACCESS_TOKEN.equals(requested) ? (google ? background ? "google_token_background"
                             : "google_token" : figmaTarget ? background ? "figma_token_background" : "figma_token"
+                            : linkedinTarget ? background ? "linkedin_token_background" : "linkedin_token"
                             : "github_token") : "identity");
             return outcome;
         } catch (Refusal r) {
@@ -161,20 +169,22 @@ public class TokenExchange {
                     + TYPE_DELEGATION + " or " + TYPE_MAILBOX + ".");
         }
         if (TYPE_MAILBOX.equals(req.subjectTokenType()) && (!TYPE_ACCESS_TOKEN.equals(requested)
-                || !(GoogleLending.TARGET.equals(req.audience()) || FigmaLending.TARGET.equals(req.audience())))) {
-            throw new Refusal("invalid_request", "bad_combination", "A mailbox subject is only for a Google or Figma "
-                    + "access token: requested_token_type " + TYPE_ACCESS_TOKEN + ", audience " + GoogleLending.TARGET
-                    + " or " + FigmaLending.TARGET + ".");
+                || !(GoogleLending.TARGET.equals(req.audience()) || FigmaLending.TARGET.equals(req.audience())
+                        || LinkedInLending.TARGET.equals(req.audience())))) {
+            throw new Refusal("invalid_request", "bad_combination", "A mailbox subject is only for a Google, Figma or "
+                    + "LinkedIn access token: requested_token_type " + TYPE_ACCESS_TOKEN + ", audience "
+                    + GoogleLending.TARGET + ", " + FigmaLending.TARGET + " or " + LinkedInLending.TARGET + ".");
         }
         if (!TYPE_JWT.equals(requested) && !TYPE_DELEGATION.equals(requested) && !TYPE_ACCESS_TOKEN.equals(requested)) {
             throw new Refusal("invalid_request", "bad_requested_type", "requested_token_type must be " + TYPE_JWT
                     + ", " + TYPE_DELEGATION + " or " + TYPE_ACCESS_TOKEN + ".");
         }
         boolean connection = GitHubLending.TARGET.equals(req.audience()) || GoogleLending.TARGET.equals(req.audience())
-                || FigmaLending.TARGET.equals(req.audience());
+                || FigmaLending.TARGET.equals(req.audience()) || LinkedInLending.TARGET.equals(req.audience());
         if (TYPE_ACCESS_TOKEN.equals(requested) != connection) {
             throw new Refusal("invalid_request", "bad_combination", "An access token is issued only for audience "
-                    + GitHubLending.TARGET + ", " + GoogleLending.TARGET + " or " + FigmaLending.TARGET
+                    + GitHubLending.TARGET + ", " + GoogleLending.TARGET + ", " + FigmaLending.TARGET + " or "
+                    + LinkedInLending.TARGET
                     + ", and those audiences give only an access token.");
         }
         if (TYPE_DELEGATION.equals(requested)) {
@@ -486,6 +496,54 @@ public class TokenExchange {
         body.put("scope", String.join(" ", requested));
         body.put("figma_account", lent.account());
         body.put("figma_header", FigmaLending.HEADER);
+        return new Outcome(HttpStatus.OK, body);
+    }
+
+    /**
+     * The tenant's LinkedIn page token (C.7). Rules on every exchange: the enabled link (client → linkedin) allows
+     * every scope; linkedin:post needs the editor role on the calling agent; the tenant has connected LinkedIn, chosen
+     * a page, and the token has not expired (it is refreshed first when due). expires_in is LinkedIn's time left, at
+     * most a one-hour lease.
+     */
+    private Outcome issueLinkedIn(String clientId, Subject s, String name, Map<String, String> roles, Request req) {
+        String target = LinkedInLending.TARGET;
+        String linkRefused = clientId + " is not allowed to use LinkedIn in " + s.tenant()
+                + ". Ask a Zer0 admin to enable the agent link " + clientId + " → linkedin.";
+        AgentLinks.Link link = links.find(s.tenant(), clientId, target)
+                .orElseThrow(() -> new Refusal("invalid_target", "no_link", linkRefused));
+        if (!link.enabled()) {
+            throw new Refusal("invalid_target", "link_disabled", linkRefused);
+        }
+        List<String> requested = AgentLinks.scopes(req.scope());
+        for (String scope : requested) {
+            if (!link.scopes().contains(scope) || !LinkedInLending.SCOPES.contains(scope)) {
+                throw new Refusal("invalid_scope", "scope_not_allowed",
+                        "Scope " + scope + " is not allowed for " + clientId + " → " + target + ".");
+            }
+            if (LinkedInLending.needsEditor(scope) && !Roles.atLeast(roles.get(clientId), "editor")) {
+                throw new Refusal("invalid_scope", "needs_editor",
+                        name + " can only read on LinkedIn: posting needs the editor role on " + clientId + ".");
+            }
+        }
+        if (!s.expiresAt().isAfter(tokens.clock().instant())) {
+            throw new Refusal("invalid_grant", "subject_expired", "The subject token has expired.");
+        }
+        LinkedInConnections.Lent lent;
+        try {
+            lent = linkedin.lend(s.tenant(), settings.issuer() + "/admin/t/" + s.tenant() + "/connections");
+        } catch (LinkedInConnections.LendRefused e) {
+            throw new Refusal("linkedin_unreachable".equals(e.reason) ? "temporarily_unavailable" : "invalid_target",
+                    e.reason, e.getMessage());
+        }
+        long left = Duration.between(linkedin.now(), lent.expiresAt()).toSeconds();
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("access_token", lent.token());
+        body.put("issued_token_type", TYPE_ACCESS_TOKEN);
+        body.put("token_type", "Bearer");
+        body.put("expires_in", Math.max(1, Math.min(LinkedInLending.LEASE_SECONDS, left)));
+        body.put("scope", String.join(" ", requested));
+        body.put("organization_urn", lent.organizationUrn());
+        body.put("organization_name", lent.organizationName());
         return new Outcome(HttpStatus.OK, body);
     }
 
