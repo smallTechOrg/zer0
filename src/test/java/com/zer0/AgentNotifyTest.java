@@ -9,6 +9,7 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.zer0.identity.OidcClients;
+import com.zer0.slack.AgentNotifier;
 import com.zer0.support.FakeSlackServer;
 import com.zer0.support.IdentityData;
 import java.net.URLEncoder;
@@ -77,6 +78,9 @@ class AgentNotifyTest {
     JdbcClient jdbc;
 
     @Autowired
+    com.zer0.log.ConversationLog conversations;
+
+    @Autowired
     OidcClients clients;
 
     String ana;
@@ -91,6 +95,7 @@ class AgentNotifyTest {
         slack.flags.clear();
         slack.teams.clear();
         slack.failingChannels.clear();
+        jdbc.sql("DELETE FROM conversation WHERE channel_id LIKE 'D%'").update();
         jdbc.sql("INSERT INTO slack_workspace (team_id, tenant) VALUES ('T1', 'smalltech')").update();
         owner = IdentityData.user(jdbc, "owner@smalltech.in");
         IdentityData.member(jdbc, "smalltech", owner, "owner");
@@ -452,5 +457,56 @@ class AgentNotifyTest {
             b.addProperty("title", "🚀".repeat(150));
             b.addProperty("text", "y".repeat(1000));
         })));
+    }
+
+    // ---- the DM conversation (a reply to the notification) ----
+
+    long dmTurns() {
+        return jdbc.sql("SELECT count(*) FROM turn t JOIN conversation c ON c.id = t.conversation_id "
+                + "WHERE c.channel_id = 'DUANA'").query(Long.class).single();
+    }
+
+    @Test
+    void aDeliveredNotificationIsContextForTheReplyInThatDm() throws Exception {
+        assertDelivered(send(body(ana, b -> {
+            b.addProperty("kind", "needs_you");
+            b.addProperty("title", "Approve the plan for b_77");
+            b.addProperty("text", "code0 wants to change the habit tracker.");
+            b.add("demo_url", JsonNull.INSTANCE);
+        })));
+        // What Slack DM handling reads for a reply: the DM's conversation (empty thread key) and its history.
+        long conversation = conversations.conversation("DUANA", "", true, null);
+        var history = conversations.history(conversation, 10);
+        assertThat(history).hasSize(1);
+        assertThat(history.get(0).reply()).contains("Needs you: Approve the plan for b_77")
+                .contains("code0 wants to change the habit tracker.").contains("https://code0.smalltech.in/b/b_123");
+        assertThat(history.get(0).question()).contains("Zer0 sent you this notification").contains("no question was asked");
+        assertThat(jdbc.sql("SELECT slack_user_id FROM turn").query(String.class).optional()).isEmpty();
+        assertThat(jdbc.sql("SELECT cost_usd FROM turn").query(java.math.BigDecimal.class).single().signum()).isZero();
+    }
+
+    @Test
+    void aFailedPostRecordsNothingAndADedupeRepeatRecordsOnce() throws Exception {
+        slack.failingChannels.add("DUANA");
+        JsonObject b = body(ana, x -> x.addProperty("dedupe_key", "code0:b_5:1"));
+        assertThat(send(b).getStatus()).isEqualTo(503);
+        assertThat(dmTurns()).isZero();
+        slack.failingChannels.clear();
+        assertDelivered(send(b));
+        assertDelivered(send(b));
+        assertThat(dmTurns()).isEqualTo(1);
+    }
+
+    @Test
+    void theRememberedTextIsCappedAndAFailureToKeepItDoesNotUndeliver() throws Exception {
+        assertThat(AgentNotifier.memo(new AgentNotifier.Notification("code0", "smalltech", ana, "failed", "t",
+                "x".repeat(1000), "https://code0.smalltech.in/b/1", null, null, "k")).length()).isLessThanOrEqualTo(1200);
+        jdbc.sql("ALTER TABLE turn RENAME TO turn_tmp").update();
+        try {
+            assertDelivered(send(body(ana)));
+        } finally {
+            jdbc.sql("ALTER TABLE turn_tmp RENAME TO turn").update();
+        }
+        assertThat(posts()).hasSize(1);
     }
 }

@@ -69,8 +69,11 @@ public class AgentNotifier {
     private final Directory directory;
     private final AskerAccess access;
     private final SlackApi slack;
+    private final com.zer0.log.ConversationLog conversations;
 
-    public AgentNotifier(JdbcClient jdbc, Directory directory, AskerAccess access, SlackApi slack) {
+    public AgentNotifier(JdbcClient jdbc, Directory directory, AskerAccess access, SlackApi slack,
+            com.zer0.log.ConversationLog conversations) {
+        this.conversations = conversations;
         this.jdbc = jdbc;
         this.directory = directory;
         this.access = access;
@@ -170,14 +173,46 @@ public class AgentNotifier {
         int sent = 0;
         for (String user : slackUsers) {
             try {
-                slack.postMessage(slack.openDm(user), null, fallback, blocks);
+                String dm = slack.openDm(user);
+                String ts = slack.postMessage(dm, null, fallback, blocks);
                 sent++;
+                remember(n, dm, ts);
             } catch (SlackApi.SlackException e) {
                 log.warn("Notify: agent={} tenant={} sub={} Slack DM failed: {}", n.agent(), n.tenant(),
                         n.recipientSub(), e.code());
             }
         }
         return sent > 0 ? Outcome.DELIVERED : Outcome.SLACK_FAILED;
+    }
+
+    /**
+     * Keeps the delivered notification as a turn of the person's DM conversation, so that "approve it" in that DM
+     * reaches the agent with what Zer0 told them. Never fails the delivery: a failure is logged and ignored.
+     */
+    private void remember(Notification n, String dmChannel, String ts) {
+        try {
+            long conversation = conversations.conversation(dmChannel, "", true, null);
+            conversations.insertNotification(conversation, "(Zer0 sent you this notification on behalf of "
+                    + oneLine(n.agent()) + "; no question was asked)", memo(n), ts);
+        } catch (RuntimeException e) {
+            log.warn("Notify: agent={} tenant={} sub={} not kept in the DM conversation: {}", n.agent(), n.tenant(),
+                    n.recipientSub(), e.toString());
+        }
+    }
+
+    /** What Zer0 told the person, as plain text for the agent's context: kind, title, text and links; at most 1200 chars. */
+    public static String memo(Notification n) {
+        StringBuilder b = new StringBuilder(label(n.kind())).append(": ").append(oneLine(n.title()));
+        b.append('\n').append(clean(n.text(), true).strip());
+        b.append("\nLink: ").append(oneLine(n.url()));
+        if (n.demoUrl() != null) {
+            b.append("\nDemo: ").append(oneLine(n.demoUrl()));
+        }
+        if (n.deadlineAt() != null) {
+            b.append("\nAnswer by: ").append(FALLBACK_TIME.format(n.deadlineAt()));
+        }
+        b.append("\n(From ").append(oneLine(n.agent())).append(" via Zer0.)");
+        return b.length() <= 1200 ? b.toString() : b.substring(0, 1199) + "…";
     }
 
     // ---- rendering ----

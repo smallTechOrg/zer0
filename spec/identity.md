@@ -422,7 +422,7 @@ Content-Type: application/json
 4. **Dedupe.** The pair (agent, `dedupe_key`) is claimed in one statement (`agent_notification`, V17). If the agent sent
    that key in the last 24 hours, nothing is sent and the first answer is repeated (delivered while the first request
    is still sending). Only the key, tenant, sub, kind and outcome are stored, never the title, text or links; rows
-   older than two days are deleted.
+   older than two days are deleted. A delivered notification is also kept as a turn (cost 0, no asker) in the person's DM conversation with Zer0, so a reply there ("approve it") reaches the agent with the notification as what Zer0 said last; a failure to keep it never undoes the delivery, and a dedupe repeat is not kept twice.
 5. **Recipient.** A `u_` sub must be a member of the tenant (else `unknown_recipient`) with at least `viewer` on the
    agent (else `no_access`); the DM goes to every Slack user linked to them (`slack_user_link`) in a workspace of
    that tenant (none: `no_slack_link`). A `slack:` sub must be in a workspace of the tenant and pass the same checks

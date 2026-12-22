@@ -224,6 +224,20 @@ public class ConversationLog {
                 .query(Long.class).single();
     }
 
+    /**
+     * A notification Zer0 delivered by DM, kept as a REPLIED turn of that DM so the agent sees it (history and DM
+     * brief) when the person answers it ("approve it"). No user asked: {@code slack_user_id} is null and the question
+     * says Zer0 started it; cost and tokens are 0.
+     */
+    public long insertNotification(long conversationId, String question, String reply, String replyTs) {
+        return jdbc.sql("""
+                        INSERT INTO turn (conversation_id, slack_user_id, question, reply, outcome, reply_ts)
+                        VALUES (:c, NULL, :q, :r, 'REPLIED', :ts) RETURNING id
+                        """)
+                .param("c", conversationId).param("q", question).param("r", reply).param("ts", replyTs)
+                .query(Long.class).single();
+    }
+
     /** Who asked the question of the thread's newest replied turn, or empty when Zer0 has not answered there. */
     public Optional<String> lastReplyAsker(String channelId, String threadTs) {
         return jdbc.sql("""
