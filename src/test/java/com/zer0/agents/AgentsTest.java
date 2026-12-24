@@ -17,7 +17,7 @@ class AgentsTest {
     void shippedRegistryIsValid() {
         Agents agents = Agents.load("");
         assertThat(agents.names()).contains("tools0", "sales0", "cloud0", "router0", "chatbot0", "account0", "inbox0",
-                "scraper0", "code0");
+                "scraper0", "code0", "mail0");
         agents.redirectUris().values().forEach(uris -> assertThat(uris).allMatch(OidcClients::validRedirectUri));
         assertThat(agents.find("router0").orElseThrow().healthUrl()).isEqualTo("https://api.router0.smalltech.in/health");
         assertThat(agents.find("sales0").orElseThrow().healthUrl()).isEqualTo("https://sales0.smalltech.in/health");
@@ -29,6 +29,11 @@ class AgentsTest {
         assertThat(code0.healthUrl()).isEqualTo("https://code0.smalltech.in/health");
         assertThat(agents.redirectUris().get("code0")).containsExactly("https://code0.smalltech.in/auth/zer0/callback")
                 .allMatch(OidcClients::validRedirectUri);
+        // mail0 has no MCP server yet: sign-in only.
+        Agents.Agent mail0 = agents.find("mail0").orElseThrow();
+        assertThat(mail0.mcp()).isNull();
+        assertThat(mail0.healthUrl()).isEqualTo("https://mail0.smalltech.in/health");
+        assertThat(agents.redirectUris().get("mail0")).containsExactly("https://mail0.smalltech.in/auth/zer0/callback");
     }
 
     @Test

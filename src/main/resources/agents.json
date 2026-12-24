@@ -69,6 +69,13 @@
       "url": "https://code0.smalltech.in",
       "mcp": "https://code0.smalltech.in/mcp",
       "redirect_uris": ["https://code0.smalltech.in/auth/zer0/callback"]
+    },
+    {
+      "name": "mail0",
+      "title": "mail0: email and newsletters",
+      "url": "https://mail0.smalltech.in",
+      "mcp": null,
+      "redirect_uris": ["https://mail0.smalltech.in/auth/zer0/callback"]
     }
   ]
 }
