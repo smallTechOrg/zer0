@@ -1,6 +1,6 @@
 # Agent standard
 
-Every agent (tools0, sales0, cloud0, router0, chatbot0, account0, inbox0, scraper0, and any new one) is its own
+Every agent (tools0, sales0, cloud0, router0, chatbot0, account0, inbox0, scraper0, mail0, and any new one) is its own
 product: its own repo, language, database and deploy. What Zer0 and people see of an agent is the same everywhere.
 This page is that common part. A new agent meets it before it is added to the registry; an existing agent that
 differs is a bug.
@@ -89,5 +89,6 @@ Kept up to date by the work that changes them (SMA-176, SMA-121, SMA-128, SMA-18
 | inbox0 | yes | yes | yes (`search_mail` `total` is Gmail's estimate) | yes | yes |
 | scraper0 | yes | yes | yes | yes | yes |
 | code0 | yes | yes (dev login only on a developer machine) | yes (`list_builds` `limit` 20/50 with `total` / `truncated`) | yes (`status`, `version`) | yes |
+| mail0 | yes | yes (dev login only on a developer machine) | no MCP server yet (sign-in only) | yes | yes |
 
 State on 2026-12-10. No agent reads an old setting name any more. Every agent's `/health` has an uptime check (infra `monitoring_alerts.tf`).
