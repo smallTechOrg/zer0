@@ -254,7 +254,7 @@ class TrelloConnectionTest {
                 .header("Authorization", basic("tools0", TOOLS0_SECRET)).param("grant_type", TokenExchange.GRANT_TYPE)
                 .param("subject_token", identity).param("subject_token_type", TokenExchange.TYPE_JWT)
                 .param("audience", "trello").param("scope", "trello:read")).andReturn().getResponse();
-        assertError(r, 400, "invalid_request", "audience github, google or trello");
+        assertError(r, 400, "invalid_request", "audience github, google, trello or figma");
     }
 
     @Test
@@ -383,7 +383,7 @@ class TrelloConnectionTest {
                 .param("grant_type", TokenExchange.GRANT_TYPE).param("subject_token", "ana@smalltech.in")
                 .param("subject_token_type", TokenExchange.TYPE_MAILBOX).param("requested_token_type", access)
                 .param("audience", "trello").param("scope", "trello:read")).andReturn().getResponse();
-        assertError(mailbox, 400, "invalid_request", "A mailbox subject is only for a Google access token");
+        assertError(mailbox, 400, "invalid_request", "A mailbox subject is only for a Google or Figma access token");
         assertThat(TRELLO.requests).isEmpty();
     }
 

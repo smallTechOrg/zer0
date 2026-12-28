@@ -3,6 +3,8 @@ package com.zer0.identity;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.zer0.config.Zer0Properties;
 import com.zer0.connections.Connections;
+import com.zer0.connections.FigmaConnections;
+import com.zer0.connections.FigmaLending;
 import com.zer0.connections.GitHubApp;
 import com.zer0.connections.GitHubLending;
 import com.zer0.connections.GoogleConnections;
@@ -34,7 +36,8 @@ import org.springframework.transaction.annotation.Transactional;
  * </ol>
  * <li><b>mailbox → Google access token</b> (SMA-235): an agent's background job (nobody asking) names a mailbox by
  * email; Zer0 lends Google access as that person when they are in the tenant whose Google domain the email is in,
- * hold a role on this agent, and the agent link → google allows the scopes. Nothing else accepts this subject.</li>
+ * hold a role on this agent, and the agent link → google allows the scopes. The same subject selects the tenant for
+ * a Figma access token (C.7). Nothing else accepts this subject.</li>
  * <li><b>tenant → Trello key and token</b> (SMA-219): an agent's background job names a tenant by slug; Zer0 lends the
  * tenant's Trello connection for {@code trello:read} only, when the agent link → trello allows it. No person is
  * involved, so no person or role is checked. Nothing else accepts this subject.</li>
@@ -96,11 +99,13 @@ public class TokenExchange {
     private final GoogleConnections googleConnections;
     private final com.zer0.connections.GoogleWorkspace workspace;
     private final TrelloConnections trello;
+    private final FigmaConnections figma;
 
     public TokenExchange(IdentityTokens tokens, Delegations delegations, Directory directory, AgentLinks links,
             Zer0Properties props, Connections connections, GitHubApp github, GoogleConnections googleConnections,
-            com.zer0.connections.GoogleWorkspace workspace, TrelloConnections trello) {
+            com.zer0.connections.GoogleWorkspace workspace, TrelloConnections trello, FigmaConnections figma) {
         this.trello = trello;
+        this.figma = figma;
         this.googleConnections = googleConnections;
         this.workspace = workspace;
         this.tokens = tokens;
@@ -143,16 +148,19 @@ public class TokenExchange {
                         name + " has no access to " + clientId + " in " + subject.tenant() + ".");
             }
             boolean google = GoogleLending.TARGET.equals(req.audience());
+            boolean figmaTarget = FigmaLending.TARGET.equals(req.audience());
             boolean trelloAudience = TrelloLending.TARGET.equals(req.audience());
+            boolean background = "mailbox".equals(subject.source());
             Outcome outcome = TYPE_DELEGATION.equals(requested) ? issueDelegation(clientId, subject)
                     : TYPE_ACCESS_TOKEN.equals(requested) && google ? issueGoogle(clientId, subject, name, roles, req)
+                    : TYPE_ACCESS_TOKEN.equals(requested) && figmaTarget ? issueFigma(clientId, subject, req)
                     : TYPE_ACCESS_TOKEN.equals(requested) && trelloAudience
                             ? issueTrello(clientId, subject, name, roles, req)
                     : TYPE_ACCESS_TOKEN.equals(requested) ? issueGitHub(clientId, subject, name, roles, req)
                     : issueIdentity(clientId, subject, person, name, roles, req);
             logLine(clientId, who, req, "allow", TYPE_DELEGATION.equals(requested) ? "delegation"
-                    : TYPE_ACCESS_TOKEN.equals(requested) ? (google ? "mailbox".equals(subject.source())
-                            ? "google_token_background" : "google_token"
+                    : TYPE_ACCESS_TOKEN.equals(requested) ? (google ? background ? "google_token_background"
+                            : "google_token" : figmaTarget ? background ? "figma_token_background" : "figma_token"
                             : trelloAudience ? "trello_token" : "github_token") : "identity");
             return outcome;
         } catch (Refusal r) {
@@ -173,10 +181,11 @@ public class TokenExchange {
             throw new Refusal("invalid_request", "bad_subject_type", "subject_token_type must be " + TYPE_JWT + ", "
                     + TYPE_DELEGATION + ", " + TYPE_MAILBOX + " or " + TYPE_TENANT + ".");
         }
-        if (TYPE_MAILBOX.equals(req.subjectTokenType())
-                && (!TYPE_ACCESS_TOKEN.equals(requested) || !GoogleLending.TARGET.equals(req.audience()))) {
-            throw new Refusal("invalid_request", "bad_combination", "A mailbox subject is only for a Google access "
-                    + "token: requested_token_type " + TYPE_ACCESS_TOKEN + ", audience " + GoogleLending.TARGET + ".");
+        if (TYPE_MAILBOX.equals(req.subjectTokenType()) && (!TYPE_ACCESS_TOKEN.equals(requested)
+                || !(GoogleLending.TARGET.equals(req.audience()) || FigmaLending.TARGET.equals(req.audience())))) {
+            throw new Refusal("invalid_request", "bad_combination", "A mailbox subject is only for a Google or Figma "
+                    + "access token: requested_token_type " + TYPE_ACCESS_TOKEN + ", audience " + GoogleLending.TARGET
+                    + " or " + FigmaLending.TARGET + ".");
         }
         if (TYPE_TENANT.equals(req.subjectTokenType())
                 && (!TYPE_ACCESS_TOKEN.equals(requested) || !TrelloLending.TARGET.equals(req.audience()))) {
@@ -188,10 +197,11 @@ public class TokenExchange {
                     + ", " + TYPE_DELEGATION + " or " + TYPE_ACCESS_TOKEN + ".");
         }
         boolean connection = GitHubLending.TARGET.equals(req.audience()) || GoogleLending.TARGET.equals(req.audience())
-                || TrelloLending.TARGET.equals(req.audience());
+                || TrelloLending.TARGET.equals(req.audience()) || FigmaLending.TARGET.equals(req.audience());
         if (TYPE_ACCESS_TOKEN.equals(requested) != connection) {
             throw new Refusal("invalid_request", "bad_combination", "An access token is issued only for audience "
-                    + GitHubLending.TARGET + ", " + GoogleLending.TARGET + " or " + TrelloLending.TARGET
+                    + GitHubLending.TARGET + ", " + GoogleLending.TARGET + ", " + TrelloLending.TARGET + " or "
+                    + FigmaLending.TARGET
                     + ", and those audiences give only an access token.");
         }
         if (TYPE_DELEGATION.equals(requested)) {
@@ -461,6 +471,48 @@ public class TokenExchange {
         body.put("expires_in", Math.max(1, token.expiresIn()));
         body.put("scope", String.join(" ", requested));
         body.put("google_email", email);
+        return new Outcome(HttpStatus.OK, body);
+    }
+
+    /**
+     * The tenant's Figma token (C.7). Rules on every exchange: the enabled link (client → figma) allows every scope
+     * (only figma:read exists; the viewer role on the calling agent, already checked, suffices); the tenant has
+     * connected Figma and Figma still accepts the token. The answer is a one-hour lease: agents ask again after it.
+     */
+    private Outcome issueFigma(String clientId, Subject s, Request req) {
+        String target = FigmaLending.TARGET;
+        String linkRefused = clientId + " is not allowed to use Figma in " + s.tenant()
+                + ". Ask a Zer0 admin to enable the agent link " + clientId + " → figma.";
+        AgentLinks.Link link = links.find(s.tenant(), clientId, target)
+                .orElseThrow(() -> new Refusal("invalid_target", "no_link", linkRefused));
+        if (!link.enabled()) {
+            throw new Refusal("invalid_target", "link_disabled", linkRefused);
+        }
+        List<String> requested = AgentLinks.scopes(req.scope());
+        for (String scope : requested) {
+            if (!link.scopes().contains(scope) || !FigmaLending.SCOPES.contains(scope)) {
+                throw new Refusal("invalid_scope", "scope_not_allowed",
+                        "Scope " + scope + " is not allowed for " + clientId + " → " + target + ".");
+            }
+        }
+        if (!s.expiresAt().isAfter(tokens.clock().instant())) {
+            throw new Refusal("invalid_grant", "subject_expired", "The subject token has expired.");
+        }
+        FigmaConnections.Lent lent;
+        try {
+            lent = figma.lend(s.tenant(), settings.issuer() + "/admin/t/" + s.tenant() + "/connections");
+        } catch (FigmaConnections.LendRefused e) {
+            throw new Refusal("figma_unreachable".equals(e.reason) ? "temporarily_unavailable" : "invalid_target",
+                    e.reason, e.getMessage());
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("access_token", lent.token());
+        body.put("issued_token_type", TYPE_ACCESS_TOKEN);
+        body.put("token_type", "Bearer");
+        body.put("expires_in", FigmaLending.LEASE_SECONDS);
+        body.put("scope", String.join(" ", requested));
+        body.put("figma_account", lent.account());
+        body.put("figma_header", FigmaLending.HEADER);
         return new Outcome(HttpStatus.OK, body);
     }
 
