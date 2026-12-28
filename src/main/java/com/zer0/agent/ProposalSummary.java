@@ -22,7 +22,12 @@ final class ProposalSummary {
             Map.entry("trello_update_card", "Update Trello card"),
             Map.entry("trello_comment", "Comment on Trello card"),
             Map.entry("github_comment", "Comment on GitHub"),
-            Map.entry("github_create_issue", "Create GitHub issue"));
+            Map.entry("github_create_issue", "Create GitHub issue"),
+            // code0's four writes (SMA-251)
+            Map.entry("start_build", "Start a code0 build"),
+            Map.entry("start_repo_change", "Change a repo with code0"),
+            Map.entry("approve_repo_change", "Approve code0's plan"),
+            Map.entry("publish_repo_change", "Open code0's pull request"));
     /** drive_create_file's {@code kind} → headline. */
     private static final Map<String, String> CREATE_KIND = Map.of(
             "doc", "Create Google Doc",
@@ -34,6 +39,9 @@ final class ProposalSummary {
             "github_comment");
     /** Tools that change an existing issue or card. */
     private static final Set<String> UPDATES = Set.of("linear_update_issue", "trello_update_card");
+    /** code0's writes: the request or idea is the quoted title. */
+    private static final Set<String> CODE0 = Set.of("start_build", "start_repo_change", "approve_repo_change",
+            "publish_repo_change");
     private static final int MAX_VALUE = 120;
 
     private ProposalSummary() {}
@@ -67,6 +75,9 @@ final class ProposalSummary {
             }
             return out.toString();
         }
+        if (CODE0.contains(tool)) {
+            return code0(tool, args, out);
+        }
         String title = first(args, "title", "name", "summary");
         String where = first(args, "team", "board", "project", "list", "repo");
         String list = args.has("board") ? first(args, "list") : null;
@@ -80,6 +91,32 @@ final class ProposalSummary {
             out.append(": “").append(ReplyRenderer.escape(title)).append('”');
         } else if (where == null) {
             appendRest(out, args, Set.of());
+        }
+        return out.toString();
+    }
+
+    /**
+     * code0's writes: "*Change a repo with code0* in acme-org/greeter: “Change the heading”", "*Approve code0's plan*:
+     * change b_aaaaaaaaaa, plan version 2". Nothing is added that the arguments do not hold.
+     */
+    private static String code0(String tool, JsonObject args, StringBuilder out) {
+        String repo = first(args, "repo");
+        if (repo != null) {
+            out.append(" in ").append(ReplyRenderer.escape(repo));
+        }
+        String quoted = first(args, "request", "idea");
+        if (quoted != null) {
+            out.append(": “").append(ReplyRenderer.escape(quoted)).append('”');
+        }
+        if (tool.equals("approve_repo_change") || tool.equals("publish_repo_change")) {
+            String change = first(args, "change_id");
+            if (change != null) {
+                out.append(": change ").append(ReplyRenderer.escape(change));
+                String version = tool.equals("approve_repo_change") ? first(args, "plan_version") : null;
+                if (version != null) {
+                    out.append(", plan version ").append(ReplyRenderer.escape(version));
+                }
+            }
         }
         return out.toString();
     }

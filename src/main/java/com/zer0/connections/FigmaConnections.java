@@ -31,7 +31,7 @@ import org.springframework.jdbc.core.simple.JdbcClient;
 import org.springframework.stereotype.Component;
 
 /**
- * The tenant's Figma connection held by Zer0 (spec/identity.md C.6, V17 {@code figma_connection}): a Figma personal
+ * The tenant's Figma connection held by Zer0 (spec/identity.md C.7, V20 {@code figma_connection}): a Figma personal
  * access token a tenant admin pastes on the connections page. Zer0 checks it with Figma ({@code GET /v1/me}) before
  * storing it, stores it encrypted with AES-256-GCM (associated data {@code figma_connection:<tenant>}), and lends it
  * through the token exchange, re-checking it with Figma at most every 10 minutes per tenant. Every change writes one

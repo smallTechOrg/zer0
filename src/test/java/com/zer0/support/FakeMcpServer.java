@@ -50,6 +50,8 @@ public final class FakeMcpServer implements AutoCloseable {
     public volatile boolean readTools;
     /** Offer sales0's read tools due_follow_ups and company_details. */
     public volatile boolean salesTools;
+    /** Offer code0's approve_repo_change (a write tool). */
+    public volatile boolean code0Tools;
     /** linear_get_issue results by identifier (e.g. "SMA-12"). */
     public final Map<String, JsonObject> linearIssues = new ConcurrentHashMap<>();
     /** trello_get_card results by card URL (https://trello.com/c/<id>). */
@@ -127,6 +129,9 @@ public final class FakeMcpServer implements AutoCloseable {
         }
         if (salesTools) {
             JsonParser.parseString(SALES_TOOLS).getAsJsonArray().forEach(all::add);
+        }
+        if (code0Tools) {
+            JsonParser.parseString(CODE0_TOOLS).getAsJsonArray().forEach(all::add);
         }
         JsonArray kept = new JsonArray();
         for (var tool : all) {
@@ -372,6 +377,10 @@ public final class FakeMcpServer implements AutoCloseable {
               "required":["card"]},"annotations":{"readOnlyHint":true}}]""";
 
     /** sales0's read tools Zer0 uses for nudges (sales0 docs/mcp.md). */
+    static final String CODE0_TOOLS = """
+            [{"name":"approve_repo_change","description":"Approve a plan.","inputSchema":{"type":"object",
+              "properties":{"change_id":{"type":"string"},"plan_version":{"type":"integer"}},
+              "required":["change_id","plan_version"]},"annotations":{"readOnlyHint":false}}]""";
     static final String SALES_TOOLS = """
             [{"name":"due_follow_ups","description":"Overdue and due-today follow-ups.","inputSchema":{"type":"object",
               "properties":{"owner":{"type":"string"},"from":{"type":"string"},"to":{"type":"string"},

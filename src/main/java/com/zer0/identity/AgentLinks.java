@@ -47,11 +47,14 @@ public class AgentLinks {
 
     private final com.zer0.connections.GoogleWorkspace workspace;
 
+    private final com.zer0.connections.TrelloConnections trello;
     private final com.zer0.connections.FigmaConnections figma;
 
     public AgentLinks(JdbcClient jdbc, Zer0Properties props, com.zer0.agents.Agents registry,
             com.zer0.connections.GitHubSettings github, com.zer0.connections.GoogleConnections googleConnections,
-            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.FigmaConnections figma) {
+            com.zer0.connections.GoogleWorkspace workspace, com.zer0.connections.TrelloConnections trello,
+            com.zer0.connections.FigmaConnections figma) {
+        this.trello = trello;
         this.figma = figma;
         this.googleConnections = googleConnections;
         this.workspace = workspace;
@@ -75,7 +78,11 @@ public class AgentLinks {
                 || (workspace != null && workspace.configured())) {
             out.put(com.zer0.connections.GoogleLending.TARGET, com.zer0.connections.GoogleLending.SCOPES);
         }
-        // Plus figma (C.6) when Figma connections can be stored (a connections key is set).
+        // trello (SMA-219) when Zer0 can store a tenant's Trello key and token (the connections encryption key).
+        if (trello != null && trello.configured()) {
+            out.put(com.zer0.connections.TrelloLending.TARGET, com.zer0.connections.TrelloLending.SCOPES);
+        }
+        // Plus figma (C.7) when Figma connections can be stored (a connections key is set).
         if (figma != null && figma.configured()) {
             out.put(com.zer0.connections.FigmaLending.TARGET, com.zer0.connections.FigmaLending.SCOPES);
         }

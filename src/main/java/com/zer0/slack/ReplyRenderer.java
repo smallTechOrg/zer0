@@ -150,6 +150,44 @@ public final class ReplyRenderer {
      * replaced, in place, by {@code state} (mrkdwn: progress, or one ✅/❌ line per action and who pressed). The rest
      * of the message (answer, sources, feedback) stays as it was.
      */
+    /**
+     * A notification message after its action button was used: that button removed (the link buttons stay) and a
+     * context line {@code line} (Slack mrkdwn Zer0 built, with the mention) added.
+     */
+    public static JsonArray withoutNotifyButton(JsonArray blocks, String line) {
+        JsonArray out = new JsonArray();
+        for (var element : blocks) {
+            if (element instanceof JsonObject block && block.get("elements") instanceof JsonArray elements
+                    && "actions".equals(block.has("type") ? block.get("type").getAsString() : null)) {
+                JsonArray kept = new JsonArray();
+                for (var e : elements) {
+                    if (!(e instanceof JsonObject b && b.has("action_id")
+                            && AgentNotifier.ACT_ACTION.equals(b.get("action_id").getAsString()))) {
+                        kept.add(e);
+                    }
+                }
+                if (kept.isEmpty()) {
+                    continue;
+                }
+                JsonObject copy = block.deepCopy();
+                copy.add("elements", kept);
+                out.add(copy);
+            } else {
+                out.add(element);
+            }
+        }
+        JsonObject context = new JsonObject();
+        context.addProperty("type", "context");
+        JsonArray elements = new JsonArray();
+        JsonObject text = new JsonObject();
+        text.addProperty("type", "mrkdwn");
+        text.addProperty("text", "✅ " + line);
+        elements.add(text);
+        context.add("elements", elements);
+        out.add(context);
+        return out;
+    }
+
     public static JsonArray batchState(JsonArray blocks, String state) {
         return replace(blocks, id -> id.startsWith(BATCH), false, BATCH_STATE, state);
     }

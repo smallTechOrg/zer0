@@ -90,12 +90,16 @@ public class SlackHandler {
     private final ChannelFeedback feedback;
     private final ProactiveReplies proactive;
     private final TrackedItems tracked;
+    private final AgentOrigins origins;
+    private final NotifyActions notifyActions;
 
     public SlackHandler(SlackApi slack, AudienceBuilder audiences, ConversationLog conversations, Zer0Agent agent,
             AgentRegistry agents, Zer0Properties props, PendingCallLog pending, CorrectionDetector corrections,
             AskerAccess access, ChannelSettings settings, AddressClassifier classifier, ChannelMessages messages,
             Backfill backfill, ChannelBriefs briefs, ChannelFeedback feedback, ProactiveReplies proactive,
-            TrackedItems tracked) {
+            TrackedItems tracked, AgentOrigins origins, NotifyActions notifyActions) {
+        this.notifyActions = notifyActions;
+        this.origins = origins;
         this.proactive = proactive;
         this.tracked = tracked;
         this.messages = messages;
@@ -459,6 +463,20 @@ public class SlackHandler {
     }
 
     /**
+     * Remembers where work an agent's start tool began was asked for (channel, thread, asker), so the agent's later
+     * notification about it is posted there (AgentNotifier). Nothing is recorded without a ref or a known asker.
+     */
+    private void recordOrigin(String agent, String ref, AskerAccess.Asker asker, String team, String channel,
+            String threadKey) {
+        if (origins == null || ref == null || asker == null || asker.tenant() == null || asker.slackUserId() == null
+                || team == null || channel == null) {
+            return;
+        }
+        origins.record(new AgentOrigins.Origin(agent, ref, asker.tenant(), team, channel,
+                threadKey == null ? "" : threadKey, asker.slackUserId()));
+    }
+
+    /**
      * Watches what Zer0 created in a channel thread (a small write's or a confirmed action's link to a Linear issue,
      * Trello card, sales0 company or Google file), with the asker as owner. DMs and other links are left out; a failure
      * is logged and changes nothing else.
@@ -741,6 +759,7 @@ public class SlackHandler {
             for (Zer0Agent.Done d : reply.done()) {
                 if (d.ok()) {
                     trackCreated(q.channel(), q.threadKey(), q.user(), d.url());
+                    recordOrigin(d.server(), d.ref(), asker, q.teamId(), q.channel(), q.threadKey());
                 }
             }
         }
@@ -915,6 +934,10 @@ public class SlackHandler {
             return;
         }
         String actionId = text(action, "action_id");
+        if (AgentNotifier.ACT_ACTION.equals(actionId)) {
+            notifyAction(payload, action);
+            return;
+        }
         if (ReplyRenderer.CONFIRM_ALL.equals(actionId) || ReplyRenderer.CANCEL_ALL.equals(actionId)) {
             decideBatch(payload, action, ReplyRenderer.CONFIRM_ALL.equals(actionId));
             return;
@@ -1033,6 +1056,72 @@ public class SlackHandler {
     private static String denied(List<String> servers) {
         return "You need editor access to " + String.join(" and ", servers) + " for this. Ask a teammate who has it, "
                 + "or a Zer0 admin.";
+    }
+
+    /**
+     * The button of an agent's notification (value: the stored action's id; the payload is never trusted for what to
+     * run). Only the notification's recipient may press it; the tool runs as that person, with their own roles
+     * (the agent checks them too), once. On success the button is replaced by who used it; on refusal the reason is
+     * shown to them alone and the button stays.
+     */
+    private void notifyAction(JsonObject payload, JsonObject action) {
+        Press press = press(payload);
+        long id;
+        try {
+            id = Long.parseLong(text(action, "value"));
+        } catch (RuntimeException e) {
+            return;
+        }
+        if (press.user() == null || press.channel() == null || notifyActions == null) {
+            return;
+        }
+        var found = notifyActions.find(id);
+        if (found.isEmpty() || "DONE".equals(found.get().status())) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), HANDLED);
+            return;
+        }
+        NotifyActions.Row row = found.get();
+        AskerAccess.Asker presser = access.resolve(press.team(), press.user());
+        boolean recipient = row.tenant().equals(presser.tenant()) && (AgentNotifier.isSlackSub(row.recipientSub())
+                ? row.recipientSub().equals("slack:" + presser.teamId() + ":" + presser.slackUserId())
+                : presser.user() != null && row.recipientSub().equals(presser.user().id()));
+        if (!recipient) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), "Only <@" + row.mentionUser()
+                    + "> can use this button.");
+            return;
+        }
+        if (!mayChange(presser, row.agent())) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), denied(List.of(row.agent())));
+            return;
+        }
+        String identity = access.identity(presser, row.agent());
+        if (!notifyActions.claim(id, press.user())) {
+            ephemeral(press.channel(), press.threadTs(), press.user(), HANDLED);
+            return;
+        }
+        McpResultView done;
+        try {
+            done = view(agents.callDirect(row.agent(), row.tool(), row.args().deepCopy(), identity));
+        } catch (RuntimeException e) {
+            log.warn("Notification action failed: id={} error={}", id, e.getMessage());
+            notifyActions.reopen(id);
+            ephemeral(press.channel(), press.threadTs(), press.user(),
+                    "❌ " + ReplyRenderer.escape(row.agent() + " could not be reached right now."));
+            return;
+        }
+        if (done.error() != null) {
+            notifyActions.reopen(id);
+            ephemeral(press.channel(), press.threadTs(), press.user(), "❌ " + ReplyRenderer.escape(done.error()));
+            return;
+        }
+        notifyActions.done(id);
+        log.info("Notification action run: id={} agent={} tool={} by={}", id, row.agent(), row.tool(), press.user());
+        String line = AgentNotifier.doneLine(row.agent(), row.tool(), press.user());
+        JsonArray blocks = press.blocks() == null ? null : ReplyRenderer.withoutNotifyButton(press.blocks(), line);
+        Card card = new Card(press.channel(), press.messageTs(), blocks, press.text(), press.threadTs());
+        if (blocks == null || !update(card, blocks)) {
+            post(press.channel(), press.threadTs(), line);
+        }
     }
 
     /**
@@ -1190,6 +1279,11 @@ public class SlackHandler {
             if (done.error() == null) {
                 pending.finish(call.id(), true, done.url(), null);
                 trackCreated(card.channel(), card.threadTs(), call.requestedBy(), done.url());
+                String ref = AgentOrigins.startedRef(call.server(), call.tool(), done.structured());
+                // A top-level DM is Zer0's conversation with the empty thread key; a card there has no thread.
+                String key = ChannelMessages.isDm(card.channel()) && card.threadTs() != null
+                        && card.threadTs().equals(card.ts()) ? "" : card.threadTs();
+                recordOrigin(call.server(), ref, presser, presser.teamId(), card.channel(), key);
                 return "✅ " + (done.link() != null ? done.link() : summary(call));
             }
             pending.finish(call.id(), false, null, done.error());
@@ -1235,14 +1329,14 @@ public class SlackHandler {
         return "Working";
     }
 
-    private record McpResultView(String error, String url, String link) {}
+    private record McpResultView(String error, String url, String link, JsonObject structured) {}
 
     private static McpResultView view(com.zer0.mcp.McpClient.Result result) {
         if (result.isError()) {
             String err = text(result.structured(), "error") != null ? text(result.structured(), "error")
                     : text(result.structured(), "message") != null ? text(result.structured(), "message")
                     : result.text() == null || result.text().isBlank() ? "the tool reported an error" : result.text();
-            return new McpResultView(err.length() > 300 ? err.substring(0, 299) + "…" : err, null, null);
+            return new McpResultView(err.length() > 300 ? err.substring(0, 299) + "…" : err, null, null, null);
         }
         JsonObject s = result.structured();
         String url = text(s, "url");
@@ -1250,7 +1344,7 @@ public class SlackHandler {
         boolean web = url != null && url.startsWith("http");
         // No label and no link: null, and the caller shows the proposal's summary instead.
         String link = label == null && !web ? null : ReplyRenderer.link(url, label == null ? "the result" : label);
-        return new McpResultView(null, url, link);
+        return new McpResultView(null, url, link, s);
     }
 
     private void ephemeral(String channel, String threadTs, String user, String text) {

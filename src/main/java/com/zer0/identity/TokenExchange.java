@@ -9,6 +9,8 @@ import com.zer0.connections.GitHubApp;
 import com.zer0.connections.GitHubLending;
 import com.zer0.connections.GoogleConnections;
 import com.zer0.connections.GoogleLending;
+import com.zer0.connections.TrelloConnections;
+import com.zer0.connections.TrelloLending;
 import com.zer0.identity.Directory.AppUser;
 import java.text.ParseException;
 import java.time.Duration;
@@ -35,7 +37,10 @@ import org.springframework.transaction.annotation.Transactional;
  * <li><b>mailbox → Google access token</b> (SMA-235): an agent's background job (nobody asking) names a mailbox by
  * email; Zer0 lends Google access as that person when they are in the tenant whose Google domain the email is in,
  * hold a role on this agent, and the agent link → google allows the scopes. The same subject selects the tenant for
- * a Figma access token (C.6). Nothing else accepts this subject.</li>
+ * a Figma access token (C.7). Nothing else accepts this subject.</li>
+ * <li><b>tenant → Trello key and token</b> (SMA-219): an agent's background job names a tenant by slug; Zer0 lends the
+ * tenant's Trello connection for {@code trello:read} only, when the agent link → trello allows it. No person is
+ * involved, so no person or role is checked. Nothing else accepts this subject.</li>
  * Every rule is checked again on each exchange (membership, roles on both agents, the enabled agent link and its
  * scopes), in one transaction. Each exchange writes one log line
  * {@code token_exchange client sub tenant audience scope decision reason}; never a token.
@@ -52,6 +57,10 @@ public class TokenExchange {
     public static final String TYPE_ACCESS_TOKEN = "urn:ietf:params:oauth:token-type:access_token";
     /** A mailbox named by email, for an agent's background job (SMA-235): only for a Google access token. */
     public static final String TYPE_MAILBOX = "urn:zer0:params:oauth:token-type:mailbox";
+    /** A tenant named by slug, for an agent's background job (SMA-219): only for Trello read access. */
+    public static final String TYPE_TENANT = "urn:zer0:params:oauth:token-type:tenant";
+    /** How long an agent may use a lent Trello token before borrowing again (Trello's own token never expires). */
+    static final long TRELLO_LEASE_SECONDS = 300;
 
     /** The form parameters of the grant (each at most once, from the request body). */
     public record Request(String subjectToken, String subjectTokenType, String requestedTokenType, String audience,
@@ -89,11 +98,13 @@ public class TokenExchange {
     private final GitHubApp github;
     private final GoogleConnections googleConnections;
     private final com.zer0.connections.GoogleWorkspace workspace;
+    private final TrelloConnections trello;
     private final FigmaConnections figma;
 
     public TokenExchange(IdentityTokens tokens, Delegations delegations, Directory directory, AgentLinks links,
             Zer0Properties props, Connections connections, GitHubApp github, GoogleConnections googleConnections,
-            com.zer0.connections.GoogleWorkspace workspace, FigmaConnections figma) {
+            com.zer0.connections.GoogleWorkspace workspace, TrelloConnections trello, FigmaConnections figma) {
+        this.trello = trello;
         this.figma = figma;
         this.googleConnections = googleConnections;
         this.workspace = workspace;
@@ -113,6 +124,13 @@ public class TokenExchange {
         try {
             String requested = req.requestedTokenType() == null ? TYPE_JWT : req.requestedTokenType();
             checkRequest(req, requested);
+            if (TYPE_TENANT.equals(req.subjectTokenType())) {
+                String slug = req.subjectToken().strip();
+                who[1] = Roles.validSlug(slug) ? slug : null; // never log what is not a slug
+                Outcome outcome = issueTrelloBackground(clientId, slug, req);
+                logLine(clientId, who, req, "allow", "trello_token_background");
+                return outcome;
+            }
             Subject subject = TYPE_DELEGATION.equals(req.subjectTokenType()) ? delegation(clientId, req.subjectToken())
                     : TYPE_MAILBOX.equals(req.subjectTokenType()) ? mailbox(req.subjectToken())
                     : jwt(clientId, req.subjectToken());
@@ -131,16 +149,19 @@ public class TokenExchange {
             }
             boolean google = GoogleLending.TARGET.equals(req.audience());
             boolean figmaTarget = FigmaLending.TARGET.equals(req.audience());
+            boolean trelloAudience = TrelloLending.TARGET.equals(req.audience());
             boolean background = "mailbox".equals(subject.source());
             Outcome outcome = TYPE_DELEGATION.equals(requested) ? issueDelegation(clientId, subject)
                     : TYPE_ACCESS_TOKEN.equals(requested) && google ? issueGoogle(clientId, subject, name, roles, req)
                     : TYPE_ACCESS_TOKEN.equals(requested) && figmaTarget ? issueFigma(clientId, subject, req)
+                    : TYPE_ACCESS_TOKEN.equals(requested) && trelloAudience
+                            ? issueTrello(clientId, subject, name, roles, req)
                     : TYPE_ACCESS_TOKEN.equals(requested) ? issueGitHub(clientId, subject, name, roles, req)
                     : issueIdentity(clientId, subject, person, name, roles, req);
             logLine(clientId, who, req, "allow", TYPE_DELEGATION.equals(requested) ? "delegation"
                     : TYPE_ACCESS_TOKEN.equals(requested) ? (google ? background ? "google_token_background"
                             : "google_token" : figmaTarget ? background ? "figma_token_background" : "figma_token"
-                            : "github_token") : "identity");
+                            : trelloAudience ? "trello_token" : "github_token") : "identity");
             return outcome;
         } catch (Refusal r) {
             logLine(clientId, who, req, "deny", r.reason);
@@ -156,9 +177,9 @@ public class TokenExchange {
             throw new Refusal("invalid_request", "missing_subject_type", "subject_token_type is required.");
         }
         if (!TYPE_JWT.equals(req.subjectTokenType()) && !TYPE_DELEGATION.equals(req.subjectTokenType())
-                && !TYPE_MAILBOX.equals(req.subjectTokenType())) {
+                && !TYPE_MAILBOX.equals(req.subjectTokenType()) && !TYPE_TENANT.equals(req.subjectTokenType())) {
             throw new Refusal("invalid_request", "bad_subject_type", "subject_token_type must be " + TYPE_JWT + ", "
-                    + TYPE_DELEGATION + " or " + TYPE_MAILBOX + ".");
+                    + TYPE_DELEGATION + ", " + TYPE_MAILBOX + " or " + TYPE_TENANT + ".");
         }
         if (TYPE_MAILBOX.equals(req.subjectTokenType()) && (!TYPE_ACCESS_TOKEN.equals(requested)
                 || !(GoogleLending.TARGET.equals(req.audience()) || FigmaLending.TARGET.equals(req.audience())))) {
@@ -166,15 +187,21 @@ public class TokenExchange {
                     + "access token: requested_token_type " + TYPE_ACCESS_TOKEN + ", audience " + GoogleLending.TARGET
                     + " or " + FigmaLending.TARGET + ".");
         }
+        if (TYPE_TENANT.equals(req.subjectTokenType())
+                && (!TYPE_ACCESS_TOKEN.equals(requested) || !TrelloLending.TARGET.equals(req.audience()))) {
+            throw new Refusal("invalid_request", "bad_combination", "A tenant subject is only for Trello: "
+                    + "requested_token_type " + TYPE_ACCESS_TOKEN + ", audience " + TrelloLending.TARGET + ".");
+        }
         if (!TYPE_JWT.equals(requested) && !TYPE_DELEGATION.equals(requested) && !TYPE_ACCESS_TOKEN.equals(requested)) {
             throw new Refusal("invalid_request", "bad_requested_type", "requested_token_type must be " + TYPE_JWT
                     + ", " + TYPE_DELEGATION + " or " + TYPE_ACCESS_TOKEN + ".");
         }
         boolean connection = GitHubLending.TARGET.equals(req.audience()) || GoogleLending.TARGET.equals(req.audience())
-                || FigmaLending.TARGET.equals(req.audience());
+                || TrelloLending.TARGET.equals(req.audience()) || FigmaLending.TARGET.equals(req.audience());
         if (TYPE_ACCESS_TOKEN.equals(requested) != connection) {
             throw new Refusal("invalid_request", "bad_combination", "An access token is issued only for audience "
-                    + GitHubLending.TARGET + ", " + GoogleLending.TARGET + " or " + FigmaLending.TARGET
+                    + GitHubLending.TARGET + ", " + GoogleLending.TARGET + ", " + TrelloLending.TARGET + " or "
+                    + FigmaLending.TARGET
                     + ", and those audiences give only an access token.");
         }
         if (TYPE_DELEGATION.equals(requested)) {
@@ -448,7 +475,7 @@ public class TokenExchange {
     }
 
     /**
-     * The tenant's Figma token (C.6). Rules on every exchange: the enabled link (client → figma) allows every scope
+     * The tenant's Figma token (C.7). Rules on every exchange: the enabled link (client → figma) allows every scope
      * (only figma:read exists; the viewer role on the calling agent, already checked, suffices); the tenant has
      * connected Figma and Figma still accepts the token. The answer is a one-hour lease: agents ask again after it.
      */
@@ -486,6 +513,84 @@ public class TokenExchange {
         body.put("scope", String.join(" ", requested));
         body.put("figma_account", lent.account());
         body.put("figma_header", FigmaLending.HEADER);
+        return new Outcome(HttpStatus.OK, body);
+    }
+
+    /**
+     * The tenant's Trello key and token (SMA-219) for a person asking. Rules on every exchange: the enabled link
+     * (client → trello) allows every scope; {@code trello:write} needs the editor role on the calling agent; the tenant
+     * has connected Trello and Trello still accepts it. A Trello token cannot be narrowed: the scope is Zer0's policy,
+     * and the agent must keep to it.
+     */
+    private Outcome issueTrello(String clientId, Subject s, String name, Map<String, String> roles, Request req) {
+        AgentLinks.Link link = trelloLink(clientId, s.tenant());
+        List<String> requested = AgentLinks.scopes(req.scope());
+        for (String scope : requested) {
+            checkTrelloScope(clientId, link, scope);
+            if (TrelloLending.needsEditor(scope) && !Roles.atLeast(roles.get(clientId), "editor")) {
+                throw new Refusal("invalid_scope", "needs_editor",
+                        name + " can only read on Trello: changes need the editor role on " + clientId + ".");
+            }
+        }
+        if (!s.expiresAt().isAfter(tokens.clock().instant())) {
+            throw new Refusal("invalid_grant", "subject_expired", "The subject token has expired.");
+        }
+        return trelloToken(s.tenant(), requested);
+    }
+
+    /**
+     * The tenant's Trello connection for an agent's background job (SMA-219): subject = the tenant slug, scope exactly
+     * {@code trello:read}, and the enabled link (client → trello) in that tenant allows it. No person is asking, so no
+     * person or role is checked.
+     */
+    private Outcome issueTrelloBackground(String clientId, String tenant, Request req) {
+        if (!Roles.validSlug(tenant)) {
+            throw new Refusal("invalid_grant", "bad_tenant", "The subject must be a tenant slug.");
+        }
+        List<String> requested = AgentLinks.scopes(req.scope());
+        if (!requested.equals(List.of(TrelloLending.READ))) {
+            throw new Refusal("invalid_scope", "scope_not_allowed", "A tenant subject allows only scope "
+                    + TrelloLending.READ + ": changes on Trello need a person asking.");
+        }
+        // An unknown tenant has no links: refused like a missing link, so tenant names cannot be probed.
+        AgentLinks.Link link = trelloLink(clientId, tenant);
+        checkTrelloScope(clientId, link, TrelloLending.READ);
+        return trelloToken(tenant, requested);
+    }
+
+    private AgentLinks.Link trelloLink(String clientId, String tenant) {
+        String linkRefused = clientId + " is not allowed to use Trello in " + tenant
+                + ". Ask a Zer0 admin to enable the agent link " + clientId + " → trello.";
+        AgentLinks.Link link = links.find(tenant, clientId, TrelloLending.TARGET)
+                .orElseThrow(() -> new Refusal("invalid_target", "no_link", linkRefused));
+        if (!link.enabled()) {
+            throw new Refusal("invalid_target", "link_disabled", linkRefused);
+        }
+        return link;
+    }
+
+    private static void checkTrelloScope(String clientId, AgentLinks.Link link, String scope) {
+        if (!link.scopes().contains(scope) || !TrelloLending.SCOPES.contains(scope)) {
+            throw new Refusal("invalid_scope", "scope_not_allowed",
+                    "Scope " + scope + " is not allowed for " + clientId + " → " + TrelloLending.TARGET + ".");
+        }
+    }
+
+    private Outcome trelloToken(String tenant, List<String> requested) {
+        TrelloConnections.Lent lent;
+        try {
+            lent = trello.lend(tenant, settings.issuer() + "/admin/t/" + tenant + "/connections");
+        } catch (TrelloConnections.LendRefused e) {
+            throw new Refusal(e.temporary ? "temporarily_unavailable" : "invalid_target", e.reason, e.getMessage());
+        }
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("access_token", lent.token());
+        body.put("trello_key", lent.key());
+        body.put("issued_token_type", TYPE_ACCESS_TOKEN);
+        body.put("token_type", "Bearer");
+        body.put("expires_in", TRELLO_LEASE_SECONDS);
+        body.put("scope", String.join(" ", requested));
+        body.put("trello_account", lent.username());
         return new Outcome(HttpStatus.OK, body);
     }
 

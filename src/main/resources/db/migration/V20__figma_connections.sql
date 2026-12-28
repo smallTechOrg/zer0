@@ -1,4 +1,4 @@
--- C.6: Zer0 holds one Figma connection per tenant and lends it to agents (token exchange, audience figma). For now
+-- C.7: Zer0 holds one Figma connection per tenant and lends it to agents (token exchange, audience figma). For now
 -- the connection is a Figma personal access token a tenant admin pastes on the connections page, stored encrypted
 -- (AES-GCM, ZER0_FIGMA_CONNECTIONS_KEY, else ZER0_GOOGLE_CONNECTIONS_KEY; associated data figma_connection:<tenant>).
 CREATE TABLE figma_connection (

@@ -61,8 +61,9 @@ public class AgentLinksPageController {
     }
 
     /**
-     * Link sources: the linkable agents and, when a connection (github, google) can be a target, every registered OIDC
-     * client: the exchange authenticates the OIDC client, not an MCP server (code0 borrows GitHub this way).
+     * Link sources: the linkable agents and, when a connection (github, google, trello) can be a target, every
+     * registered OIDC client: the exchange authenticates the OIDC client, not an MCP server (code0 borrows GitHub this
+     * way).
      */
     List<String> linkSources(List<String> linkable) {
         if (!hasConnectionTarget(linkable)) {
@@ -76,11 +77,13 @@ public class AgentLinksPageController {
     }
 
     private static final List<String> CONNECTIONS = List.of(com.zer0.connections.GitHubLending.TARGET,
-            com.zer0.connections.GoogleLending.TARGET, com.zer0.connections.FigmaLending.TARGET);
+            com.zer0.connections.GoogleLending.TARGET, com.zer0.connections.TrelloLending.TARGET,
+            com.zer0.connections.FigmaLending.TARGET);
 
     /**
      * Link targets: the linkable agents, plus connections Zer0 lends when they are offered: github (SMA-202), google
-     * (SMA-190) and figma (C.6).
+     * (SMA-190), trello
+     * (SMA-219) and figma (C.7).
      */
     List<String> targets(List<String> linkable) {
         List<String> out = new java.util.ArrayList<>(linkable);
@@ -173,7 +176,7 @@ public class AgentLinksPageController {
         if (linkSources.isEmpty() || (targets(linkable).size() < 2 && !hasConnectionTarget(linkable))) {
             b.append("<p>Links need two agents that are both registered OIDC clients (ZER0_OIDC_CLIENTS) and MCP "
                     + "agents (ZER0_MCP_SERVERS), or a registered OIDC client and a connection Zer0 lends (github, "
-                    + "google, figma). Linkable now: ")
+                    + "google, trello, figma). Linkable now: ")
                     .append(linkable.isEmpty() ? "none" : Html.e(String.join(", ", linkable))).append(".</p>");
         } else {
             b.append("<form method=\"post\" action=\"").append(action).append("\">").append(Html.csrf(s))

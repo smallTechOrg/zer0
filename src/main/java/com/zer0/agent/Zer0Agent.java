@@ -69,9 +69,14 @@ public class Zer0Agent {
     /**
      * A small write that ran at once, without Confirm (ZER0_NO_CONFIRM_TOOLS), for the "Done:" line under the reply.
      * {@code url} is the link the tool returned (null when none or on failure); {@code label} is plain text, not
-     * escaped (e.g. "SMA-12", "commented on Plan v2"); {@code error} is null on success, else a short reason.
+     * escaped (e.g. "SMA-12", "commented on Plan v2"); {@code error} is null on success, else a short reason;
+     * {@code ref} is the id of the work a start tool began (code0's change_id / build_id), else null.
      */
-    public record Done(String server, String tool, String url, String label, String error) {
+    public record Done(String server, String tool, String url, String label, String error, String ref) {
+
+        public Done(String server, String tool, String url, String label, String error) {
+            this(server, tool, url, label, error, null);
+        }
 
         public boolean ok() {
             return error == null;
@@ -620,7 +625,7 @@ public class Zer0Agent {
                 }
                 String url = s == null ? null : firstText(s, "url", "web_view_link");
                 done.add(new Done(tool.server(), tool.tool(), url, ProposalSummary.doneLabel(tool.tool(), args, s),
-                        null));
+                        null, com.zer0.slack.AgentOrigins.startedRef(tool.server(), tool.tool(), s)));
                 doneResults.put(key, text);
                 return new ToolResult(call.id(), "Done (no confirmation needed; the link is shown under your reply): "
                         + text, false);

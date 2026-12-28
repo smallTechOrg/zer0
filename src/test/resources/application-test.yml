@@ -36,6 +36,9 @@ zer0:
   agents-file: none
   mcp:
     servers: ""
+  # Never the real Trello: tests that use Trello point this at FakeTrello.
+  trello:
+    api-url: http://127.0.0.1:1
   identity:
     public-url: http://localhost:8090
     default-tenant: smalltech

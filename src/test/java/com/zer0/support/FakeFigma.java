@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Figma's REST API on localhost, for the Figma connection (spec/identity.md C.6): {@code GET /v1/me} with the token
+ * Figma's REST API on localhost, for the Figma connection (spec/identity.md C.7): {@code GET /v1/me} with the token
  * in {@code X-Figma-Token}. A token in {@link #accounts} is accepted and answers with that email (handle
  * {@code <email before @>}); any other token gets 403. {@link #down} makes every call answer 503.
  */

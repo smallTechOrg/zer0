@@ -3,7 +3,7 @@ package com.zer0.connections;
 import java.util.List;
 
 /**
- * What an agent may borrow from the tenant's Figma connection held by Zer0 (spec/identity.md C.6): the one scope
+ * What an agent may borrow from the tenant's Figma connection held by Zer0 (spec/identity.md C.7): the one scope
  * offered on agent links to the target {@code figma}. A personal access token cannot be narrowed by Zer0, so
  * {@code figma:read} is enforced by the link and by the read-only token the admin stores; it needs only the viewer
  * role on the calling agent.

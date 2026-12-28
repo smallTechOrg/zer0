@@ -126,7 +126,7 @@ pack, account0 `spec/roadmap.md` › P14). Additions to v1 tokens: ID tokens (se
 | param | value |
 |---|---|
 | `subject_token` | the person's token the caller holds (below) |
-| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` (an ID token or an `X-Zer0-Identity`) or `urn:zer0:params:oauth:token-type:delegation` |
+| `subject_token_type` | `urn:ietf:params:oauth:token-type:jwt` (an ID token or an `X-Zer0-Identity`) or `urn:zer0:params:oauth:token-type:delegation` (also `…:mailbox`, E.4, and `…:tenant`, C.6, for background jobs) |
 | `requested_token_type` | `urn:zer0:params:oauth:token-type:delegation` or `urn:ietf:params:oauth:token-type:jwt` (default) |
 | `audience` | target agent name, e.g. `inbox0` (required for a jwt; not allowed for a delegation) |
 | `scope` | space-separated scopes for the target, e.g. `inbox0:invoices.read` (required for a jwt) |
@@ -211,7 +211,56 @@ repositories; separate because it can also delete them). The GitHub App must hol
 connected for <tenant>…", `invalid_scope` "… can only read on GitHub …", `temporarily_unavailable` when GitHub
 fails). Zer0 caches installation tokens per permission set until 10 minutes before they expire.
 
-### C.6 Borrowed connections: Figma (content0)
+### C.6 Borrowed connections: Trello (SMA-219)
+
+Trello moves from tools0's own key and token into Zer0, like GitHub (C.5) and Google (E): a tenant connection Zer0
+holds and lends; agents keep no Trello keys.
+
+- **Connect.** A tenant owner or admin, on `/admin/t/<tenant>/connections`: open https://trello.com/power-ups/admin,
+  make or open a Power-Up and copy its API key; paste it, then follow "Get a token that never expires"
+  (`https://trello.com/1/authorize?expiration=never&scope=read,write&response_type=token&name=Zer0&key=<key>`, built
+  in the browser as the key is typed: a constant inline script the page CSP allows by its SHA-256 hash); paste the
+  token; Connect. Zer0 checks the pair with Trello (`GET /1/members/me`, `GET /1/tokens/{token}?fields=dateExpires`;
+  key and token only in `Authorization: OAuth oauth_consumer_key="…", oauth_token="…"`) and shows Trello's own
+  refusal ("invalid key", "invalid token", "expired token") when it fails. The page never shows the key or token
+  again; it shows the account, who connected it and when, the token's expiry ("never expires", or the date with a
+  warning within 14 days), the last check, Disconnect, and a red "Trello refused the connection: <reason>. Reconnect."
+  with the form when broken.
+- **Storage** (V19, columns of `tenant_connection`, provider `trello`): `external_id` = Trello member id,
+  `account_login` = username, `secret_enc` = `{"key","token"}` encrypted with AES-256-GCM under
+  `ZER0_GOOGLE_CONNECTIONS_KEY` (the same key as E; associated data `tenant_connection:trello:<tenant>`),
+  `token_expires_at` (null = never), `verified_at`, `broken_reason`, `broken_at`. Without the key, Trello is not
+  offered. A Trello account may serve several tenants (a GitHub installation still belongs to one).
+- **Scopes on links** (target `trello`): `trello:read`; `trello:write` needs the editor role on the calling agent.
+  **A Trello token cannot be narrowed**: Zer0 lends the same key and token for both scopes, so `trello:read` vs
+  `trello:write` is enforced by Zer0's policy (link scopes, roles) and by the agent, not by Trello.
+- **Borrow** (person asking): the exchange of C.1 with `subject_token` = the person's token,
+  `requested_token_type=urn:ietf:params:oauth:token-type:access_token`, `audience=trello`, `scope=trello:read` and/or
+  `trello:write`. Same rules as C.5: the enabled link (caller → `trello`) allows every scope, writes need editor on
+  the caller, the tenant has connected Trello and it is not broken. Response:
+  `{"access_token": "<Trello token>", "trello_key": "<API key>", "issued_token_type":
+  "urn:ietf:params:oauth:token-type:access_token", "token_type": "Bearer", "expires_in": 300, "scope",
+  "trello_account": "<username>"}`. The Trello token itself never expires; `expires_in` is Zer0's lease: the agent
+  borrows again after 5 minutes and never stores it. Log reason `trello_token`.
+- **Background jobs** (nobody asking): `subject_token=<tenant slug>`,
+  `subject_token_type=urn:zer0:params:oauth:token-type:tenant`, only with `requested_token_type=…:access_token`,
+  `audience=trello` and `scope` exactly `trello:read`. The caller must be an authenticated agent (client_secret_basic)
+  with an enabled link `<agent> → trello` in that tenant allowing `trello:read`. No person is involved, so no person or
+  role is checked; everything else as above. Another audience or token type with this subject is `invalid_request`,
+  another scope `invalid_scope`; an unknown tenant is refused like a missing link (`invalid_target`). Log reason
+  `trello_token_background`.
+- **Re-check.** Before lending, when Zer0 last checked the pair more than 10 minutes ago it calls
+  `GET /1/members/me` again. A 401 marks the connection broken (`broken_reason` = Trello's text) and refuses
+  `invalid_target` "Trello no longer accepts Zer0's connection (<reason>). Ask a Zer0 admin to reconnect it at
+  <issuer>/admin/t/<tenant>/connections."; so does every borrow until an admin reconnects (which clears it). A token
+  past its expiry is broken ("expired token") without asking Trello. Any other Trello failure (5xx, timeout, 429,
+  other 4xx) refuses `temporarily_unavailable` and changes nothing.
+- **Errors** as in C.1: `invalid_target` "Trello is not connected for <tenant>. Ask a Zer0 admin to connect it at
+  <issuer>/admin/t/<tenant>/connections." / "<agent> is not allowed to use Trello in <tenant>. Ask a Zer0 admin to
+  enable the agent link <agent> → trello."; `invalid_scope` "Scope trello:write is not allowed for <agent> → trello."
+  / "<person> can only read on Trello: changes need the editor role on <agent>."
+
+### C.7 Borrowed connections: Figma (content0)
 
 Same shape as C.5: Zer0 holds one Figma connection per tenant and lends it; agents keep no Figma keys. First user:
 content0 (brand setup reads a design file's styles and frames' text).
@@ -224,7 +273,7 @@ content0 (brand setup reads a design file's styles and frames' text).
   it, "Remove" deletes it). Zer0 checks it once with Figma (`GET https://api.figma.com/v1/me`, header
   `X-Figma-Token`); a token Figma refuses is not stored. The Figma account (the token owner's email, else handle) is
   shown on the page and returned to agents.
-- **Storage.** V17 `figma_connection(tenant)`: the token encrypted with AES-256-GCM, associated data
+- **Storage.** V20 `figma_connection(tenant)`: the token encrypted with AES-256-GCM, associated data
   `figma_connection:<tenant>`, under `ZER0_FIGMA_CONNECTIONS_KEY`, which falls back to `ZER0_GOOGLE_CONNECTIONS_KEY`
   (one connections key in production; the associated data keeps the two kinds apart). Without a key, Figma is not
   offered. Every change writes `connection_change tenant provider=figma before after by`; never the token.
@@ -356,7 +405,7 @@ token exchange, authenticated with the agent's client secret, with `subject_toke
 
 **Decided (Sai, 2026-12-17):** background jobs ask Zer0, and Zer0 decides. Who an agent may act as is who has a role
 on it in Zer0: removing someone's role stops it at once. A mailbox subject gives nothing but a Google access token
-or (C.6) the tenant's Figma token. Each exchange logs `reason=google_token_background` (`figma_token_background`).
+or (C.7) the tenant's Figma token. Each exchange logs `reason=google_token_background` (`figma_token_background`).
 
 **content0 → google.** content0 (brand sources from Google Docs and Drive files) borrows Google like sales0: a tenant
 admin adds the link `content0 → google` on the agent-links page with `google:drive.read` (a viewer scope; Google Docs
@@ -403,6 +452,7 @@ are read through Drive's export, so no separate Docs scope is needed). Person an
 | `GET /me` | My access: organisations, organisation role, agent roles, linked Slack accounts |
 | `GET /admin`, `/admin/t/<tenant>`, `/admin/clients` | admin pages (below) |
 | `GET /admin/turns`, `/admin/feedback/summary` | read-only JSON (architecture.md): bearer `ZER0_ADMIN_TOKEN` or a sign-in as owner/admin of the default tenant |
+| `POST /api/agents/notify` | an agent tells one person something in Slack (below, "Agent notifications"): the agent's OIDC client credentials |
 | `POST /oauth2/token` (v1.1) | also the token-exchange grant (contract C.1) |
 | `POST /oauth2/revoke` (v1.1) | delegation revocation (contract C.2) |
 | `GET /admin/t/<tenant>/agent-links`, `POST …/agent-links` (v1.1) | agent links page (below) |
@@ -443,6 +493,84 @@ concurrent requests, and a wrong client, redirect URI or verifier cannot burn it
 moment: access removed since the code was issued gives `invalid_grant`. HTTPS responses carry
 `Strict-Transport-Security`.
 
+### Agent notifications
+
+An agent that is a registered OIDC client (e.g. code0, smallTechOrg/code0 `notify/zer0.py`) asks Zer0 to tell one
+person something ("your build needs you", "done", "failed"); Zer0 sends it as a Slack DM from the Zer0 app.
+
+```
+POST /api/agents/notify
+Authorization: Basic base64(urlenc(client_id) ":" urlenc(client_secret))    # as at the token endpoint
+Content-Type: application/json
+{ "v": 1, "agent": "code0", "tenant": "smalltech", "recipient_sub": "u_…" | "slack:<team>:<user>",
+  "kind": "needs_you" | "succeeded" | "failed", "title": "≤ 150 characters", "text": "≤ 1000 characters",
+  "url": "https://…", "demo_url": "https://…" | null, "deadline_at": "2026-12-04T15:10:00Z" | null,
+  "dedupe_key": "code0:<build_id>:<event_seq>", "ref": "<build or change id>" | null,
+  "action": { "tool": "approve_repo_change", "label": "Approve plan", "args": { "change_id": "b_…", "plan_version": 2 } } | null }
+```
+
+1. **Client.** client_secret_basic exactly as `POST /oauth2/token` (form-url-encoded id and secret, compared in constant
+   time whether or not the client exists): otherwise 401 `invalid_client` with `WWW-Authenticate: Basic`, before the
+   body is looked at.
+2. **Body** (400 `invalid_request` with a plain `error_description`): a JSON object of at most 16 KiB; `v` = 1;
+   `agent` and `tenant` strings; `recipient_sub` a Zer0 user id (`u_…`) or `slack:<team id>:<Slack user id>`; `kind`
+   one of the three; `title` 1–150 and `text` 1–1000 characters (Unicode code points, not blank); `url` and
+   `demo_url` (or null) absolute `https` URLs without user info, at most 2000 characters (`http` only for
+   localhost); `deadline_at` null or an ISO-8601 date-time with offset, and only for `needs_you`; `dedupe_key` 1–200
+   printable ASCII characters without spaces; `ref` (optional, null = absent) 1–100 printable ASCII characters without
+   spaces. Unknown fields are ignored.
+3. **Scope** (403 `forbidden`): `agent` must equal the authenticated `client_id`, and `tenant` must be an existing
+   tenant within the client's tenant scope (`oidc_client.tenant`; none = any tenant, as for sign-in).
+4. **Dedupe.** The pair (agent, `dedupe_key`) is claimed in one statement (`agent_notification`, V17). If the agent sent
+   that key in the last 24 hours, nothing is sent and the first answer is repeated (delivered while the first request
+   is still sending). Only the key, tenant, sub, kind and outcome are stored, never the title, text or links; rows
+   older than two days are deleted. A delivered notification is also kept as a turn (cost 0, no asker) in the person's DM conversation with Zer0, so a reply there ("approve it") reaches the agent with the notification as what Zer0 said last; a failure to keep it never undoes the delivery, and a dedupe repeat is not kept twice.
+5. **Recipient.** A `u_` sub must be a member of the tenant (else `unknown_recipient`) with at least `viewer` on the
+   agent (else `no_access`); the DM goes to every Slack user linked to them (`slack_user_link`) in a workspace of
+   that tenant (none: `no_slack_link`). A `slack:` sub must be in a workspace of the tenant and pass the same checks
+   as a question from that Slack user (`AskerAccess`: profile in that workspace, not a guest, Slack Connect user, bot
+   or deleted, else `unknown_recipient`; the linked account's roles, or the default roles of an unlinked domain
+   member, at least `viewer`, else `no_access`); the DM goes to that Slack user only.
+6. **Message** (`conversations.open` + `chat.postMessage`, bot scopes `im:write`, `chat:write`): a header with the
+   title and a section with the text, both `plain_text`, which Slack never reads for mentions, links or formatting;
+   control characters and bidirectional overrides become spaces, and the title is one line. A context line Zer0 writes
+   itself: the kind ("✋ Needs you", "✅ Done", "❌ Failed"), the agent and, for `deadline_at`, Slack's
+   `<!date^…^{date_short_pretty} at {time}|… UTC>`, so each reader sees their own local time. Link buttons to `url`
+   ("Answer in <agent>" / "Open in <agent>") and `demo_url` ("Open demo"); Slack's click payload for them is ignored.
+   The notification text is the kind and the title with `&`, `<`, `>` escaped.
+   **In the thread where it was asked.** When Zer0's agent calls an agent's start tool in a Slack conversation and the
+   result names the work it began (code0: `change_id` of `start_repo_change`, `build_id` of `start_build`), Zer0 records
+   (agent, ref, tenant, Slack team, channel, thread key, asker) in `agent_origin` (V18; no text; rows older than 30
+   days are deleted). A notification with a `ref` for which such a row exists in the same tenant, whose asker is the
+   recipient (a `slack:` sub compared directly; a `u_` sub through its Slack links in that workspace), is posted in that
+   channel and thread instead of by DM (a top-level DM: top level of that DM), with a `<@asker>` line Zer0 builds
+   itself so the asker is pinged, and is kept as a turn of that thread's conversation, so "approve it" there reaches
+   the agent. Never at the agent's request: an agent only gives the `ref`; the channel is only ever one Zer0 recorded
+   from its own conversation. No `ref`, no origin, another recipient, or a failed post (`not_in_channel`,
+   `channel_not_found`, archived): the DM above. Dedupe is unchanged.
+   **Action button.** `action` (only for `needs_you`; unknown keys refused) adds a primary button. `tool` must be on a
+   Zer0-side allowlist of notification-actionable tools (today `code0:approve_repo_change`) and be a tool the
+   authenticated agent itself exposes in Zer0's registry (never another agent's); `label` 1–30 plain characters;
+   `args` at most 5 entries, keys `[a-z][a-z0-9_]*`, values strings (≤200) or integers; else 400. Zer0 stores it
+   (`agent_notify_action`, V18); the button carries only that row's id. Only the notification's recipient (a `slack:`
+   sub, or the Slack account linked to the `u_` sub) may press it, anyone else is told so ephemerally; the tool runs
+   once (claimed in one statement) through Zer0's confirm-path pieces, as the person who pressed, with their own
+   identity and roles (the agent checks them again; Zer0 requires editor). On success the button is replaced by
+   "Approved by <@U> — code0 is making the change"; on a refusal the agent's reason is shown to that person only and
+   the button stays. The remembered turn names the tool and its args, so "approve it" typed in the thread also works
+   (Zer0's agent proposes `approve_repo_change`, the person confirms as usual).
+7. **Answer.** `202 {"delivered": true}` when at least one DM was sent, or for a repeat of a delivered key;
+   `200 {"delivered": false, "reason": "no_slack_link" | "no_access" | "unknown_recipient"}` (the agent does not retry
+   these); `503 {"delivered": false, "reason": "slack_unavailable"}` when every Slack call failed: the key is released,
+   so the agent's retry is sent. All answers `Cache-Control: no-store`.
+
+Logs name the agent, tenant, sub, kind and decision only: never the secret, the title, the text or the links. There
+is no per-client rate limit (Zer0 has no rate-limit pattern yet); dedupe and the agent's own outbox bound repeats.
+
+**Enabling it for an agent:** register it as an OIDC client (on `/admin/clients`, or `ZER0_OIDC_CLIENTS` +
+`ZER0_OIDC_SECRET_<NAME>`), give it the same client id and secret it uses for sign-in, and point it at
+`<ZER0_PUBLIC_URL>/api/agents/notify`. Recipients need at least `viewer` on the agent and a linked Slack account.
+
 ### Tables (Flyway `V3__identity.sql`)
 
 | Table | Holds |
@@ -464,6 +592,9 @@ moment: access removed since the code was issued gives `invalid_grant`. HTTPS re
 | `login_state` | a Google sign-in in progress: hashed state, hashed browser binding, nonce, PKCE verifier, return path; 10 min |
 | `agent_link` (V7, v1.1) | (tenant, `source_agent`, `target_agent`) primary key, `scopes` (space-separated), `enabled`, `created_by`, `created_at`, `updated_by`, `updated_at`. No row = not allowed |
 | `delegation_grant` (V7, v1.1) | `id`, SHA-256 of the `z0d_` token, `client_id`, `user_id` (Zer0 user id = `sub`), `tenant`, `subject_jti` (unique: one delegation per subject token), `source` (`id_token` / `identity`), `created_at`, `expires_at`, `revoked_at`, `slack_user_id` (copied from the subject) |
+| `agent_notify_action` | the action of a notification button (tool, small args, recipient); 30 days (V18) |
+| `agent_origin` | (agent, ref, tenant) → Slack team, channel, thread key and asker of work Zer0 started for a person, so notifications about it reply in that thread; no message content; 30 days (V18) |
+| `agent_notification` | (agent, dedupe key) of each agent notification with tenant, sub, kind and outcome, for 24 h dedupe; no message content (V17) |
 
 **Token exchange (v1.1) implementation.** `TokenExchange` in `identity/` (called by `OidcProviderController` for the
 grant type): client auth as for codes (constant time, `client_secret_basic` only, parameters only in the body);
@@ -476,7 +607,7 @@ role removed or a link disabled takes effect on the next call (≤ 300 s for ide
 **Agent links page** (`/admin/t/<tenant>/agent-links`, owners and admins, CSRF on every POST): a table of links
 (source → target, scopes as checkboxes from `ZER0_AGENT_LINK_SCOPES`, enabled, last changed by/when), **Add link**
 (source and target chosen from the registered OIDC clients that are also MCP agents; source ≠ target; when the target
-is a connection (`github`, `google`) the source may be any registered OIDC client, since the exchange authenticates
+is a connection (`github`, `google`, `trello`) the source may be any registered OIDC client, since the exchange authenticates
 the OIDC client, not an MCP server), **Enable /
 Disable**, **Save scopes**. Text under the table: "A link lets <source> act for a person who has access to both agents,
 with only the scopes ticked. Zer0 checks the person's roles on every call." Changes are audit-logged
@@ -595,8 +726,10 @@ managed on the admin page.
 | `ZER0_OIDC_SECRET_<NAME>` | secret | none (admin page) |
 | `ZER0_AGENT_LINK_SCOPES` (v1.1) | variable | `inbox0=inbox0:invoices.read` (format `agent=scope scope;agent2=…`): the scopes each target agent offers on the agent-links page |
 | `ZER0_DELEGATION_TTL_SIGNIN` / `ZER0_DELEGATION_TTL_IDENTITY` (v1.1) | variable | `PT12H` / `PT30M` |
-| `ZER0_FIGMA_CONNECTIONS_KEY` (C.6) | secret | `ZER0_GOOGLE_CONNECTIONS_KEY`; neither set: Figma is not offered |
-| `ZER0_FIGMA_API_URL` (C.6) | variable | `https://api.figma.com` |
+| `ZER0_GOOGLE_CONNECTIONS_KEY` | secret `zer0-google-connections-key` | none: Google connections (E) and Trello (C.6) are off. Base64 of 32 random bytes; encrypts both |
+| `ZER0_TRELLO_API_URL` (SMA-219) | variable | `https://api.trello.com/1` (tests point it at a fake) |
+| `ZER0_FIGMA_CONNECTIONS_KEY` (C.7) | secret | `ZER0_GOOGLE_CONNECTIONS_KEY`; neither set: Figma is not offered |
+| `ZER0_FIGMA_API_URL` (C.7) | variable | `https://api.figma.com` |
 
 Assumed (v1.1): a 12-hour delegation from sign-in matches the longest agent session in use (tools0: 12 h absolute);
 a person who signs out of Zer0 everywhere or loses a role stops agent-to-agent calls at once (revocation / per-call

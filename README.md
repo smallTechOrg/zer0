@@ -6,6 +6,9 @@ Zer0 is smallTech's assistant in Slack. People @mention it or DM it; it answers 
 the ensemble over **MCP**. Phase 1 talks to **tools0** (company documentation: Google Drive, Gmail, Grain, Slack
 history, Linear, Trello). See `spec/` for the design and the roadmap.
 
+Agents: tools0, sales0, cloud0, router0, chatbot0, account0, inbox0, scraper0 and code0 (builds apps and changes repos).
+Code tasks (build an app, change a repo, a build's status, questions about a repo's code) go to code0; Zer0 uses the tools0 GitHub tools for them only when code0 is unavailable.
+
 ## How it works
 
 1. Slack sends an event to `/slack/events` (signed; verified on the raw bytes).
@@ -354,7 +357,7 @@ settings are variables of the GitHub environment `production`:
 | `ZER0_GITHUB_APP_ID`, `ZER0_GITHUB_APP_SLUG`, `ZER0_GITHUB_CLIENT_ID` | variables, optional | Zer0's GitHub App (SMA-202). With the two secrets below, tenant admins connect GitHub at `/admin/t/<tenant>/connections` and agents borrow tokens (agent link to `github`) |
 | `ZER0_GITHUB_APP_KEY` | secret `zer0-github-app-key`, optional | the GitHub App's private key (PEM) |
 | `ZER0_GITHUB_CLIENT_SECRET` | secret `zer0-github-client-secret`, optional | the GitHub App's OAuth client secret (checks who installed the app) |
-| `ZER0_FIGMA_CONNECTIONS_KEY` | secret `zer0-figma-connections-key`, optional | encrypts the tenant Figma tokens (spec/identity.md C.6), base64 of 32 bytes; default: `ZER0_GOOGLE_CONNECTIONS_KEY`. With either set, tenant admins paste a Figma personal access token at `/admin/t/<tenant>/connections` and agents borrow it (agent link to `figma`, scope `figma:read`) |
+| `ZER0_FIGMA_CONNECTIONS_KEY` | secret `zer0-figma-connections-key`, optional | encrypts the tenant Figma tokens (spec/identity.md C.7), base64 of 32 bytes; default: `ZER0_GOOGLE_CONNECTIONS_KEY`. With either set, tenant admins paste a Figma personal access token at `/admin/t/<tenant>/connections` and agents borrow it (agent link to `figma`, scope `figma:read`) |
 | `ZER0_OIDC_SECRET_<NAME>` (e.g. `ZER0_OIDC_SECRET_SALES0`, `_ACCOUNT0`, `_INBOX0`) | Secret Manager, optional | that client's secret, at least 32 characters (same value as `<AGENT>_ZER0_CLIENT_SECRET` on the agent: `account0-zer0-client-secret`, `inbox0-zer0-client-secret`); unset = generated on Zer0's admin page (shown once) |
 | `ZER0_DATABASE_PASSWORD` | Secret Manager | generated once; to rotate: add a version, then `ZER0_DATABASE_PASSWORD=<new> deploy/deploy.sh --apply --step db-user` and deploy |
 | `ZER0_LLM_MODEL` | variable, optional | the **starting** default model (default `claude-haiku-5-5`); after that the model is chosen on `/admin/models` without a redeploy |
@@ -388,6 +391,9 @@ the values in, deploy. Operators see every agent, whether Zer0 calls it, and its
   OIDC clients there (redirect URIs, rotate secret, shown once).
 - Agents sign people in through `/.well-known/openid-configuration` (authorization code + PKCE). Contract and
   implementation: `spec/identity.md`. Agent-to-agent calls: "Agent links (v1.1)" below.
+- Agents registered as OIDC clients can DM a person in Slack with `POST /api/agents/notify` (their client id and
+  secret as HTTP Basic, as at the token endpoint; e.g. code0's "your build needs you"). The person needs at least
+  `viewer` on the agent and a linked Slack account. Contract: `spec/identity.md` ("Agent notifications").
 
 **First rollout:** create a Google OAuth client (Web application) with the authorized redirect URI
 `https://zer0.smalltech.in/auth/google/callback`, set `ZER0_GOOGLE_CLIENT_ID`,
@@ -433,6 +439,14 @@ by Zer0 (`spec/identity.md` › contract v1.1):
 on `/admin/t/<tenant>/connections`, then on Agent links add `code0 → github`, tick `github:read github:code.write
 github:repo.create` and **Enable**. code0 needs no MCP registration for this. `github:code.write` lets it push
 branches and open pull requests, `github:repo.create` lets it create repositories; both need the editor role on code0.
+
+**Borrowing Trello (tools0, SMA-219).** Trello is a tenant connection too: an owner or admin pastes a Power-Up API
+key and a never-expiring token on `/admin/t/<tenant>/connections` (needs `ZER0_GOOGLE_CONNECTIONS_KEY`, which
+encrypts them), then on Agent links adds `tools0 → trello`, ticks `trello:read` (and `trello:write` if wanted; editor
+role on tools0) and **Enable**. tools0 borrows the key and token by token exchange with `audience=trello` (contract
+C.6 in `spec/identity.md`), as the person asking or, for background jobs, with the tenant as subject (`trello:read`
+only). Zer0 re-checks the pair with Trello every 10 minutes of use; if Trello refuses it, the page shows it in red
+until someone reconnects.
 
 **Borrowing Figma and Drive (content0).** On `/admin/t/<tenant>/connections` paste a Figma personal access token
 with read scopes (Figma section, **Connect Figma**; **Replace token** / **Remove** later). On Agent links add

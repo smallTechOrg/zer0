@@ -36,6 +36,8 @@ public final class FakeSlackServer implements AutoCloseable {
     public final Map<String, String> flags = new ConcurrentHashMap<>();
     /** The users users.list reports, in order (each described as users.info would). */
     public final List<String> workspace = new CopyOnWriteArrayList<>();
+    /** Channels where chat.postMessage fails (channel_not_found), e.g. a DM Slack refuses. */
+    public final java.util.Set<String> failingChannels = ConcurrentHashMap.newKeySet();
     /** Display names users.info reports (profile.display_name and real_name); without one, only name = lower-case id. */
     public final Map<String, String> names = new ConcurrentHashMap<>();
     /** Channel names conversations.info reports; default the lower-case id (none for DM ids starting with D). */
@@ -164,7 +166,11 @@ public final class FakeSlackServer implements AutoCloseable {
                     : "{\"ok\":true,\"channel\":" + GSON.toJson(text(body, "channel")) + ",\"permalink\":" + GSON.toJson(
                             permalinkBase + "archives/" + text(body, "channel") + "/p"
                                     + String.valueOf(text(body, "message_ts")).replace(".", "")) + "}";
+            case "conversations.open" -> "{\"ok\":true,\"channel\":{\"id\":\"D" + body.get("users").getAsString() + "\"}}";
             case "chat.postMessage" -> {
+                if (failingChannels.contains(body.get("channel").getAsString())) {
+                    yield "{\"ok\":false,\"error\":\"channel_not_found\"}";
+                }
                 String posted = ts.incrementAndGet() + ".000";
                 String threadTs = text(body, "thread_ts");
                 append(threadTs != null ? threadTs : posted, new SlackApi.Message(posted, BOT, BOT_ID, text(body, "text")));

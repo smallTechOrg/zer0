@@ -33,7 +33,7 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
 
 /**
- * spec/identity.md C.6: a tenant admin stores a Figma personal access token on the connections page, and content0
+ * spec/identity.md C.7: a tenant admin stores a Figma personal access token on the connections page, and content0
  * borrows it through the token exchange (audience figma, scope figma:read), for a person or a background job, with
  * every rule checked per call.
  */
